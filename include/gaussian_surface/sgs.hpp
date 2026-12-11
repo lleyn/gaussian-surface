@@ -667,5 +667,96 @@ inline std::vector<double> simulate_surface(const SurfaceGrid &grid, const std::
     return detail::simulate_field(layer, covariance, options, hard, regions, nullptr, &base);
 }
 
+struct SurfaceCellGrid {
+    std::size_t nx, ny;            // Number of cells along X and Y.
+    double minx, maxx, miny, maxy; // Outer edges, in the same units as the points.
+};
+
+struct SurfacePoint {
+    double x, y, value; // Absolute elevation.
+    double weight = 1;  // Nonnegative relative weight within the containing cell.
+};
+
+// The base and result contain nx * ny values at the cell centers. Index is
+// iy * nx + ix, from left to right within a row and bottom to top across rows.
+// The outer edges are included. A point on a shared edge goes to the cell with
+// the larger index along that axis. Points outside the grid cause an error.
+// Positive-weight points in a cell give one exact, weighted-average elevation
+// at its center. Zero-weight points contribute nothing. Covariance and mean
+// describe residuals from the base, as in simulate_surface. Optional regions
+// follow the same indexing and rules as in simulate_surface.
+//
+// Example with three columns and two rows:
+//   const sgs::SurfaceCellGrid grid{3, 2, 100, 160, 200, 220};
+//   const std::vector<double> base{10, 11, 12, 13, 14, 15};
+//   const std::vector<sgs::SurfacePoint> points{{105, 202, 10, 1}, {115, 208, 14, 3}};
+//   auto result = sgs::simulate_surface_cells(grid, base, points, sgs::Covariance{});
+//   // result[0] == 13
+inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid &grid,
+                                                  const std::vector<double> &base,
+                                                  const std::vector<SurfacePoint> &points,
+                                                  const Covariance &covariance,
+                                                  const Options &options = {},
+                                                  const std::vector<int> &regions = {}) {
+    detail::require(grid.nx && grid.ny, "SGS surface cell counts must be positive");
+    const double dx = (grid.maxx - grid.minx) / double(grid.nx);
+    const double dy = (grid.maxy - grid.miny) / double(grid.ny);
+    const Grid layer{grid.nx, grid.ny, 1, {grid.minx + dx / 2, grid.miny + dy / 2, 0}, {dx, dy, 1}};
+    layer.validate();
+
+    auto cell_index = [](double coordinate, double minimum, double maximum, double step,
+                         std::size_t count) {
+        if (!(coordinate >= minimum && coordinate <= maximum))
+            throw std::out_of_range("SGS surface point outside grid");
+        // Compare coordinates to the grid edges directly. Subtracting the
+        // minimum and dividing by the step can round a shared edge to its left.
+        std::size_t first = 0, last = count;
+        while (last - first > 1) {
+            const std::size_t middle = first + (last - first) / 2;
+            if (coordinate < std::fma(double(middle), step, minimum))
+                last = middle;
+            else
+                first = middle;
+        }
+        return first;
+    };
+
+    struct WeightedMean {
+        double max_weight = 0;
+        long double total = 0;
+        long double mean = 0;
+
+        void add(double value, double weight) {
+            if (weight > max_weight) {
+                total *= static_cast<long double>(max_weight) / weight;
+                max_weight = weight;
+            }
+            const long double scaled_weight = static_cast<long double>(weight) / max_weight;
+            const long double sum = total + scaled_weight;
+            const long double sample = value;
+            const long double combined = (total / sum) * mean + (scaled_weight / sum) * sample;
+            // Roundoff in the two fractions must not push the mean outside the sample interval.
+            mean = std::clamp(combined, (std::min)(mean, sample), (std::max)(mean, sample));
+            total = sum;
+        }
+    };
+
+    std::map<std::size_t, WeightedMean> cells;
+    for (const SurfacePoint &point : points) {
+        detail::require(std::isfinite(point.value) && std::isfinite(point.weight) && point.weight >= 0,
+                        "SGS surface point needs a finite elevation and nonnegative finite weight");
+        const auto ix = cell_index(point.x, grid.minx, grid.maxx, dx, grid.nx);
+        const auto iy = cell_index(point.y, grid.miny, grid.maxy, dy, grid.ny);
+        if (point.weight > 0)
+            cells[iy * grid.nx + ix].add(point.value, point.weight);
+    }
+
+    std::vector<CellData> hard;
+    hard.reserve(cells.size());
+    for (const auto &cell : cells)
+        hard.push_back({cell.first, static_cast<double>(cell.second.mean)});
+    return detail::simulate_field(layer, covariance, options, hard, regions, nullptr, &base);
+}
+
 } // namespace sgs
 #endif // GAUSSIAN_SURFACE_SGS_HPP

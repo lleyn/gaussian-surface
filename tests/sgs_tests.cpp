@@ -154,6 +154,50 @@ void check_surface_grid() {
                  "overflow in absolute elevation accepted");
 }
 
+void check_surface_cells() {
+    const sgs::SurfaceCellGrid grid{3, 2, 100, 160, 200, 220};
+    const sgs::SurfaceGrid centers{3, 2, 110, 205, 20, 10};
+    const std::vector<double> base{10, 11, 12, 13, 14, 15};
+    const sgs::Covariance cov{0, {{sgs::Kernel::exponential, 1, {{50, 90, 1}}}}};
+    sgs::Options options;
+    options.seed = 51;
+    options.search = {{60, 100, 1}};
+    const std::vector<sgs::SurfacePoint> points{
+        {100, 200, 10, 1}, {119, 209, 14, 3}, {120, 205, 20},
+        {105, 210, 25, 0}, {125, 210, 30}, {160, 220, 36}
+    };
+    const auto surface = sgs::simulate_surface_cells(grid, base, points, cov, options);
+    const auto expected = sgs::simulate_surface(centers, base, cov, options,
+                                                 {{0, 13}, {1, 20}, {4, 30}, {5, 36}});
+    check(surface == expected, "surface cells lost row order, boundaries or weighted elevations");
+    check(sgs::simulate_surface_cells(grid, base, {}, cov, options) ==
+              sgs::simulate_surface(centers, base, cov, options),
+          "surface cells require observations");
+    const auto masked = sgs::simulate_surface_cells(grid, base, points, cov, options,
+                                                     {0, 0, 0, -1, 0, 0});
+    check(std::isnan(masked[3]), "zero-weight point constrained an inactive surface cell");
+
+    const sgs::SurfaceCellGrid decimal_grid{10, 1, 100, 101, 0, 1};
+    const auto at_edge = sgs::simulate_surface_cells(
+        decimal_grid, std::vector<double>(10),
+        {{std::nextafter(100.1, 100.0), 0.5, 1}, {100.1, 0.5, 2}}, cov);
+    check(at_edge[0] == 1 && at_edge[1] == 2, "rounded shared edge mapped to the wrong cell");
+
+    const sgs::SurfaceCellGrid single{1, 1, 0, 1, 0, 1};
+    const double limit = std::numeric_limits<double>::max();
+    check(sgs::simulate_surface_cells(single, {0}, {{0, 0, -limit, limit}, {1, 1, limit, limit}},
+                                      cov)[0] == 0,
+          "finite surface weights and elevations overflowed during averaging");
+    expect_error([&]{ sgs::simulate_surface_cells(grid, base, {{161, 220, 1}}, cov); },
+                 "out-of-bounds surface point accepted");
+    expect_error([&]{ sgs::simulate_surface_cells(grid, base, {{100, 200, 1, -1}}, cov); },
+                 "negative surface weight accepted");
+    expect_error([&]{ sgs::simulate_surface_cells(grid, {0}, {}, cov); },
+                 "wrong surface cell count accepted");
+    expect_error([&]{ sgs::simulate_surface_cells({1, 1, 0, 0, 0, 1}, {0}, {}, cov); },
+                 "zero-width surface accepted");
+}
+
 void check_covariance_and_search() {
     const sgs::Covariance nested{0.1, {
         {sgs::Kernel::exponential, 0.4, {{4, 2, 1}, 90, 0, 0}},
@@ -268,6 +312,7 @@ int main() {
         check_conditional_law();
         check_grid_and_domains();
         check_surface_grid();
+        check_surface_cells();
         check_covariance_and_search();
         check_transform();
         check_directional_variograms();
