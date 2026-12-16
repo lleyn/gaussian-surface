@@ -13,9 +13,6 @@ std::uint64_t generationSeed(const SurfaceSimulationSettings& s, SurfaceAlgorith
 
 template<class Options>
 void applyDistribution(const SurfaceSimulationSettings& s, Options& options) {
-    options.colocated_cokriging = s.colocatedCokriging;
-    options.correlation_coefficient = s.correlationCoefficient;
-    options.estimate_correlation = s.estimateCorrelation;
     options.distribution = s.distribution;
     if (s.distribution == marginal::Distribution::gaussian) return;
     if (s.distribution == marginal::Distribution::normal) {
@@ -27,15 +24,6 @@ void applyDistribution(const SurfaceSimulationSettings& s, Options& options) {
     if (s.maximumMode != BoundMode::automatic) options.maximum = s.distributionMaximum;
     options.minimum_relative = s.minimumMode == BoundMode::relative;
     options.maximum_relative = s.maximumMode == BoundMode::relative;
-}
-
-const std::vector<double>& secondaryGrid(const SurfaceSimulationSettings& s,
-                                         const SurfaceSimulationSettings::SecondaryMaps& maps) {
-    static const std::vector<double> empty;
-    if (!s.colocatedCokriging) return empty;
-    const auto it = maps.constFind(s.secondaryVariable);
-    if (it == maps.cend()) throw std::invalid_argument("Selected secondary map is unavailable");
-    return it.value();
 }
 
 // Clipping individual nodes could break a bilinear constraint between nodes.
@@ -79,10 +67,6 @@ QString SurfaceSimulationSettings::validationError() const {
         return QStringLiteral("Выберите режим поиска GRFS.");
     if (!grfsMaxNeighbors || !std::isfinite(simulationExtentFactor) || simulationExtentFactor < 0)
         return QStringLiteral("Проверьте количество соседей GRFS и коэффициент расширения FFT.");
-    if (colocatedCokriging && secondaryVariable.trimmed().isEmpty())
-        return QStringLiteral("Выберите вторичную карту для совместного кригинга.");
-    if (!std::isfinite(correlationCoefficient) || std::abs(correlationCoefficient) > 1)
-        return QStringLiteral("Коэффициент корреляции должен быть от −1 до 1.");
     if (distribution < marginal::Distribution::gaussian || distribution > marginal::Distribution::normal ||
         minimumMode < BoundMode::automatic || minimumMode > BoundMode::relative ||
         maximumMode < BoundMode::automatic || maximumMode > BoundMode::relative ||
@@ -104,8 +88,7 @@ QString SurfaceSimulationSettings::validationError() const {
 
 std::vector<double> SurfaceSimulationSettings::generateSgs(
     const sgs::SurfaceCellGrid& grid, const std::vector<double>& base,
-    const std::vector<sgs::SurfacePoint>& points, const std::vector<int>& regions,
-    const SecondaryMaps& maps) const {
+    const std::vector<sgs::SurfacePoint>& points, const std::vector<int>& regions) const {
     sgs::Options options;
     options.seed = generationSeed(*this, SurfaceAlgorithm::SGS);
     options.kriging = kriging;
@@ -114,14 +97,14 @@ std::vector<double> SurfaceSimulationSettings::generateSgs(
     options.search = {{searchMajor, searchMinor, 1}, searchAzimuth};
     options.max_neighbors = maxNeighbors;
     const sgs::Covariance covariance{nugget, {{sgsKernel, partialSill, {{majorRange, minorRange, 1}, azimuth}}}};
-    auto result = sgs::simulate_surface_cells(grid, base, points, covariance, options, regions, secondaryGrid(*this, maps));
+    auto result = sgs::simulate_surface_cells(grid, base, points, covariance, options, regions);
     checkElevations(*this, result);
     return result;
 }
 
 std::vector<double> SurfaceSimulationSettings::generateGrfs(
     const surface_grfs::Grid& grid, const std::vector<surface_grfs::Point>& points,
-    std::vector<double> trend, const SecondaryMaps& maps) const {
+    std::vector<double> trend) const {
     const auto currentSeed = generationSeed(*this, SurfaceAlgorithm::GRFS);
     surface_grfs::Options options;
     options.kriging = grfsKriging;
@@ -135,7 +118,7 @@ std::vector<double> SurfaceSimulationSettings::generateGrfs(
     options.max_embedding_nodes = maxEmbeddingNodes;
     options.max_control_points = maxControlPoints;
     const surface_grfs::Covariance covariance{nugget, {{grfsKernel, partialSill, majorRange, minorRange, azimuth}}};
-    const surface_grfs::Simulator simulator(grid, covariance, points, std::move(trend), options, secondaryGrid(*this, maps));
+    const surface_grfs::Simulator simulator(grid, covariance, points, std::move(trend), options);
     auto result = simulator.generate(currentSeed);
     checkElevations(*this, result);
     return result;
@@ -186,10 +169,6 @@ void OptionGaussData::updateSettings()
     s.grfsMaxNeighbors = m_grfs_max_neighbors;
     s.approximateSearch = m_approximate_search;
     s.simulationExtentFactor = m_simulation_extent_factor;
-    s.colocatedCokriging = m_colocated_cokriging;
-    s.secondaryVariable = m_secondary_variable;
-    s.correlationCoefficient = m_correlation_coefficient;
-    s.estimateCorrelation = m_estimate_correlation;
     s.distribution = static_cast<gaussian_surface::marginal::Distribution>(m_distribution);
     s.estimateNormal = m_estimate_normal;
     s.normalMean = m_normal_mean;
@@ -239,10 +218,6 @@ void OptionGaussData::setSettings(const gaussian_surface::ui::SurfaceSimulationS
     m_grfs_max_neighbors = s.grfsMaxNeighbors;
     m_approximate_search = s.approximateSearch;
     m_simulation_extent_factor = s.simulationExtentFactor;
-    m_colocated_cokriging = s.colocatedCokriging;
-    m_secondary_variable = s.secondaryVariable;
-    m_correlation_coefficient = s.correlationCoefficient;
-    m_estimate_correlation = s.estimateCorrelation;
     m_distribution = static_cast<Distribution>(s.distribution);
     m_estimate_normal = s.estimateNormal;
     m_normal_mean = s.normalMean;

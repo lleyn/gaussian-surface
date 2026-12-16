@@ -1,9 +1,8 @@
 #pragma once
 
 // Standalone Qt host for the CalcSurface widget in this repository.
-#include <gaussian_surface/sgs.hpp>
-#include <gaussian_surface/surface_grfs.hpp>
-#include <QMap>
+#include <gaussian_surface/sgs.h>
+#include <gaussian_surface/surface_grfs.h>
 #include <QSettings>
 #include <QSharedPointer>
 #include <QWidget>
@@ -72,26 +71,19 @@ struct SurfaceSimulationSettings {
     bool approximateSearch = false;
     double simulationExtentFactor = 1;
 
-    bool colocatedCokriging = false;
-    QString secondaryVariable;
-    double correlationCoefficient = 0.8;
-    bool estimateCorrelation = false;
     marginal::Distribution distribution = marginal::Distribution::gaussian;
     bool estimateNormal = false;
     double normalMean = 0, standardDeviation = 1;
     BoundMode minimumMode = BoundMode::automatic, maximumMode = BoundMode::automatic;
     double distributionMinimum = 0, distributionMaximum = 0;
 
-    using SecondaryMaps = QMap<QString, std::vector<double>>;
     QString validationError() const;
     std::vector<double> generateSgs(const sgs::SurfaceCellGrid& grid, const std::vector<double>& base,
                                     const std::vector<sgs::SurfacePoint>& points,
-                                    const std::vector<int>& regions = {},
-                                    const SecondaryMaps& maps = {}) const;
+                                    const std::vector<int>& regions = {}) const;
     std::vector<double> generateGrfs(const surface_grfs::Grid& grid,
                                      const std::vector<surface_grfs::Point>& points,
-                                     std::vector<double> trend = {},
-                                     const SecondaryMaps& maps = {}) const;
+                                     std::vector<double> trend = {}) const;
 };
 
 } // namespace gaussian_surface::ui

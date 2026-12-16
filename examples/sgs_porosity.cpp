@@ -1,4 +1,4 @@
-#include "gaussian_surface/sgs.hpp"
+#include "gaussian_surface/sgs.h"
 
 #include <array>
 #include <cstddef>

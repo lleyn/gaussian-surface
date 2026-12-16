@@ -7,7 +7,6 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
-#include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -479,20 +478,14 @@ void grfsDistributionForm() {
           "Gaussian mode retained the truncation UI");
 }
 
-void sharedDistributionAndCokriging() {
+void sharedDistribution() {
     using Data = ui::OptionGaussData;
     ui::OptionGaussForm form;
     form.show();
     auto* data = form.model();
-    auto* group = control<QGroupBox>(form, "cokrigingBox");
-    auto* variable = control<QComboBox>(form, "secondaryVariableCombo");
-    auto* rho = control<QDoubleSpinBox>(form, "correlationEdit");
-    auto* estimate = control<QCheckBox>(form, "estimateCorrelationCheckBox");
     auto* fit = control<QPushButton>(form, "estimateButton");
-    check(group->isVisible() && !group->isChecked() && !variable->isEnabled() && !rho->isEnabled(),
-          "Unexpected secondary defaults");
     const sgs::SurfaceCellGrid grid{4,2,0,4,0,2};
-    const std::vector<double> base(8,10), secondary{-1,1,-1,1,-1,1,-1,1};
+    const std::vector<double> base(8,10);
     const std::vector<sgs::SurfacePoint> points{{.2,.5,10,1},{.4,.5,14,3},{1.5,.5,17,1}};
     const auto stats = sgs::estimate_statistics(grid,base,points);
     form.setDistributionStatistics(stats.mean,stats.standard_deviation,stats.minimum,stats.maximum);
@@ -528,62 +521,58 @@ void sharedDistributionAndCokriging() {
     o.estimate_normal = true;
     check(s.generateSgs(grid,base,points)==sgs::simulate_surface_cells(grid,base,points,{},o),
           "Automatic normal distribution did not reach SGS");
-    form.setSecondaryVariables({"other","map","map"});
-    group->setChecked(true);
-    group->clicked(true);
-    check(!form.isValid() && variable->isEnabled() && rho->isEnabled() && variable->count()==3, "Missing secondary grid accepted");
-    variable->activated(variable->findData(QStringLiteral("map")));
-    rho->setValue(-.6);
-    rho->editingFinished();
-    const ui::SurfaceSimulationSettings::SecondaryMaps maps{{"map",secondary},{"other",base}};
-    o.colocated_cokriging = true;
-    o.correlation_coefficient = -.6;
-    check(form.isValid() && s.secondaryVariable=="map" &&
-          s.generateSgs(grid,base,points,{},maps)==sgs::simulate_surface_cells(grid,base,points,{},o,{},secondary),
-          "SGS ignored secondary selection or manual correlation");
-    bool rejected = false;
-    try { s.generateSgs(grid,base,points); } catch (const std::invalid_argument&) { rejected = true; }
-    check(rejected, "Unavailable map silently ignored");
-    estimate->click();
-    o.estimate_correlation = true;
     data->setDistribution(Data::Distribution::EMPIRICAL);
     o.distribution = sgs::Distribution::empirical;
-    const auto expected = sgs::simulate_surface_cells(grid,base,points,{},o,{},secondary);
-    check(!rho->isEnabled() && s.generateSgs(grid,base,points,{},maps)==expected, "SGS correlation estimate");
-    QTemporaryDir directory;
-    check(directory.isValid(), "Cannot write secondary settings");
-    QSettings storage(directory.filePath("secondary.ini"), QSettings::IniFormat);
-    data->saveSettings(storage);
-    ui::OptionGaussForm restored;
-    check(restored.model()->restoreSettings(storage) && !restored.isValid(), "Missing saved map not detected");
-    restored.setSecondaryVariables({"map"});
-    check(restored.isValid() && restored.model()->getCorrelationCoefficient()==-.6 &&
-          restored.model()->settings().generateSgs(grid,base,points,{},maps)==expected, "Secondary round trip");
-    storage.setValue("cokriging/correlation_coefficient",1.01);
-    check(!restored.model()->restoreSettings(storage), "Invalid stored correlation accepted");
+    const auto expectedSgs = sgs::simulate_surface_cells(grid,base,points,{},o);
+    check(s.generateSgs(grid,base,points)==expectedSgs, "Empirical distribution did not reach SGS");
 
     data->setMethod(Data::Method::GRFS);
-    check(data->getDistribution()==Data::Distribution::EMPIRICAL && group->isVisible(), "Lost shared controls");
+    check(data->getDistribution()==Data::Distribution::EMPIRICAL, "Lost shared distribution");
     const surface_grfs::Grid nodes{4,2,0,0,1,1};
     const std::vector<surface_grfs::Point> observations{{0,0,13},{1,0,17}};
     surface_grfs::Options go;
     go.distribution = surface_grfs::Distribution::empirical;
     go.minimum = go.maximum = 25;
     go.minimum_relative = go.maximum_relative = true;
-    go.colocated_cokriging = go.estimate_correlation = true;
-    check(s.generateGrfs(nodes,observations,base,maps)==
-          surface_grfs::Simulator(nodes,{},observations,base,go,secondary).generate(18), "GRFS secondary selection");
+    const auto expectedGrfs = surface_grfs::Simulator(nodes,{},observations,base,go).generate(18);
+    check(s.generateGrfs(nodes,observations,base)==expectedGrfs, "Empirical distribution with GRFS trend");
+
+    QTemporaryDir directory;
+    check(directory.isValid(), "Cannot write legacy settings");
+    QSettings legacy(directory.filePath("legacy.ini"), QSettings::IniFormat);
+    data->saveSettings(legacy);
+    legacy.setValue("cokriging/colocated_cokriging", true);
+    legacy.setValue("cokriging/secondary_variable", "missing map");
+    legacy.setValue("cokriging/correlation_coefficient", -.6);
+    legacy.setValue("cokriging/estimate_correlation", true);
+    for (auto method : {Data::Method::SGS, Data::Method::GRFS}) {
+        legacy.setValue("algorithm", int(method));
+        ui::OptionGaussForm restored;
+        check(restored.model()->restoreSettings(legacy) && restored.isValid(),
+              "Obsolete secondary map blocked loading settings");
+        for (auto name : {"cokrigingBox", "cokrigingLayout", "secondaryVariableLabel", "secondaryVariableCombo",
+                          "correlationLabel", "correlationEdit", "estimateCorrelationCheckBox"})
+            check(!restored.findChild<QObject*>(QString::fromLatin1(name)), "Obsolete cokriging control");
+        const auto& loaded = restored.model()->settings();
+        if (method == Data::Method::SGS)
+            check(loaded.generateSgs(grid,base,points)==expectedSgs, "Legacy cokriging changed SGS");
+        else
+            check(loaded.generateGrfs(nodes,observations,base)==expectedGrfs, "Legacy cokriging changed GRFS");
+        const auto output = directory.filePath(method == Data::Method::SGS ? "sgs.ini" : "grfs.ini");
+        QSettings clean(output, QSettings::IniFormat);
+        restored.model()->saveSettings(clean);
+        check(clean.contains("algorithm") && !clean.childGroups().contains(QStringLiteral("cokriging")),
+              "Saved settings retained obsolete cokriging keys");
+    }
+    legacy.setValue("cokriging/correlation_coefficient", "invalid");
+    ui::OptionGaussForm restored;
+    check(restored.model()->restoreSettings(legacy) && restored.isValid(),
+          "Obsolete correlation was still validated");
+
     data->setDistribution(Data::Distribution::NORMAL);
     check(!fit->isVisible(), "SGS statistics leaked into GRFS");
     data->setMethod(Data::Method::SGS);
     check(fit->isVisible(), "SGS statistics lost on switch");
-    auto external = s;
-    external.estimateCorrelation = false;
-    external.correlationCoefficient = .25;
-    restored.model()->setSettings(external);
-    check(restored.isValid() && restored.model()->getSecondaryVariable()=="map" &&
-          restored.model()->getCorrelationCoefficient()==.25 && !restored.model()->getEstimateCorrelation(),
-          "External correlation lost");
 }
 } // namespace
 
@@ -597,7 +586,7 @@ int main(int argc, char** argv) {
         simulateFromDialog();
         stochasticForm();
         grfsDistributionForm();
-        sharedDistributionAndCokriging();
+        sharedDistribution();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Form test failed: " << e.what() << '\n';

@@ -59,7 +59,7 @@ void editSurface(QWidget* parent, gaussian_surface::FormSettings& saved,
 
 ### Виджет SGS и GRFS
 
-Для самостоятельных алгоритмов из `sgs.hpp` и `surface_grfs.hpp` используйте
+Для самостоятельных алгоритмов из `sgs.h` и `surface_grfs.h` используйте
 [OptionGaussForm](../ui/OptionGaussForm.ui). Виджет создаёт собственную модель
 и сразу записывает в неё корректные изменения. Пример подключения в окне приложения
 с кнопкой расчёта `runButton` и компоновкой `layout` приведён ниже.
@@ -106,12 +106,17 @@ if (settings.algorithm == gaussian_surface::ui::SurfaceAlgorithm::SGS) {
 При включённой проверке диапазона выход итоговых отметок за границы вызывает
 `std::range_error`. Это сохраняет точную привязку к контрольным точкам.
 
-Настройки кригинга и числа соседей SGS и GRFS хранятся независимо.
+Для каждого алгоритма отдельно выберите вид кригинга («Простой» или
+«Обыкновенный») и задайте максимальное число соседей.
 В GRFS переключите «Поиск точек» на «Локальный», чтобы изменить «Максимум соседей»
 и «Приближённый поиск». Коэффициент «Расширение FFT» равен 1 по умолчанию.
 [Описание режимов и ограничений](surface-grfs.md#настройки-кригинга-и-fft).
 
-Разделы «Распределение» и «Совместный кригинг со второй картой» общие для SGS и GRFS. Выбор сохраняется при переключении методов. Для совместимости с предыдущими настройками ключи распределения остались в группе `grfs/`. В режиме «Гауссово по вариограмме» сохраняется прежний расчёт. В режимах «По исходным данным» и «Нормальное» при наличии базы среднее, разброс и границы относятся к отклонениям от базы. Анизотропию задаёт приложение.
+Раздел «Распределение» общий для SGS и GRFS. Выбор сохраняется при переключении
+методов. Для совместимости с предыдущими настройками ключи распределения
+остались в группе `grfs/`. При загрузке форма игнорирует старые ключи `cokriging/`.
+В режимах «По исходным данным» и «Нормальное» при наличии базы среднее,
+разброс и границы относятся к отклонениям от базы.
 
 - [SGS с взвешенными точками и примером оценки](sgs.md#распределение-и-взвешенные-точки)
 - [GRFS с билинейными наблюдениями](surface-grfs.md#распределение-высот)
@@ -124,38 +129,27 @@ const auto stats = sgs::estimate_statistics(cellGrid, base, weightedPoints);
 form->setDistributionStatistics(stats.mean, stats.standard_deviation, stats.minimum, stats.maximum);
 ```
 
-Приложение передаёт список доступных вторичных карт. Выбор сохраняется по имени. В автономной сборке карты передаются как `QMap<QString, std::vector<double>>`. Сетки должны совпадать с сеткой соответствующего метода. Когда совместный кригинг отключён, карты можно опустить.
-
-```cpp
-form->setSecondaryVariables(maps.keys());
-// После выбора параметров и проверки form->isValid()
-const auto settings = form->model()->settings();
-if (settings.algorithm == gaussian_surface::ui::SurfaceAlgorithm::SGS)
-    result = settings.generateSgs(cellGrid, base, weightedPoints, {}, maps);
-else
-    result = settings.generateGrfs(nodeGrid, points, trend, maps);
-```
-
 ### Подключение к внешнему CalcSurface
 
-Внешнее приложение предоставляет `CalcSurface_OptionForm.h`, сетку, ковариацию и карты. Для файла `CalcSurface_OptionGaussForm.ui` оставьте имя класса `OptionGaussForm`, чтобы UIC создал `Ui::OptionGaussForm`. Используйте имена файлов из примера при переносе трёх файлов формы в CalcSurface. После переименования обновите включения и перезапустите UIC и MOC.
+Внешнее приложение предоставляет `CalcSurface_OptionForm.h`, сетку, контрольные
+точки, базовую поверхность и ковариацию. Переносите `CalcSurface_OptionGaussForm.h`,
+`CalcSurface_OptionGaussForm.cpp` и `CalcSurface_OptionGaussForm.ui` из одной версии.
+В файле `.ui` оставьте имя класса `OptionGaussForm`, чтобы UIC создал
+`Ui::OptionGaussForm`. После переименования обновите включения и перезапустите UIC и MOC.
 
-Для подключения `sgs.hpp` добавьте каталог с `Eigen/Core` и `Eigen/Cholesky` в пути поиска заголовков приложения.
+Для подключения `sgs.h` добавьте каталог с `Eigen/Core` и `Eigen/Cholesky` в пути поиска заголовков приложения.
 
 ```cpp
 #include "CalcSurface_OptionGaussForm.h"
-#include "sgs.hpp"
-#include "surface_grfs.hpp"
+#include "sgs.h"
+#include "surface_grfs.h"
 #include <QRandomGenerator>
 
 template<class Options>
 void applyDistribution(const GeoOperations::CalcSurface::OptionGaussData &data, Options &options)
 {
     using Data = GeoOperations::CalcSurface::OptionGaussData;
-    using Distribution = gaussian_surface::marginal::Distribution;
-    options.colocated_cokriging = data.getColocatedCokriging();
-    options.estimate_correlation = data.getEstimateCorrelation();
-    options.correlation_coefficient = data.getCorrelationCoefficient();
+    using Distribution = decltype(options.distribution);
     if (data.getDistribution() == Data::Distribution::GAUSSIAN)
         return;
 
@@ -211,20 +205,20 @@ surface_grfs::Options grfsOptions(const GeoOperations::CalcSurface::OptionGaussD
 }
 ```
 
-Перед расчётом проверьте `form->isValid()`. Выбранную карту найдите по `data.getSecondaryVariable()` и передайте её вектор как `secondary`. Если совместный кригинг выключен, передайте пустой вектор. Проверяйте наличие выбранной карты при каждом запуске. Замените полуоси и угол поиска SGS параметрами внешней анизотропии, если она включена.
+Перед расчётом проверьте `form->isValid()`. Если включена внешняя анизотропия,
+задайте в `opt.search` полуоси и угол поиска SGS до вызова `simulate_surface_cells`.
 
 ```cpp
 // Ветка SGS
-const auto opt = sgsOptions(data);
-const auto heights = sgs::simulate_surface_cells(cellGrid, base, weightedPoints,
-                                                 covariance, opt, {}, secondary);
+auto opt = sgsOptions(data);
+const auto heights = sgs::simulate_surface_cells(cellGrid, base, weightedPoints, covariance, opt);
 ```
 
 ```cpp
 // Ветка GRFS
 const auto opt = grfsOptions(data);
 const auto seed = data.getSeedEnable() ? data.getSeed() : QRandomGenerator::global()->generate64();
-const surface_grfs::Simulator sim(nodeGrid, covariance, points, trend, opt, secondary);
+const surface_grfs::Simulator sim(nodeGrid, covariance, points, trend, opt);
 const auto heights = sim.generate(seed);
 ```
 
@@ -342,7 +336,8 @@ SGS последовательно вычисляет локальные усл�
 
 `kriging = Simple` использует известный средний тренд. `Ordinary` оценивает
 локальное среднее через дополнительное условие на сумму весов кригинга.
-Обычный кригинг поддерживается только в SGS.
+В `simulator.h` обычный кригинг поддерживается только в SGS.
+В [виджете SGS и GRFS](#виджет-sgs-и-grfs) он доступен для обоих алгоритмов.
 
 `method = Spectral` выбирает исходный FFT-метод с глобальным обусловливанием.
 Настройки локального поиска и multigrid относятся к SGS. Спектральный вариант
@@ -430,9 +425,8 @@ settings.seed = 32543;
 диагностики для каждого потока. Параллелить рекомендуется независимые
 реализации. Обход узлов внутри SGS последовательный.
 
-Модуль работает с конечными значениями на полной прямоугольной сетке.
+Модуль `simulator.h` работает с конечными значениями на полной прямоугольной сетке.
 Даже в `PointsOnly` массив должен иметь размер `nx*ny` и содержать конечные
-значения; для задания одной геометрии заполните его нулями.
-Маски NoData, разломы и collocated co-kriging не реализованы; co-kriging на
-предоставленном скриншоте выключен. Вычислительные ограничения задаются через
-`Limits`: число контрольных точек, узлов сетки и узлов FFT-вложения.
+значения. Для задания одной геометрии заполните его нулями.
+Модуль не поддерживает маски NoData, разломы и совместный кригинг.
+Через `Limits` можно ограничить число контрольных точек, узлов сетки и узлов FFT-вложения.

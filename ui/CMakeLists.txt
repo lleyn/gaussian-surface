@@ -26,7 +26,7 @@ target_include_directories(gaussian_surface_form PUBLIC
 target_compile_features(gaussian_surface_form PUBLIC cxx_std_17)
 target_link_libraries(gaussian_surface_form PUBLIC Qt${QT_VERSION_MAJOR}::Widgets Threads::Threads)
 
-# The public CalcSurface_OptionForm.h includes sgs.hpp, which requires Eigen.
+# The public CalcSurface_OptionForm.h includes sgs.h, which requires Eigen.
 if(TARGET gaussian_surface::sgs)
     target_link_libraries(gaussian_surface_form PUBLIC gaussian_surface::sgs)
 elseif(GAUSSIAN_SURFACE_EIGEN_DIR)

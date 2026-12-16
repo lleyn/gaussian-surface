@@ -6,7 +6,6 @@
 
 #include <QPointer>
 #include <QSharedPointer>
-#include <QStringList>
 
 namespace GeoOperations { namespace CalcSurface
 {
@@ -52,10 +51,6 @@ namespace GeoOperations { namespace CalcSurface
         bool m_approximate_search;
         qreal m_simulation_extent_factor;
 
-        bool m_colocated_cokriging;
-        QString m_secondary_variable;
-        qreal m_correlation_coefficient;
-        bool m_estimate_correlation;
         Distribution m_distribution;
         bool m_estimate_normal;
         qreal m_normal_mean;
@@ -133,18 +128,6 @@ namespace GeoOperations { namespace CalcSurface
         qreal getSimulationExtentFactor() const { return m_simulation_extent_factor; }
         void setSimulationExtentFactor(qreal value) { m_simulation_extent_factor = value; emit modelDataChanged(true); }
 
-        bool getColocatedCokriging() const { return m_colocated_cokriging; }
-        void setColocatedCokriging(bool value) { m_colocated_cokriging = value; emit modelDataChanged(true); }
-
-        QString getSecondaryVariable() const { return m_secondary_variable; }
-        void setSecondaryVariable(const QString &value) { m_secondary_variable = value; emit modelDataChanged(true); }
-
-        qreal getCorrelationCoefficient() const { return m_correlation_coefficient; }
-        void setCorrelationCoefficient(qreal value) { m_correlation_coefficient = value; emit modelDataChanged(true); }
-
-        bool getEstimateCorrelation() const { return m_estimate_correlation; }
-        void setEstimateCorrelation(bool value) { m_estimate_correlation = value; emit modelDataChanged(true); }
-
         Distribution getDistribution() const { return m_distribution; }
         void setDistribution(Distribution value) { m_distribution = value; emit modelDataChanged(true); }
 
@@ -217,7 +200,6 @@ namespace GeoOperations { namespace CalcSurface
         OptionGaussData *model() const { return m_options.data(); }
         void updateWidget() override;
         void setDataRange(qreal min, qreal max);
-        void setSecondaryVariables(const QStringList &names);
         void setDistributionStatistics(qreal mean, qreal deviation);
         void setDistributionStatistics(qreal mean, qreal deviation, qreal minimum, qreal maximum);
         bool isValid() const { return !m_options.isNull() && m_valid; }
@@ -251,11 +233,6 @@ namespace GeoOperations { namespace CalcSurface
         void on_grfsMaxNeighborsEdit_editingFinished();
         void on_approximateSearchCheckBox_clicked(bool check);
         void on_simulationExtentFactorEdit_editingFinished();
-
-        void on_cokrigingBox_clicked(bool check);
-        void on_secondaryVariableCombo_activated(int index);
-        void on_correlationEdit_editingFinished();
-        void on_estimateCorrelationCheckBox_clicked(bool check);
 
         void on_distributionCombo_activated(int index);
         void on_estimateNormalCheckBox_clicked(bool check);

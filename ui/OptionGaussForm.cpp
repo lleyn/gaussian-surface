@@ -28,9 +28,6 @@ OptionGaussData::OptionGaussData(QObject *parent)
       m_grfs_max_neighbors(12),
       m_approximate_search(false),
       m_simulation_extent_factor(1),
-      m_colocated_cokriging(false),
-      m_correlation_coefficient(0.8),
-      m_estimate_correlation(false),
       m_distribution(Distribution::GAUSSIAN),
       m_estimate_normal(false),
       m_normal_mean(0),
@@ -75,11 +72,6 @@ int OptionGaussData::saveSettings(GeoSettingsWrapper &gsw) const
     gsw.setValue("grfs/max_neighbors", QString::number(m_grfs_max_neighbors));
     gsw.setValue("grfs/approximate_search", m_approximate_search);
     gsw.setValue("grfs/simulation_extent_factor", m_simulation_extent_factor);
-
-    gsw.setValue("cokriging/colocated_cokriging", m_colocated_cokriging);
-    gsw.setValue("cokriging/secondary_variable", m_secondary_variable);
-    gsw.setValue("cokriging/correlation_coefficient", m_correlation_coefficient);
-    gsw.setValue("cokriging/estimate_correlation", m_estimate_correlation);
 
     // Retain the original distribution keys for existing CalcSurface projects.
     gsw.setValue("grfs/distribution", static_cast<int>(m_distribution));
@@ -148,11 +140,6 @@ bool OptionGaussData::restoreSettings(GeoSettingsWrapper &gsw)
     data.m_approximate_search = gsw.value("grfs/approximate_search", data.m_approximate_search).toBool();
     data.m_simulation_extent_factor = gsw.value("grfs/simulation_extent_factor", data.m_simulation_extent_factor).toReal(&ok);
     if (!ok) return false;
-    data.m_colocated_cokriging = gsw.value("cokriging/colocated_cokriging", data.m_colocated_cokriging).toBool();
-    data.m_secondary_variable = gsw.value("cokriging/secondary_variable", data.m_secondary_variable).toString();
-    data.m_correlation_coefficient = gsw.value("cokriging/correlation_coefficient", data.m_correlation_coefficient).toReal(&ok);
-    if (!ok) return false;
-    data.m_estimate_correlation = gsw.value("cokriging/estimate_correlation", data.m_estimate_correlation).toBool();
     data.m_distribution = static_cast<Distribution>(gsw.value("grfs/distribution", static_cast<int>(data.m_distribution)).toInt(&ok));
     if (!ok) return false;
     data.m_estimate_normal = gsw.value("grfs/estimate_normal", data.m_estimate_normal).toBool();
@@ -201,10 +188,6 @@ bool OptionGaussData::restoreSettings(GeoSettingsWrapper &gsw)
     m_grfs_max_neighbors = data.m_grfs_max_neighbors;
     m_approximate_search = data.m_approximate_search;
     m_simulation_extent_factor = data.m_simulation_extent_factor;
-    m_colocated_cokriging = data.m_colocated_cokriging;
-    m_secondary_variable = data.m_secondary_variable;
-    m_correlation_coefficient = data.m_correlation_coefficient;
-    m_estimate_correlation = data.m_estimate_correlation;
     m_distribution = data.m_distribution;
     m_estimate_normal = data.m_estimate_normal;
     m_normal_mean = data.m_normal_mean;
@@ -253,10 +236,6 @@ QString OptionGaussData::validationError() const
         return tr("Укажите положительное количество соседей GRFS.");
     if (!std::isfinite(m_simulation_extent_factor) || m_simulation_extent_factor < 0)
         return tr("Коэффициент расширения FFT должен быть конечным и неотрицательным.");
-    if (m_colocated_cokriging && m_secondary_variable.trimmed().isEmpty())
-        return tr("Выберите вторичную карту для совместного кригинга.");
-    if (!std::isfinite(m_correlation_coefficient) || std::abs(m_correlation_coefficient) > 1)
-        return tr("Коэффициент корреляции должен быть от −1 до 1.");
     if (m_distribution < Distribution::GAUSSIAN || m_distribution > Distribution::NORMAL)
         return tr("Выберите распределение.");
     if (m_minimum_mode < BoundMode::AUTOMATIC || m_minimum_mode > BoundMode::RELATIVE ||
@@ -316,7 +295,6 @@ OptionGaussForm::OptionGaussForm(QWidget *parent)
         combo->addItem(tr("Запас, %"), static_cast<int>(OptionGaussData::BoundMode::RELATIVE));
     }
 
-    setSecondaryVariables({});
     minmaxButton->hide();
     setModel(new OptionGaussData(this));
 }
@@ -407,18 +385,7 @@ void OptionGaussForm::updateWidget()
     setMinMaxEnabled(m_options->getMinMax());
     setSeedEnabled(m_options->getSeedEnable());
     meanEdit->setEnabled(m_options->getMeanEnable());
-    cokrigingBox->setChecked(m_options->getColocatedCokriging());
-    const int index = secondaryVariableCombo->findData(m_options->getSecondaryVariable());
-    secondaryVariableCombo->setCurrentIndex(index < 0 ? 0 : index);
-    estimateCorrelationCheckBox->setChecked(m_options->getEstimateCorrelation());
-    const bool estimate = m_options->getEstimateCorrelation();
-    correlationEdit->setEnabled(m_options->getColocatedCokriging() && !estimate);
-    correlationEdit->setSpecialValueText(estimate ? tr("Авто") : QString());
-    correlationEdit->setValue(estimate ? correlationEdit->minimum() : m_options->getCorrelationCoefficient());
-    if (m_options->getColocatedCokriging() && index < 0)
-        showError(tr("Карта «%1» недоступна. Выберите другую карту.").arg(m_options->getSecondaryVariable()));
-    else
-        showError(m_options->validationError());
+    showError(m_options->validationError());
 }
 
 void OptionGaussForm::setMethodEnabled(OptionGaussData::Method method)
@@ -475,18 +442,6 @@ void OptionGaussForm::setBoundEdit(QDoubleSpinBox *edit, OptionGaussData::BoundM
     edit->setEnabled(!automatic);
     edit->setSpecialValueText(automatic ? tr("—") : QString());
     edit->setValue(automatic ? edit->minimum() : value);
-}
-
-void OptionGaussForm::setSecondaryVariables(const QStringList &names)
-{
-    secondaryVariableCombo->clear();
-    secondaryVariableCombo->addItem(tr("Выберите карту"), QString());
-    for (const auto &name : names)
-        if (!name.trimmed().isEmpty() && secondaryVariableCombo->findData(name) < 0)
-            secondaryVariableCombo->addItem(name, name);
-
-    if (!m_options.isNull())
-        updateWidget();
 }
 
 void OptionGaussForm::setDistributionStatistics(qreal mean, qreal deviation)
@@ -709,30 +664,6 @@ void OptionGaussForm::on_simulationExtentFactorEdit_editingFinished()
 }
 
 // Shared SGS and GRFS settings
-
-void OptionGaussForm::on_cokrigingBox_clicked(bool check)
-{
-    if (!m_options.isNull())
-        m_options->setColocatedCokriging(check);
-}
-
-void OptionGaussForm::on_secondaryVariableCombo_activated(int index)
-{
-    if (!m_options.isNull() && index >= 0)
-        m_options->setSecondaryVariable(secondaryVariableCombo->itemData(index).toString());
-}
-
-void OptionGaussForm::on_correlationEdit_editingFinished()
-{
-    if (!m_options.isNull() && !m_options->getEstimateCorrelation())
-        m_options->setCorrelationCoefficient(correlationEdit->value());
-}
-
-void OptionGaussForm::on_estimateCorrelationCheckBox_clicked(bool check)
-{
-    if (!m_options.isNull())
-        m_options->setEstimateCorrelation(check);
-}
 
 void OptionGaussForm::on_distributionCombo_activated(int index)
 {

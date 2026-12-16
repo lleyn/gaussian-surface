@@ -1,5 +1,5 @@
-#ifndef GAUSSIAN_SURFACE_SGS_HPP
-#define GAUSSIAN_SURFACE_SGS_HPP
+#ifndef GAUSSIAN_SURFACE_SGS_H
+#define GAUSSIAN_SURFACE_SGS_H
 
 // Independent sequential Gaussian simulation on a Cartesian 3-D grid, C++17 and Eigen 3.4.
 // A random path visits every active, unknown cell. Each draw conditions on
@@ -92,10 +92,10 @@
 #include <utility>
 #include <vector>
 
-// Keep this block identical in sgs.hpp and surface_grfs.hpp. Either header
+// Keep this block identical in sgs.h and surface_grfs.h. Either header
 // works alone, and the shared guard preserves type identity in both orders.
-#ifndef GAUSSIAN_SURFACE_DISTRIBUTION_HPP
-#define GAUSSIAN_SURFACE_DISTRIBUTION_HPP
+#ifndef GAUSSIAN_SURFACE_DISTRIBUTION_H
+#define GAUSSIAN_SURFACE_DISTRIBUTION_H
 
 namespace gaussian_surface::marginal {
 
@@ -276,7 +276,7 @@ public:
 
 } // namespace gaussian_surface::marginal
 
-#endif // GAUSSIAN_SURFACE_DISTRIBUTION_HPP
+#endif // GAUSSIAN_SURFACE_DISTRIBUTION_H
 
 namespace sgs {
 
@@ -1228,4 +1228,4 @@ inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid &grid,
 }
 
 } // namespace sgs
-#endif // GAUSSIAN_SURFACE_SGS_HPP
+#endif // GAUSSIAN_SURFACE_SGS_H

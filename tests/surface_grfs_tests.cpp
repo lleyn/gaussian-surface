@@ -1,4 +1,4 @@
-#include "gaussian_surface/surface_grfs.hpp"
+#include "gaussian_surface/surface_grfs.h"
 
 #include <algorithm>
 #include <array>

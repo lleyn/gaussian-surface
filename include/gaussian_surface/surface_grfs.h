@@ -1,5 +1,5 @@
-#ifndef GAUSSIAN_SURFACE_SURFACE_GRFS_HPP
-#define GAUSSIAN_SURFACE_SURFACE_GRFS_HPP
+#ifndef GAUSSIAN_SURFACE_SURFACE_GRFS_H
+#define GAUSSIAN_SURFACE_SURFACE_GRFS_H
 
 // Independent C++17 conditional Gaussian simulator for a regular XY node grid.
 // One Simulator prepares an embedding and a kriging system or search tree; generate(seed)
@@ -51,10 +51,10 @@
 #include <utility>
 #include <vector>
 
-// Keep this block identical in sgs.hpp and surface_grfs.hpp. Either header
+// Keep this block identical in sgs.h and surface_grfs.h. Either header
 // works alone, and the shared guard preserves type identity in both orders.
-#ifndef GAUSSIAN_SURFACE_DISTRIBUTION_HPP
-#define GAUSSIAN_SURFACE_DISTRIBUTION_HPP
+#ifndef GAUSSIAN_SURFACE_DISTRIBUTION_H
+#define GAUSSIAN_SURFACE_DISTRIBUTION_H
 
 namespace gaussian_surface::marginal {
 
@@ -235,7 +235,7 @@ public:
 
 } // namespace gaussian_surface::marginal
 
-#endif // GAUSSIAN_SURFACE_DISTRIBUTION_HPP
+#endif // GAUSSIAN_SURFACE_DISTRIBUTION_H
 
 namespace surface_grfs {
 
@@ -1333,4 +1333,4 @@ public:
 };
 
 }  // namespace surface_grfs
-#endif  // GAUSSIAN_SURFACE_SURFACE_GRFS_HPP
+#endif  // GAUSSIAN_SURFACE_SURFACE_GRFS_H

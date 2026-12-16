@@ -1,8 +1,8 @@
 // Output is CSV. All timers exclude input conversion,
 // correctness checks and CSV I/O. Cold calls include preparation and the first draw.
-#include "gaussian_surface/sgs.hpp"
+#include "gaussian_surface/sgs.h"
 #include "gaussian_surface/simulator.h"
-#include "gaussian_surface/surface_grfs.hpp"
+#include "gaussian_surface/surface_grfs.h"
 
 #include <algorithm>
 #include <chrono>
