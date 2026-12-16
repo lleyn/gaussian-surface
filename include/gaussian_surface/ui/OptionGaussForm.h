@@ -1,95 +1,191 @@
-#pragma once
+#ifndef CALCSURFACE_OPTIONGAUSSFORM_H
+#define CALCSURFACE_OPTIONGAUSSFORM_H
 
-#include "../sgs.hpp"
-#include "../surface_grfs.hpp"
+#include "CalcSurface_OptionForm.h"
+#include "ui_OptionGaussForm.h"
 
 #include <QPointer>
 #include <QSharedPointer>
-#include <QWidget>
-#include <memory>
 
-class QSettings;
-namespace Ui { class OptionGaussForm; }
+namespace GeoOperations { namespace CalcSurface
+{
+    class OptionGaussData : public OptionData
+    {
+        Q_OBJECT
 
-namespace gaussian_surface::ui {
+        static constexpr int def_model_func = static_cast<int>(ModelFunction::SPHERICAL);
+        static constexpr int def_radius = 2000;
+        static constexpr int def_seed = 123456;
 
-enum class SurfaceAlgorithm { SGS, GRFS };
+    public:
+        enum class Method { SGS, GRFS };
+        enum class Kriging { SIMPLE, ORDINARY };
+        enum class GrfsModel { SPHERICAL, EXPONENTIAL, GAUSSIAN, MATERN32 };
 
-// A copyable snapshot for the calculation thread. Distances are in XY units,
-// azimuths clockwise from north, variances in squared elevation units.
-struct SurfaceSimulationSettings {
-    SurfaceAlgorithm algorithm = SurfaceAlgorithm::SGS;
-    sgs::Kernel sgsKernel = sgs::Kernel::spherical;
-    surface_grfs::Kernel grfsKernel = surface_grfs::Kernel::spherical;
-    double nugget = 0, partialSill = 1;
-    double majorRange = 2000, minorRange = 2000, azimuth = 0;
-    bool fixedSeed = false;
-    std::uint64_t seed = 123456;
-    bool checkRange = false;
-    double minimum = 0, maximum = 0;
+    protected:
+        Method m_method;
+        ModelFunction m_model_func;
+        GrfsModel m_grfs_model;
+        qreal m_radius_influence;
+        qreal m_partial_sill;
+        qreal m_nugget;
 
-    sgs::Kriging kriging = sgs::Kriging::simple;
-    double residualMean = 0;
-    double searchMajor = 2000, searchMinor = 2000, searchAzimuth = 0;
-    std::size_t maxNeighbors = 16;
+        bool m_minmax;
+        qreal m_min;
+        qreal m_max;
 
-    bool useMean = false;
-    double mean = 0;
-    std::size_t fftThreads = 1;
-    std::size_t maxEmbeddingNodes = 16 * 1024 * 1024;
-    std::size_t maxControlPoints = 2048;
+        bool m_seed_enable;
+        quint64 m_seed;
 
-    QString validationError() const;
-    std::vector<double> generateSgs(const sgs::SurfaceCellGrid& grid, const std::vector<double>& base,
-                                    const std::vector<sgs::SurfacePoint>& points,
-                                    const std::vector<int>& regions = {}) const;
-    std::vector<double> generateGrfs(const surface_grfs::Grid& grid,
-                                     const std::vector<surface_grfs::Point>& points,
-                                     std::vector<double> trend = {}) const;
-};
+        Kriging m_kriging;
+        qreal m_residual_mean;
+        qreal m_search_radius;
+        quint64 m_max_neighbors;
 
-class OptionGaussData final : public QObject {
-    Q_OBJECT
-public:
-    using QObject::QObject;
-    const SurfaceSimulationSettings& settings() const noexcept { return settings_; }
-    void setSettings(const SurfaceSimulationSettings& settings);
-    void saveSettings(QSettings& storage) const;
-    bool restoreSettings(QSettings& storage);
+        bool m_mean_enable;
+        qreal m_mean;
+        quint64 m_fft_threads;
+        quint64 m_max_embedding_nodes;
+        quint64 m_max_control_points;
 
-signals:
-    void modelDataChanged(bool changed);
+    public:
+        explicit OptionGaussData(QObject *parent = nullptr);
 
-private:
-    SurfaceSimulationSettings settings_;
-};
+        Method getMethod() const { return m_method; }
+        void setMethod(Method value) { m_method = value; emit modelDataChanged(true); }
 
-// Embeddable editor. Valid edits are applied immediately. The parent can
-// disable its calculation button while a field is invalid.
-class OptionGaussForm final : public QWidget {
-    Q_OBJECT
-public:
-    explicit OptionGaussForm(QWidget* parent = nullptr);
-    ~OptionGaussForm() override;
+        ModelFunction getModelFunction() const { return m_model_func; }
+        void setModelFunction(ModelFunction value) { m_model_func = value; emit modelDataChanged(true); }
 
-    OptionGaussData* model() const { return model_.data(); }
-    void setModel(OptionGaussData* model);
-    QSharedPointer<OptionGaussData> createOption(bool install = true);
-    void updateWidget();
-    bool isValid() const { return model_ && valid_; }
-    void setDataRange(double minimum, double maximum);
+        GrfsModel getGrfsModel() const { return m_grfs_model; }
+        void setGrfsModel(GrfsModel value) { m_grfs_model = value; emit modelDataChanged(true); }
 
-signals:
-    void validityChanged(bool valid);
+        qreal getRadiusInfluence() const { return m_radius_influence; }
+        void setRadiusInfluence(qreal value) { m_radius_influence = value; emit modelDataChanged(true); }
 
-private:
-    void readControls();
-    void showError(const QString& message);
+        qreal getPartialSill() const { return m_partial_sill; }
+        void setPartialSill(qreal value) { m_partial_sill = value; emit modelDataChanged(true); }
 
-    std::unique_ptr<::Ui::OptionGaussForm> ui_;
-    QPointer<OptionGaussData> model_;
-    bool updating_ = false, valid_ = false;
-    double dataMin_ = 0, dataMax_ = 0;
-};
+        qreal getNugget() const { return m_nugget; }
+        void setNugget(qreal value) { m_nugget = value; emit modelDataChanged(true); }
 
-} // namespace gaussian_surface::ui
+        bool getMinMax() const { return m_minmax; }
+        void setMinMax(bool value) { m_minmax = value; emit modelDataChanged(true); }
+
+        qreal getMinMax_Min() const { return m_min; }
+        void setMinMax_Min(qreal value) { m_min = value; emit modelDataChanged(true); }
+
+        qreal getMinMax_Max() const { return m_max; }
+        void setMinMax_Max(qreal value) { m_max = value; emit modelDataChanged(true); }
+
+        bool getSeedEnable() const { return m_seed_enable; }
+        void setSeedEnable(bool value) { m_seed_enable = value; emit modelDataChanged(true); }
+
+        quint64 getSeed() const { return m_seed; }
+        void setSeed(quint64 value) { m_seed = value; emit modelDataChanged(true); }
+
+        Kriging getKriging() const { return m_kriging; }
+        void setKriging(Kriging value) { m_kriging = value; emit modelDataChanged(true); }
+
+        qreal getResidualMean() const { return m_residual_mean; }
+        void setResidualMean(qreal value) { m_residual_mean = value; emit modelDataChanged(true); }
+
+        qreal getSearchRadius() const { return m_search_radius; }
+        void setSearchRadius(qreal value) { m_search_radius = value; emit modelDataChanged(true); }
+
+        quint64 getMaxNeighbors() const { return m_max_neighbors; }
+        void setMaxNeighbors(quint64 value) { m_max_neighbors = value; emit modelDataChanged(true); }
+
+        bool getMeanEnable() const { return m_mean_enable; }
+        void setMeanEnable(bool value) { m_mean_enable = value; emit modelDataChanged(true); }
+
+        qreal getMean() const { return m_mean; }
+        void setMean(qreal value) { m_mean = value; emit modelDataChanged(true); }
+
+        quint64 getFftThreads() const { return m_fft_threads; }
+        void setFftThreads(quint64 value) { m_fft_threads = value; emit modelDataChanged(true); }
+
+        quint64 getMaxEmbeddingNodes() const { return m_max_embedding_nodes; }
+        void setMaxEmbeddingNodes(quint64 value) { m_max_embedding_nodes = value; emit modelDataChanged(true); }
+
+        quint64 getMaxControlPoints() const { return m_max_control_points; }
+        void setMaxControlPoints(quint64 value) { m_max_control_points = value; emit modelDataChanged(true); }
+
+        int saveSettings(GeoSettingsWrapper &gsw) const override;
+        void restoreSettings(GeoSettingsWrapper &gsw, int version) override;
+        bool restoreSettings(GeoSettingsWrapper &gsw);
+        QString validationError() const;
+
+#ifdef GAUSSIAN_SURFACE_STANDALONE
+        const gaussian_surface::ui::SurfaceSimulationSettings &settings() const { return m_settings; }
+        void setSettings(const gaussian_surface::ui::SurfaceSimulationSettings &settings);
+    private:
+        void updateSettings();
+        gaussian_surface::ui::SurfaceSimulationSettings m_settings;
+#endif
+    };
+
+    class OptionGaussForm : public OptionForm, private Ui::OptionGaussForm
+    {
+        Q_OBJECT
+
+    protected:
+        QPointer<OptionGaussData> m_options;
+
+    public:
+        explicit OptionGaussForm(QWidget *parent = nullptr);
+        ~OptionGaussForm() override;
+
+        Algorithms::algorithm algorithm() const override { return Algorithms::algorithm::gauss; }
+        SupportedFeatures supportedFeatures() const override { return SupportAnizotropy; }
+        QSharedPointer<OptionData> createOption(bool doInstallOption) override;
+        QSharedPointer<OptionGaussData> createOption();
+        void setModel(OptionGaussData *options);
+        OptionGaussData *model() const { return m_options.data(); }
+        void updateWidget() override;
+        void setDataRange(qreal min, qreal max);
+        bool isValid() const { return !m_options.isNull() && m_valid; }
+
+    signals:
+        void validityChanged(bool valid);
+
+    private slots:
+        void on_algorithmCombo_activated(int index);
+        void on_variogrammSelectCombo_activated(int index);
+        void on_grfsModelCombo_activated(int index);
+        void on_radiusInfluenceEdit_editingFinished();
+        void on_partialSillEdit_editingFinished();
+        void on_nuggetEdit_editingFinished();
+
+        void on_minmaxCheckBox_clicked(bool check);
+        void on_minSpinBox_editingFinished();
+        void on_maxSpinBox_editingFinished();
+        void on_minmaxButton_clicked();
+
+        void on_seedCheckBox_clicked(bool check);
+        void on_seedSpinBox_editingFinished();
+
+        void on_krigingCombo_activated(int index);
+        void on_residualMeanEdit_editingFinished();
+        void on_searchRadiusEdit_editingFinished();
+        void on_maxNeighborsEdit_editingFinished();
+
+        void on_meanCheckBox_clicked(bool check);
+        void on_meanEdit_editingFinished();
+        void on_fftThreadsEdit_editingFinished();
+        void on_maxEmbeddingNodesEdit_editingFinished();
+        void on_maxControlPointsEdit_editingFinished();
+
+    private:
+        void setMinMaxEnabled(bool enable);
+        void setSeedEnabled(bool enable);
+        void setMethodEnabled(OptionGaussData::Method method);
+        void showError(const QString &message);
+
+        bool m_valid = false;
+        qreal m_data_min = 0;
+        qreal m_data_max = 0;
+    };
+}}
+
+#endif // CALCSURFACE_OPTIONGAUSSFORM_H

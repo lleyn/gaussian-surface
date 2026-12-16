@@ -1,376 +1,494 @@
 #include <gaussian_surface/ui/OptionGaussForm.h>
-#include "ui_OptionGaussForm.h"
 
-#include <QLocale>
-#include <QRandomGenerator>
-#include <QScopedValueRollback>
-#include <QSettings>
 #include <cmath>
 #include <limits>
-#include <type_traits>
 
-namespace gaussian_surface::ui {
-namespace {
+using namespace GeoOperations;
+using namespace CalcSurface;
 
-// Stable keys independent of UI captions. Use the caller's QSettings group.
-template<class Settings, class Field>
-void visitSettings(Settings& s, Field field) {
-    field("algorithm", s.algorithm);
-    field("model", s.sgsKernel);
-    field("grfs/model", s.grfsKernel);
-    field("radius", s.majorRange);
-    field("minor_radius", s.minorRange);
-    field("azimuth", s.azimuth);
-    field("nugget", s.nugget);
-    field("partial_sill", s.partialSill);
-    field("minmax", s.checkRange);
-    field("min", s.minimum);
-    field("max", s.maximum);
-    field("seed_set", s.fixedSeed);
-    field("seed", s.seed);
-    field("sgs/kriging", s.kriging);
-    field("sgs/residual_mean", s.residualMean);
-    field("sgs/search_major", s.searchMajor);
-    field("sgs/search_minor", s.searchMinor);
-    field("sgs/search_azimuth", s.searchAzimuth);
-    field("sgs/max_neighbors", s.maxNeighbors);
-    field("grfs/use_mean", s.useMean);
-    field("grfs/mean", s.mean);
-    field("grfs/fft_threads", s.fftThreads);
-    field("grfs/max_embedding_nodes", s.maxEmbeddingNodes);
-    field("grfs/max_control_points", s.maxControlPoints);
+OptionGaussData::OptionGaussData(QObject *parent)
+    : OptionData(parent),
+      m_method(Method::SGS),
+      m_model_func(static_cast<ModelFunction>(def_model_func)),
+      m_grfs_model(GrfsModel::SPHERICAL),
+      m_radius_influence(def_radius),
+      m_partial_sill(1),
+      m_nugget(0),
+      m_minmax(false),
+      m_min(0),
+      m_max(0),
+      m_seed_enable(false),
+      m_seed(def_seed),
+      m_kriging(Kriging::SIMPLE),
+      m_residual_mean(0),
+      m_search_radius(def_radius),
+      m_max_neighbors(16),
+      m_mean_enable(false),
+      m_mean(0),
+      m_fft_threads(1),
+      m_max_embedding_nodes(16 * 1024 * 1024),
+      m_max_control_points(2048)
+{
+#ifdef GAUSSIAN_SURFACE_STANDALONE
+    connect(this, &OptionData::modelDataChanged, this, &OptionGaussData::updateSettings);
+    updateSettings();
+#endif
 }
 
-std::uint64_t generationSeed(const SurfaceSimulationSettings& s, SurfaceAlgorithm expected) {
-    if (s.algorithm != expected)
-        throw std::invalid_argument("Surface algorithm does not match the selected form mode");
-    const auto error = s.validationError();
-    if (!error.isEmpty()) throw std::invalid_argument(error.toStdString());
-    return s.fixedSeed ? s.seed : QRandomGenerator::global()->generate64();
+int OptionGaussData::saveSettings(GeoSettingsWrapper &gsw) const
+{
+    gsw.setValue("algorithm", static_cast<int>(m_method));
+    gsw.setValue("model", static_cast<int>(m_model_func));
+    gsw.setValue("grfs/model", static_cast<int>(m_grfs_model));
+    gsw.setValue("radius", m_radius_influence);
+    gsw.setValue("partial_sill", m_partial_sill);
+    gsw.setValue("nugget", m_nugget);
+    gsw.setValue("minmax", m_minmax);
+    gsw.setValue("min", m_min);
+    gsw.setValue("max", m_max);
+    gsw.setValue("seed_set", m_seed_enable);
+    gsw.setValue("seed", QString::number(m_seed));
+
+    gsw.setValue("sgs/kriging", static_cast<int>(m_kriging));
+    gsw.setValue("sgs/residual_mean", m_residual_mean);
+    gsw.setValue("sgs/search_radius", m_search_radius);
+    gsw.setValue("sgs/max_neighbors", QString::number(m_max_neighbors));
+
+    gsw.setValue("grfs/use_mean", m_mean_enable);
+    gsw.setValue("grfs/mean", m_mean);
+    gsw.setValue("grfs/fft_threads", QString::number(m_fft_threads));
+    gsw.setValue("grfs/max_embedding_nodes", QString::number(m_max_embedding_nodes));
+    gsw.setValue("grfs/max_control_points", QString::number(m_max_control_points));
+    return 0;
 }
 
-// Clipping individual nodes could break a bilinear constraint between nodes.
-void checkElevations(const SurfaceSimulationSettings& s, const std::vector<double>& values) {
-    if (!s.checkRange) return;
-    for (double value : values) {
-        if (value < s.minimum || value > s.maximum)
-            throw std::range_error("Surface elevation outside the selected range");
-    }
-}
-} // namespace
-
-QString SurfaceSimulationSettings::validationError() const {
-    if (algorithm != SurfaceAlgorithm::SGS && algorithm != SurfaceAlgorithm::GRFS)
-        return QStringLiteral("Выберите алгоритм моделирования.");
-    if (sgsKernel != sgs::Kernel::spherical && sgsKernel != sgs::Kernel::exponential &&
-        sgsKernel != sgs::Kernel::gaussian)
-        return QStringLiteral("Выберите модель вариограммы SGS.");
-    using Kernel = surface_grfs::Kernel;
-    if (grfsKernel != Kernel::spherical && grfsKernel != Kernel::exponential &&
-        grfsKernel != Kernel::gaussian && grfsKernel != Kernel::matern32)
-        return QStringLiteral("Выберите модель вариограммы GRFS.");
-    if (nugget < 0 || partialSill < 0 || !std::isfinite(nugget + partialSill) || nugget + partialSill <= 0)
-        return QStringLiteral("Дисперсии должны быть неотрицательными, а их сумма — положительной и конечной.");
-    auto validAxes = [](double major, double minor, double angle) {
-        return std::isfinite(major) && minor > 0 && minor <= major && std::isfinite(angle);
-    };
-    if (!validAxes(majorRange, minorRange, azimuth))
-        return QStringLiteral("Проверьте азимут и дальности вариограммы. Требуется 0 < малая ≤ главная.");
-    if (checkRange && (!std::isfinite(minimum) || !std::isfinite(maximum) || minimum > maximum))
-        return QStringLiteral("Задайте конечные границы. Минимум не может превышать максимум.");
-    if (kriging != sgs::Kriging::simple && kriging != sgs::Kriging::ordinary)
-        return QStringLiteral("Выберите вид кригинга SGS.");
-    if (!std::isfinite(residualMean) || !maxNeighbors)
-        return QStringLiteral("Для SGS задайте конечное среднее и хотя бы одного соседа.");
-    if (!validAxes(searchMajor, searchMinor, searchAzimuth))
-        return QStringLiteral("Проверьте азимут и полуоси поиска SGS. Требуется 0 < малая ≤ главная.");
-    if (useMean && !std::isfinite(mean))
-        return QStringLiteral("Задайте конечную среднюю отметку GRFS.");
-    if (!fftThreads || !maxEmbeddingNodes || !maxControlPoints)
-        return QStringLiteral("Число потоков и оба лимита GRFS должны быть положительными.");
-    return {};
+void OptionGaussData::restoreSettings(GeoSettingsWrapper &gsw, [[maybe_unused]] int version)
+{
+    restoreSettings(gsw);
 }
 
-std::vector<double> SurfaceSimulationSettings::generateSgs(
-    const sgs::SurfaceCellGrid& grid, const std::vector<double>& base,
-    const std::vector<sgs::SurfacePoint>& points, const std::vector<int>& regions) const {
-    sgs::Options options;
-    options.seed = generationSeed(*this, SurfaceAlgorithm::SGS);
-    options.kriging = kriging;
-    options.mean = residualMean;
-    options.search = {{searchMajor, searchMinor, 1}, searchAzimuth};
-    options.max_neighbors = maxNeighbors;
-    const sgs::Covariance covariance{nugget, {{sgsKernel, partialSill, {{majorRange, minorRange, 1}, azimuth}}}};
-    auto result = sgs::simulate_surface_cells(grid, base, points, covariance, options, regions);
-    checkElevations(*this, result);
-    return result;
-}
-
-std::vector<double> SurfaceSimulationSettings::generateGrfs(
-    const surface_grfs::Grid& grid, const std::vector<surface_grfs::Point>& points,
-    std::vector<double> trend) const {
-    const auto currentSeed = generationSeed(*this, SurfaceAlgorithm::GRFS);
-    surface_grfs::Options options;
-    if (useMean) options.mean = mean;
-    options.fft_threads = fftThreads;
-    options.max_embedding_nodes = maxEmbeddingNodes;
-    options.max_control_points = maxControlPoints;
-    const surface_grfs::Covariance covariance{nugget, {{grfsKernel, partialSill, majorRange, minorRange, azimuth}}};
-    const surface_grfs::Simulator simulator(grid, covariance, points, std::move(trend), options);
-    auto result = simulator.generate(currentSeed);
-    checkElevations(*this, result);
-    return result;
-}
-
-void OptionGaussData::setSettings(const SurfaceSimulationSettings& settings) {
-    const auto error = settings.validationError();
-    if (!error.isEmpty()) throw std::invalid_argument(error.toStdString());
-    settings_ = settings;
-    emit modelDataChanged(true);
-}
-
-void OptionGaussData::saveSettings(QSettings& storage) const {
-    visitSettings(settings_, [&](const char* key, auto value) {
-        using T = decltype(value);
-        if constexpr (std::is_enum_v<T>)
-            storage.setValue(key, static_cast<int>(value));
-        else if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, double>)
-            storage.setValue(key, value);
-        else
-            storage.setValue(key, QString::number(static_cast<qulonglong>(value)));
-    });
-}
-
-bool OptionGaussData::restoreSettings(QSettings& storage) {
-    SurfaceSimulationSettings restored;
+bool OptionGaussData::restoreSettings(GeoSettingsWrapper &gsw)
+{
+    OptionGaussData data;
     bool ok = true;
-    visitSettings(restored, [&](const char* key, auto& value) {
-        if (!ok || !storage.contains(key)) return;
-        const auto text = storage.value(key).toString();
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_enum_v<T>) {
-            value = static_cast<T>(text.toInt(&ok));
-        } else if constexpr (std::is_same_v<T, bool>) {
-            ok = text == "true" || text == "false" || text == "0" || text == "1";
-            value = text == "true" || text == "1";
-        } else if constexpr (std::is_same_v<T, double>) {
-            value = text.toDouble(&ok);
-            ok = ok && std::isfinite(value);
-        } else {
-            const auto number = text.toULongLong(&ok);
-            ok = ok && number <= (std::numeric_limits<T>::max)();
-            value = static_cast<T>(number);
-        }
-    });
-    // A single saved radius describes an isotropic variogram.
-    if (!storage.contains("minor_radius")) restored.minorRange = restored.majorRange;
-    if (!ok || storage.status() != QSettings::NoError || !restored.validationError().isEmpty()) return false;
-    setSettings(restored);
+
+    data.m_method = static_cast<Method>(gsw.value("algorithm", static_cast<int>(data.m_method)).toInt(&ok));
+    if (!ok) return false;
+    data.m_model_func = static_cast<ModelFunction>(gsw.value("model", static_cast<int>(data.m_model_func)).toInt(&ok));
+    if (!ok) return false;
+    data.m_grfs_model = static_cast<GrfsModel>(gsw.value("grfs/model", static_cast<int>(data.m_grfs_model)).toInt(&ok));
+    if (!ok) return false;
+    data.m_radius_influence = gsw.value("radius", data.m_radius_influence).toReal(&ok);
+    if (!ok) return false;
+    data.m_partial_sill = gsw.value("partial_sill", data.m_partial_sill).toReal(&ok);
+    if (!ok) return false;
+    data.m_nugget = gsw.value("nugget", data.m_nugget).toReal(&ok);
+    if (!ok) return false;
+    data.m_minmax = gsw.value("minmax", data.m_minmax).toBool();
+    data.m_min = gsw.value("min", data.m_min).toReal(&ok);
+    if (!ok) return false;
+    data.m_max = gsw.value("max", data.m_max).toReal(&ok);
+    if (!ok) return false;
+    data.m_seed_enable = gsw.value("seed_set", data.m_seed_enable).toBool();
+    data.m_seed = gsw.value("seed", QString::number(data.m_seed)).toString().toULongLong(&ok);
+    if (!ok) return false;
+
+    data.m_kriging = static_cast<Kriging>(gsw.value("sgs/kriging", static_cast<int>(data.m_kriging)).toInt(&ok));
+    if (!ok) return false;
+    data.m_residual_mean = gsw.value("sgs/residual_mean", data.m_residual_mean).toReal(&ok);
+    if (!ok) return false;
+    const auto oldRadius = gsw.value("sgs/search_major", data.m_search_radius);
+    data.m_search_radius = gsw.value("sgs/search_radius", oldRadius).toReal(&ok);
+    if (!ok) return false;
+    data.m_max_neighbors = gsw.value("sgs/max_neighbors", QString::number(data.m_max_neighbors)).toString().toULongLong(&ok);
+    if (!ok) return false;
+
+    data.m_mean_enable = gsw.value("grfs/use_mean", data.m_mean_enable).toBool();
+    data.m_mean = gsw.value("grfs/mean", data.m_mean).toReal(&ok);
+    if (!ok) return false;
+    data.m_fft_threads = gsw.value("grfs/fft_threads", QString::number(data.m_fft_threads)).toString().toULongLong(&ok);
+    if (!ok) return false;
+    data.m_max_embedding_nodes = gsw.value("grfs/max_embedding_nodes", QString::number(data.m_max_embedding_nodes)).toString().toULongLong(&ok);
+    if (!ok) return false;
+    data.m_max_control_points = gsw.value("grfs/max_control_points", QString::number(data.m_max_control_points)).toString().toULongLong(&ok);
+    if (!ok) return false;
+
+    if (!data.validationError().isEmpty())
+        return false;
+
+    m_method = data.m_method;
+    m_model_func = data.m_model_func;
+    m_grfs_model = data.m_grfs_model;
+    m_radius_influence = data.m_radius_influence;
+    m_partial_sill = data.m_partial_sill;
+    m_nugget = data.m_nugget;
+    m_minmax = data.m_minmax;
+    m_min = data.m_min;
+    m_max = data.m_max;
+    m_seed_enable = data.m_seed_enable;
+    m_seed = data.m_seed;
+    m_kriging = data.m_kriging;
+    m_residual_mean = data.m_residual_mean;
+    m_search_radius = data.m_search_radius;
+    m_max_neighbors = data.m_max_neighbors;
+    m_mean_enable = data.m_mean_enable;
+    m_mean = data.m_mean;
+    m_fft_threads = data.m_fft_threads;
+    m_max_embedding_nodes = data.m_max_embedding_nodes;
+    m_max_control_points = data.m_max_control_points;
+
+    emit modelDataChanged(true);
     return true;
 }
 
-namespace {
-struct Load {
-    template<class E> void operator()(QComboBox* box, E value) const {
-        box->setCurrentIndex(box->findData(static_cast<int>(value)));
-    }
-    void operator()(QCheckBox* box, bool value) const { box->setChecked(value); }
-    void operator()(QLineEdit* edit, double value) const {
-        edit->setText(QString::number(value, 'g', QLocale::FloatingPointShortest));
-    }
-    template<class UInt> void operator()(QLineEdit* edit, UInt value) const {
-        static_assert(std::is_unsigned_v<UInt>);
-        edit->setText(QString::number(static_cast<qulonglong>(value)));
-    }
-};
-
-struct Read {
-    QWidget* invalid = nullptr;
-    void fail(QWidget* widget) {
-        if (!invalid && widget->isEnabled()) invalid = widget;
-    }
-    template<class E> void operator()(QComboBox* box, E& value) {
-        if (box->currentIndex() < 0) fail(box);
-        else value = static_cast<E>(box->currentData().toInt());
-    }
-    void operator()(QCheckBox* box, bool& value) const { value = box->isChecked(); }
-    void operator()(QLineEdit* edit, double& value) {
-        QString text = edit->text().trimmed();
-        text.replace(QLatin1Char(','), QLatin1Char('.'));
-        bool ok = false;
-        const double parsed = text.toDouble(&ok);
-        if (ok && std::isfinite(parsed)) value = parsed;
-        else fail(edit);
-    }
-    template<class UInt> void operator()(QLineEdit* edit, UInt& value) {
-        static_assert(std::is_unsigned_v<UInt>);
-        const QString text = edit->text().trimmed();
-        bool ok = false;
-        const auto parsed = text.toULongLong(&ok);
-        if (ok && !text.startsWith(QLatin1Char('-')) && parsed <= std::numeric_limits<UInt>::max())
-            value = static_cast<UInt>(parsed);
-        else fail(edit);
-    }
-};
-
-template<class Field>
-void visitControls(::Ui::OptionGaussForm& f, SurfaceSimulationSettings& s, Field& field) {
-    field(f.algorithmCombo, s.algorithm);
-    field(f.variogrammSelectCombo, s.sgsKernel);
-    field(f.grfsModelCombo, s.grfsKernel);
-    field(f.radiusInfluenceEdit, s.majorRange);
-    field(f.minorRange, s.minorRange);
-    field(f.azimuth, s.azimuth);
-    field(f.partialSill, s.partialSill);
-    field(f.nuggetEdit, s.nugget);
-    field(f.seedCheckBox, s.fixedSeed);
-    field(f.seedSpinBox, s.seed);
-    field(f.minmaxCheckBox, s.checkRange);
-    field(f.minSpinBox, s.minimum);
-    field(f.maxSpinBox, s.maximum);
-    field(f.kriging, s.kriging);
-    field(f.residualMean, s.residualMean);
-    field(f.searchMajor, s.searchMajor);
-    field(f.searchMinor, s.searchMinor);
-    field(f.searchAzimuth, s.searchAzimuth);
-    field(f.maxNeighbors, s.maxNeighbors);
-    field(f.useMean, s.useMean);
-    field(f.mean, s.mean);
-    field(f.fftThreads, s.fftThreads);
-    field(f.maxEmbeddingNodes, s.maxEmbeddingNodes);
-    field(f.maxControlPoints, s.maxControlPoints);
+QString OptionGaussData::validationError() const
+{
+    if (m_method != Method::SGS && m_method != Method::GRFS)
+        return tr("Выберите алгоритм моделирования.");
+    if (m_model_func != ModelFunction::SPHERICAL && m_model_func != ModelFunction::GAUSSIAN &&
+        m_model_func != ModelFunction::EXPONENTIAL)
+        return tr("Выберите модель вариограммы SGS.");
+    if (m_grfs_model < GrfsModel::SPHERICAL || m_grfs_model > GrfsModel::MATERN32)
+        return tr("Выберите модель вариограммы GRFS.");
+    if (m_nugget < 0 || m_partial_sill < 0 || !std::isfinite(m_nugget + m_partial_sill) ||
+        m_nugget + m_partial_sill <= 0)
+        return tr("Дисперсии должны быть неотрицательными, а их сумма — положительной.");
+    if (!std::isfinite(m_radius_influence) || m_radius_influence <= 0)
+        return tr("Радиус влияния должен быть положительным.");
+    if (m_minmax && (!std::isfinite(m_min) || !std::isfinite(m_max) || m_min > m_max))
+        return tr("Минимум не может превышать максимум.");
+    if (m_kriging != Kriging::SIMPLE && m_kriging != Kriging::ORDINARY)
+        return tr("Выберите тип кригинга.");
+    if (!std::isfinite(m_residual_mean) || !m_max_neighbors)
+        return tr("Проверьте среднее отклонение и количество соседей.");
+    if (!std::isfinite(m_search_radius) || m_search_radius <= 0)
+        return tr("Радиус поиска должен быть положительным.");
+    if (m_mean_enable && !std::isfinite(m_mean))
+        return tr("Задайте конечную среднюю отметку.");
+    if (!m_fft_threads || !m_max_embedding_nodes || !m_max_control_points)
+        return tr("Число потоков и лимиты GRFS должны быть положительными.");
+    return {};
 }
 
-void refreshControls(::Ui::OptionGaussForm& f) {
-    const bool sequential = f.algorithmCombo->currentData().toInt() == int(SurfaceAlgorithm::SGS);
-    f.pages->setCurrentWidget(sequential ? f.sgsBox : f.grfsBox);
-    f.sgsBox->setEnabled(sequential);
-    f.grfsBox->setEnabled(!sequential);
-    f.variogrammSelectCombo->setVisible(sequential);
-    f.grfsModelCombo->setVisible(!sequential);
-    f.mean->setEnabled(f.useMean->isChecked());
-    f.seedSpinBox->setEnabled(f.seedCheckBox->isChecked());
-    const bool bounds = f.minmaxCheckBox->isChecked();
-    f.minLabel->setEnabled(bounds);
-    f.maxLabel->setEnabled(bounds);
-    f.minSpinBox->setEnabled(bounds);
-    f.maxSpinBox->setEnabled(bounds);
-    f.minmaxButton->setEnabled(bounds);
-}
-} // namespace
+OptionGaussForm::OptionGaussForm(QWidget *parent)
+    : OptionForm(parent)
+{
+    setupUi(this);
 
-OptionGaussForm::OptionGaussForm(QWidget* parent)
-    : QWidget(parent), ui_(std::make_unique<::Ui::OptionGaussForm>()) {
-    ui_->setupUi(this);
-    auto& f = *ui_;
-    f.algorithmCombo->addItem(tr("SGS — последовательное гауссово моделирование"), int(SurfaceAlgorithm::SGS));
-    f.algorithmCombo->addItem(tr("GRFS — моделирование гауссова поля через FFT"), int(SurfaceAlgorithm::GRFS));
-    f.kriging->addItem(tr("Простой"), int(sgs::Kriging::simple));
-    f.kriging->addItem(tr("Обыкновенный"), int(sgs::Kriging::ordinary));
-    f.variogrammSelectCombo->addItem(tr("Сферическая"), int(sgs::Kernel::spherical));
-    f.variogrammSelectCombo->addItem(tr("Экспоненциальная"), int(sgs::Kernel::exponential));
-    f.variogrammSelectCombo->addItem(tr("Гауссова"), int(sgs::Kernel::gaussian));
-    f.grfsModelCombo->addItem(tr("Сферическая"), int(surface_grfs::Kernel::spherical));
-    f.grfsModelCombo->addItem(tr("Экспоненциальная"), int(surface_grfs::Kernel::exponential));
-    f.grfsModelCombo->addItem(tr("Гауссова"), int(surface_grfs::Kernel::gaussian));
-    f.grfsModelCombo->addItem(tr("Матерна 3/2"), int(surface_grfs::Kernel::matern32));
-    for (auto* combo : {f.kriging, f.variogrammSelectCombo, f.grfsModelCombo}) {
-        combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-        combo->setMinimumWidth(combo->sizeHint().width());
-    }
-    f.minmaxButton->hide();
-    connect(f.minmaxButton, &QPushButton::clicked, this, [this] {
-        {
-            QScopedValueRollback<bool> guard(updating_, true);
-            Load{}(ui_->minSpinBox, dataMin_);
-            Load{}(ui_->maxSpinBox, dataMax_);
-        }
-        readControls();
-    });
-    for (auto* box : findChildren<QComboBox*>())
-        connect(box, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &OptionGaussForm::readControls);
-    for (auto* edit : findChildren<QLineEdit*>())
-        connect(edit, &QLineEdit::textChanged, this, &OptionGaussForm::readControls);
-    for (auto* box : findChildren<QCheckBox*>())
-        connect(box, &QCheckBox::toggled, this, &OptionGaussForm::readControls);
+    algorithmCombo->addItem(tr("SGS — последовательное гауссово моделирование"), static_cast<int>(OptionGaussData::Method::SGS));
+    algorithmCombo->addItem(tr("GRFS — моделирование гауссова поля через FFT"), static_cast<int>(OptionGaussData::Method::GRFS));
+
+    variogrammSelectCombo->addItem(tr("Гауссиан"), static_cast<int>(ModelFunction::GAUSSIAN));
+    variogrammSelectCombo->addItem(tr("Сферическая"), static_cast<int>(ModelFunction::SPHERICAL));
+    variogrammSelectCombo->addItem(tr("Экспоненциальная"), static_cast<int>(ModelFunction::EXPONENTIAL));
+
+    grfsModelCombo->addItem(tr("Гауссиан"), static_cast<int>(OptionGaussData::GrfsModel::GAUSSIAN));
+    grfsModelCombo->addItem(tr("Сферическая"), static_cast<int>(OptionGaussData::GrfsModel::SPHERICAL));
+    grfsModelCombo->addItem(tr("Экспоненциальная"), static_cast<int>(OptionGaussData::GrfsModel::EXPONENTIAL));
+    grfsModelCombo->addItem(tr("Матерна 3/2"), static_cast<int>(OptionGaussData::GrfsModel::MATERN32));
+
+    krigingCombo->addItem(tr("Простой"), static_cast<int>(OptionGaussData::Kriging::SIMPLE));
+    krigingCombo->addItem(tr("Обыкновенный"), static_cast<int>(OptionGaussData::Kriging::ORDINARY));
+
+    minmaxButton->hide();
     setModel(new OptionGaussData(this));
 }
 
-OptionGaussForm::~OptionGaussForm() {
-    // The default child model is destroyed after the UI member.
-    if (model_) disconnect(model_, nullptr, this, nullptr);
+OptionGaussForm::~OptionGaussForm()
+{
+    if (!m_options.isNull())
+        disconnect(m_options, nullptr, this, nullptr);
 }
 
-void OptionGaussForm::setDataRange(double minimum, double maximum) {
-    dataMin_ = minimum;
-    dataMax_ = maximum;
-    ui_->minmaxButton->setVisible(std::isfinite(minimum) && std::isfinite(maximum) && minimum <= maximum);
-}
+void OptionGaussForm::setModel(OptionGaussData *options)
+{
+    if (!m_options.isNull())
+        disconnect(m_options, nullptr, this, nullptr);
 
-QSharedPointer<OptionGaussData> OptionGaussForm::createOption(bool install) {
-    auto options = QSharedPointer<OptionGaussData>::create();
-    if (install) setModel(options.data());
-    return options;
-}
-
-void OptionGaussForm::setModel(OptionGaussData* model) {
-    if (model_) disconnect(model_, nullptr, this, nullptr);
-    model_ = model;
-    if (model) {
-        connect(model, &OptionGaussData::modelDataChanged, this, &OptionGaussForm::updateWidget);
-        connect(model, &QObject::destroyed, this, [this] {
-            model_.clear();
-            updateWidget();
-        });
+    m_options = options;
+    if (!m_options.isNull())
+    {
+        connect(options, &OptionGaussData::modelDataChanged, this, &OptionGaussForm::updateWidget);
+        connect(options, &QObject::destroyed, this, &OptionGaussForm::updateWidget);
     }
     updateWidget();
 }
 
-void OptionGaussForm::updateWidget() {
-    if (updating_) return;
-    setEnabled(model_ != nullptr);
-    if (!model_) {
+QSharedPointer<OptionData> OptionGaussForm::createOption(bool doInstallOption)
+{
+    auto opt = QSharedPointer<OptionGaussData>::create();
+    if (doInstallOption)
+        setModel(opt.data());
+    return opt;
+}
+
+QSharedPointer<OptionGaussData> OptionGaussForm::createOption()
+{
+    return createOption(true).staticCast<OptionGaussData>();
+}
+
+void OptionGaussForm::updateWidget()
+{
+    setEnabled(!m_options.isNull());
+    if (m_options.isNull())
+    {
         showError(tr("Подключите модель настроек."));
         return;
     }
+
+    algorithmCombo->setCurrentIndex(algorithmCombo->findData(static_cast<int>(m_options->getMethod())));
+    variogrammSelectCombo->setCurrentIndex(variogrammSelectCombo->findData(static_cast<int>(m_options->getModelFunction())));
+    grfsModelCombo->setCurrentIndex(grfsModelCombo->findData(static_cast<int>(m_options->getGrfsModel())));
+    radiusInfluenceEdit->setValue(m_options->getRadiusInfluence());
+    partialSillEdit->setValue(m_options->getPartialSill());
+    nuggetEdit->setValue(m_options->getNugget());
+
+    minmaxCheckBox->setChecked(m_options->getMinMax());
+    minSpinBox->setValue(m_options->getMinMax_Min());
+    maxSpinBox->setValue(m_options->getMinMax_Max());
+
+    seedCheckBox->setChecked(m_options->getSeedEnable());
+    seedSpinBox->setText(QString::number(m_options->getSeed()));
+
+    krigingCombo->setCurrentIndex(krigingCombo->findData(static_cast<int>(m_options->getKriging())));
+    residualMeanEdit->setValue(m_options->getResidualMean());
+    searchRadiusEdit->setValue(m_options->getSearchRadius());
+    maxNeighborsEdit->setText(QString::number(m_options->getMaxNeighbors()));
+
+    meanCheckBox->setChecked(m_options->getMeanEnable());
+    meanEdit->setValue(m_options->getMean());
+    fftThreadsEdit->setText(QString::number(m_options->getFftThreads()));
+    maxEmbeddingNodesEdit->setText(QString::number(m_options->getMaxEmbeddingNodes()));
+    maxControlPointsEdit->setText(QString::number(m_options->getMaxControlPoints()));
+
+    setMethodEnabled(m_options->getMethod());
+    setMinMaxEnabled(m_options->getMinMax());
+    setSeedEnabled(m_options->getSeedEnable());
+    meanEdit->setEnabled(m_options->getMeanEnable());
+    showError(m_options->validationError());
+}
+
+void OptionGaussForm::setMethodEnabled(OptionGaussData::Method method)
+{
+    const bool sgs = method == OptionGaussData::Method::SGS;
+    pages->setCurrentWidget(sgs ? sgsBox : grfsBox);
+    variogrammSelectCombo->setVisible(sgs);
+    grfsModelCombo->setVisible(!sgs);
+}
+
+void OptionGaussForm::setMinMaxEnabled(bool enable)
+{
+    minLabel->setEnabled(enable);
+    maxLabel->setEnabled(enable);
+    minSpinBox->setEnabled(enable);
+    maxSpinBox->setEnabled(enable);
+    minmaxButton->setEnabled(enable);
+}
+
+void OptionGaussForm::setSeedEnabled(bool enable)
+{
+    seedLabel->setEnabled(enable);
+    seedSpinBox->setEnabled(enable);
+}
+
+void OptionGaussForm::setDataRange(qreal min, qreal max)
+{
+    m_data_min = min;
+    m_data_max = max;
+    minmaxButton->setVisible(std::isfinite(min) && std::isfinite(max) && min <= max);
+}
+
+void OptionGaussForm::showError(const QString &message)
+{
+    errorLabel->setText(message);
+    errorLabel->setVisible(!message.isEmpty());
+    if (m_valid != message.isEmpty())
     {
-        QScopedValueRollback<bool> guard(updating_, true);
-        auto settings = model_->settings();
-        Load load;
-        visitControls(*ui_, settings, load);
-        refreshControls(*ui_);
-    }
-    showError({});
-}
-
-void OptionGaussForm::showError(const QString& message) {
-    ui_->errorLabel->setText(message);
-    ui_->errorLabel->setVisible(!message.isEmpty());
-    if (valid_ != message.isEmpty()) {
-        valid_ = message.isEmpty();
-        emit validityChanged(valid_);
+        m_valid = message.isEmpty();
+        emit validityChanged(m_valid);
     }
 }
 
-void OptionGaussForm::readControls() {
-    if (updating_ || !model_) return;
-    refreshControls(*ui_);
-    auto candidate = model_->settings();
-    Read read;
-    auto readActive = [&](auto* widget, auto& value) {
-        if (widget->isEnabledTo(this) && !widget->isHidden()) read(widget, value);
-    };
-    visitControls(*ui_, candidate, readActive);
-    if (read.invalid) {
-        showError(tr("Проверьте поле «%1».").arg(read.invalid->accessibleName()));
+// Variogram settings
+
+void OptionGaussForm::on_algorithmCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setMethod(static_cast<OptionGaussData::Method>(algorithmCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_variogrammSelectCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setModelFunction(static_cast<ModelFunction>(variogrammSelectCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_grfsModelCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setGrfsModel(static_cast<OptionGaussData::GrfsModel>(grfsModelCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_radiusInfluenceEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setRadiusInfluence(radiusInfluenceEdit->value());
+}
+
+void OptionGaussForm::on_partialSillEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setPartialSill(partialSillEdit->value());
+}
+
+void OptionGaussForm::on_nuggetEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setNugget(nuggetEdit->value());
+}
+
+// MinMax settings
+
+void OptionGaussForm::on_minmaxCheckBox_clicked(bool check)
+{
+    if (!m_options.isNull())
+        m_options->setMinMax(check);
+}
+
+void OptionGaussForm::on_minSpinBox_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setMinMax_Min(minSpinBox->value());
+}
+
+void OptionGaussForm::on_maxSpinBox_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setMinMax_Max(maxSpinBox->value());
+}
+
+void OptionGaussForm::on_minmaxButton_clicked()
+{
+    if (m_options.isNull())
+        return;
+
+    m_options->setMinMax_Min(m_data_min);
+    m_options->setMinMax_Max(m_data_max);
+}
+
+// Seed settings
+
+void OptionGaussForm::on_seedCheckBox_clicked(bool check)
+{
+    if (!m_options.isNull())
+        m_options->setSeedEnable(check);
+}
+
+void OptionGaussForm::on_seedSpinBox_editingFinished()
+{
+    if (m_options.isNull())
+        return;
+
+    bool ok = false;
+    const quint64 value = seedSpinBox->text().trimmed().toULongLong(&ok);
+    if (!ok)
+    {
+        showError(tr("Проверьте поле «%1».").arg(seedSpinBox->accessibleName()));
         return;
     }
-    const auto error = candidate.validationError();
-    if (error.isEmpty()) {
-        QScopedValueRollback<bool> guard(updating_, true);
-        model_->setSettings(candidate);
-    }
-    showError(error);
+    m_options->setSeed(value);
 }
 
-} // namespace gaussian_surface::ui
+// SGS settings
+
+void OptionGaussForm::on_krigingCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setKriging(static_cast<OptionGaussData::Kriging>(krigingCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_residualMeanEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setResidualMean(residualMeanEdit->value());
+}
+
+void OptionGaussForm::on_searchRadiusEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setSearchRadius(searchRadiusEdit->value());
+}
+
+void OptionGaussForm::on_maxNeighborsEdit_editingFinished()
+{
+    if (m_options.isNull())
+        return;
+
+    bool ok = false;
+    const quint64 value = maxNeighborsEdit->text().trimmed().toULongLong(&ok);
+    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
+    {
+        showError(tr("Проверьте поле «%1».").arg(maxNeighborsEdit->accessibleName()));
+        return;
+    }
+    m_options->setMaxNeighbors(value);
+}
+
+// GRFS settings
+
+void OptionGaussForm::on_meanCheckBox_clicked(bool check)
+{
+    if (!m_options.isNull())
+        m_options->setMeanEnable(check);
+}
+
+void OptionGaussForm::on_meanEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setMean(meanEdit->value());
+}
+
+void OptionGaussForm::on_fftThreadsEdit_editingFinished()
+{
+    if (m_options.isNull())
+        return;
+
+    bool ok = false;
+    const quint64 value = fftThreadsEdit->text().trimmed().toULongLong(&ok);
+    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
+    {
+        showError(tr("Проверьте поле «%1».").arg(fftThreadsEdit->accessibleName()));
+        return;
+    }
+    m_options->setFftThreads(value);
+}
+
+void OptionGaussForm::on_maxEmbeddingNodesEdit_editingFinished()
+{
+    if (m_options.isNull())
+        return;
+
+    bool ok = false;
+    const quint64 value = maxEmbeddingNodesEdit->text().trimmed().toULongLong(&ok);
+    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
+    {
+        showError(tr("Проверьте поле «%1».").arg(maxEmbeddingNodesEdit->accessibleName()));
+        return;
+    }
+    m_options->setMaxEmbeddingNodes(value);
+}
+
+void OptionGaussForm::on_maxControlPointsEdit_editingFinished()
+{
+    if (m_options.isNull())
+        return;
+
+    bool ok = false;
+    const quint64 value = maxControlPointsEdit->text().trimmed().toULongLong(&ok);
+    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
+    {
+        showError(tr("Проверьте поле «%1».").arg(maxControlPointsEdit->accessibleName()));
+        return;
+    }
+    m_options->setMaxControlPoints(value);
+}
