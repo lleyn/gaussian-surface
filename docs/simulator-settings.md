@@ -18,8 +18,18 @@ add_subdirectory(path/to/gaussian_surface)
 target_link_libraries(your_app PRIVATE gaussian_surface::form gaussian_surface::gaussian_surface)
 ```
 
-Для подключения одних форм достаточно `add_subdirectory(path/to/gaussian_surface/ui form-build)`
-и цели `gaussian_surface::form`. Модуль использует Qt Widgets и стандартные потоки C++.
+Для подключения одних форм используйте `add_subdirectory(path/to/gaussian_surface/ui form-build)`
+и цель `gaussian_surface::form`. Модуль использует Qt Widgets, стандартные потоки C++
+и Eigen для SGS. Корневая сборка передаёт зависимость через `gaussian_surface::sgs`.
+При отдельной сборке `ui` CMake ищет пакет Eigen3 версии 3.4 или новее.
+Если у вас есть исходники Eigen, можно указать каталог с `Eigen/Core` напрямую.
+
+```sh
+cmake -S ui -B build-ui -G Ninja -DGAUSSIAN_SURFACE_EIGEN_DIR=/path/to/eigen
+cmake --build build-ui
+```
+
+Пример с `Simulator` ниже использует обе цели из корневой сборки.
 
 ```cpp
 #include <gaussian_surface/ui/Form.h>
@@ -130,6 +140,7 @@ else
 
 Внешнее приложение предоставляет `CalcSurface_OptionForm.h`, сетку, ковариацию и карты. Для файла `CalcSurface_OptionGaussForm.ui` оставьте имя класса `OptionGaussForm`, чтобы UIC создал `Ui::OptionGaussForm`. Используйте имена файлов из примера при переносе трёх файлов формы в CalcSurface. После переименования обновите включения и перезапустите UIC и MOC.
 
+Для подключения `sgs.hpp` добавьте каталог с `Eigen/Core` и `Eigen/Cholesky` в пути поиска заголовков приложения.
 
 ```cpp
 #include "CalcSurface_OptionGaussForm.h"

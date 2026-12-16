@@ -24,6 +24,7 @@ add_library(gaussian_surface_sgs INTERFACE)
 add_library(gaussian_surface::sgs ALIAS gaussian_surface_sgs)
 target_include_directories(gaussian_surface_sgs INTERFACE include)
 target_compile_features(gaussian_surface_sgs INTERFACE cxx_std_17)
+target_link_libraries(gaussian_surface_sgs INTERFACE gaussian_surface_eigen)
 
 add_library(gaussian_surface_grfs INTERFACE)
 add_library(gaussian_surface::grfs ALIAS gaussian_surface_grfs)

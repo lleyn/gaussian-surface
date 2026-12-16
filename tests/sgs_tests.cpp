@@ -238,6 +238,85 @@ void check_covariance_and_search() {
     close(sgs::simulate(grid, model, o, known)[4] - prior, 5., 1e-12, "empty search fallback");
 }
 
+void check_search_equivalence() {
+    // An extra inactive layer forces tree search, without changing the path,
+    // the linear indices of active cells or the available neighbors.
+    const sgs::Grid grid{13, 9, 4, {1.e6, 2.e6, -7}, {0.35, 1.25, 0.6}};
+    auto padded = grid;
+    ++padded.nz;
+    std::vector<int> regions(grid.size(), 7);
+    regions.resize(padded.size(), -1);
+    const sgs::Covariance model{0.12, {{sgs::Kernel::exponential, 0.88, {{5, 2, 1}, 27, -15, 5}}}};
+    const std::vector<sgs::CellData> hard{{0, 3}, {grid.size() - 1, -2}};
+    sgs::Options o;
+    o.seed = 123;
+    o.max_neighbors = 5;
+    for (const auto search : {sgs::Ellipsoid{{2.5, 2.5, 2.5}}, sgs::Ellipsoid{{3, 1.5, 1}, 65, 20, -8}}) {
+        o.search = search;
+        const auto field = sgs::simulate(grid, model, o, hard);
+        const auto reference = sgs::simulate(padded, model, o, hard, regions);
+        for (std::size_t i = 0; i < field.size(); ++i)
+            close(field[i], reference[i], 1e-12, "offset and tree searches disagree");
+    }
+}
+
+void check_long_offsets() {
+    // Both wells are 64 cells away. Subtracting normalized positions at this
+    // decimal spacing makes the right well very slightly closer than the left.
+    const sgs::Grid grid{257, 257, 1, {}, {0.1, 2.5, 1}};
+    const auto left = grid.index(128, 128, 0), target = grid.index(192, 128, 0);
+    const auto right = grid.index(256, 128, 0);
+    std::vector<int> regions(grid.size(), -1);
+    regions[left] = regions[target] = regions[right] = 0;
+    const sgs::Covariance model{0, {{sgs::Kernel::spherical, 1, {{20, 20, 1}}}}};
+    sgs::Options o;
+    o.max_neighbors = 1;
+    for (double range : {8., 0x1p50}) {
+        o.search = {{range, range, 1}};
+        const auto zero = sgs::simulate(grid, model, o, {{left, 0}, {right, 0}}, regions);
+        const auto changed = sgs::simulate(grid, model, o, {{left, -1}, {right, 1}}, regions);
+        close(changed[target] - zero[target], model.value({6.4, 0, 0}), 1e-12,
+              "near tie in normalized coordinates");
+    }
+}
+
+void check_tilted_kriging() {
+    // The major search axis follows (3,4,-5). A has two wells along this axis,
+    // B has one. B's well would displace A's second well without region filtering.
+    const sgs::Grid grid{6, 6, 6, {}, {3, 4, 5}};
+    const auto line = [&](std::size_t i) { return grid.index(i, i, 5 - i); };
+    const auto a = line(2), b = line(0), off_axis = grid.index(3, 3, 4);
+    std::vector<int> regions(grid.size(), -1);
+    regions[a] = regions[line(3)] = regions[line(4)] = regions[off_axis] = 0;
+    regions[b] = regions[line(1)] = 1;
+    const std::vector<sgs::CellData> hard{{line(3), 2}, {line(4), -1}, {line(1), 7}, {off_axis, 50}};
+    const sgs::Covariance model{0.1, {
+        {sgs::Kernel::gaussian, 0.5, {{30, 12, 8}, 35, 40, 10}},
+        {sgs::Kernel::exponential, 0.4, {{40, 20, 10}, 60, 25, -5}}
+    }};
+    const double c1 = model.value({3, 4, -5}), c2 = model.value({6, 8, -10});
+    for (auto kind : {sgs::Kriging::simple, sgs::Kriging::ordinary}) {
+        // Unit sill, with correlation c1 between A's two wells.
+        const bool sk = kind == sgs::Kriging::simple;
+        const double w2 = sk ? (c2 - c1 * c1) / (1 - c1 * c1) : 0.5 + (c2 - c1) / (2 * (1 - c1));
+        const double w1 = sk ? c1 * (1 - w2) : 1 - w2;
+        const double var_a = 1 + w1 * w1 + w2 * w2 + 2 * w1 * w2 * c1 - 2 * (w1 * c1 + w2 * c2);
+        const double var_b = sk ? 1 - c1 * c1 : 2 * (1 - c1);
+        for (std::uint64_t seed = 0; seed < 8; ++seed) {
+            sgs::Options o;
+            o.seed = seed;
+            o.kriging = kind;
+            o.max_neighbors = 2;
+            o.search = {{1, 1, 1}};
+            const auto prior = sgs::simulate(grid, model, o, hard, regions);
+            o.search = {{16, 1.5, 1}, 36.86989765, 45, 20};
+            const auto field = sgs::simulate(grid, model, o, hard, regions);
+            close(field[a], 2 * w1 - w2 + std::sqrt(var_a) * prior[a], 1e-12, "tilted two-well estimate");
+            close(field[b], 7 * (sk ? c1 : 1) + std::sqrt(var_b) * prior[b], 1e-12, "tilted one-well estimate");
+        }
+    }
+}
+
 void check_transform() {
     const auto table = sgs::NormalScores::fit({10, 20, 20, 80, 900}, {1, 1, 1, 1, 0});
     close(table.forward(10), -1.150349380376008, 1e-12, "lower weighted midpoint");
@@ -428,6 +507,9 @@ int main() {
         check_surface_distribution();
         check_colocated();
         check_covariance_and_search();
+        check_search_equivalence();
+        check_long_offsets();
+        check_tilted_kriging();
         check_transform();
         check_directional_variograms();
         std::cout << "SGS checks passed\n";

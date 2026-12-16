@@ -25,6 +25,22 @@ target_include_directories(gaussian_surface_form PUBLIC
     "${CMAKE_CURRENT_BINARY_DIR}/gaussian_surface_form_autogen/include$<$<BOOL:${CMAKE_CONFIGURATION_TYPES}>:_$<CONFIG>>")
 target_compile_features(gaussian_surface_form PUBLIC cxx_std_17)
 target_link_libraries(gaussian_surface_form PUBLIC Qt${QT_VERSION_MAJOR}::Widgets Threads::Threads)
+
+# The public CalcSurface_OptionForm.h includes sgs.hpp, which requires Eigen.
+if(TARGET gaussian_surface::sgs)
+    target_link_libraries(gaussian_surface_form PUBLIC gaussian_surface::sgs)
+elseif(GAUSSIAN_SURFACE_EIGEN_DIR)
+    if(NOT EXISTS "${GAUSSIAN_SURFACE_EIGEN_DIR}/Eigen/Core")
+        message(FATAL_ERROR "GAUSSIAN_SURFACE_EIGEN_DIR must contain Eigen/Core")
+    endif()
+    target_include_directories(gaussian_surface_form SYSTEM PUBLIC "${GAUSSIAN_SURFACE_EIGEN_DIR}")
+else()
+    if(NOT TARGET Eigen3::Eigen)
+        find_package(Eigen3 3.4 CONFIG REQUIRED)
+    endif()
+    target_link_libraries(gaussian_surface_form PUBLIC Eigen3::Eigen)
+endif()
+
 if(MSVC)
     target_compile_options(gaussian_surface_form PRIVATE /utf-8 /permissive- /W4)
 endif()

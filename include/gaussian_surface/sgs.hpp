@@ -1,7 +1,7 @@
 #ifndef GAUSSIAN_SURFACE_SGS_HPP
 #define GAUSSIAN_SURFACE_SGS_HPP
 
-// Independent sequential Gaussian simulation on a Cartesian 3-D grid, C++17.
+// Independent sequential Gaussian simulation on a Cartesian 3-D grid, C++17 and Eigen 3.4.
 // A random path visits every active, unknown cell. Each draw conditions on
 // exact cell observations and earlier draws in its region and search ellipsoid.
 // The optional empirical transform maps the property to/from Gaussian scores.
@@ -74,6 +74,9 @@
  * R. Ortiz, C. V. Deutsch, Multivariate Gaussian Distribution (2022), раздел SGS
  * https://geostatisticslessons.com/pdfs/multigaussian.pdf
  */
+
+#include <Eigen/Cholesky>
+#include <Eigen/Core>
 
 #include <algorithm>
 #include <cmath>
@@ -287,9 +290,6 @@ inline void require(bool ok, const char *message) {
         throw std::invalid_argument(message);
 }
 inline bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
-inline double component(Vec3 v, unsigned axis) { return axis == 0 ? v.x : (axis == 1 ? v.y : v.z); }
-inline Vec3 difference(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-inline double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline std::size_t product(std::size_t a, std::size_t b) {
     if (a && b > (std::numeric_limits<std::size_t>::max)() / a)
         throw std::length_error("SGS size exceeds size_t");
@@ -400,24 +400,40 @@ struct CellData {
 };
 
 namespace detail {
+// Keep the public Vec3 aggregate independent of Eigen. Internally all rotations
+// act on column vectors, with the local axes stored in the rows of axes_.
+using Vector = Eigen::Vector3d;
+inline Vector to_eigen(Vec3 v) { return {v.x, v.y, v.z}; }
+
+inline double squared_length(const Vector &v) {
+    // Preserve the XYZ summation order for ties in the search ellipsoid.
+    return v.head<2>().squaredNorm() + v.z() * v.z();
+}
+
 class Frame {
-    Vec3 a_, b_, c_, ranges_;
+    Eigen::Matrix3d axes_;
+    Vector ranges_;
 
 public:
-    explicit Frame(const Ellipsoid &e) : ranges_(e.ranges) {
-        require(finite(ranges_) && ranges_.x > 0 && ranges_.y > 0 && ranges_.z > 0 &&
+    explicit Frame(const Ellipsoid &e) : ranges_(to_eigen(e.ranges)) {
+        require(ranges_.allFinite() && ranges_.minCoeff() > 0 &&
                     std::isfinite(e.azimuth_deg) && std::isfinite(e.dip_deg) && std::isfinite(e.roll_deg),
                 "SGS invalid ellipsoid ranges or angles");
         auto radians = [](double deg) { return std::remainder(deg, 360.0) * 0.01745329251994329577; };
         const double az = radians(e.azimuth_deg), dip = radians(e.dip_deg), roll = radians(e.roll_deg);
         const double sa = std::sin(az), ca = std::cos(az), sd = std::sin(dip), cd = std::cos(dip);
         const double sr = std::sin(roll), cr = std::cos(roll);
-        a_ = {sa * cd, ca * cd, -sd};
-        b_ = {-ca * cr + sa * sd * sr, sa * cr + ca * sd * sr, cd * sr};
-        c_ = {ca * sr + sa * sd * cr, -sa * sr + ca * sd * cr, cd * cr};
+        axes_ << sa * cd, ca * cd, -sd,
+                 -ca * cr + sa * sd * sr, sa * cr + ca * sd * sr, cd * sr,
+                 ca * sr + sa * sd * cr, -sa * sr + ca * sd * cr, cd * cr;
     }
-    Vec3 normalize(Vec3 lag) const {
-        return {dot(a_, lag) / ranges_.x, dot(b_, lag) / ranges_.y, dot(c_, lag) / ranges_.z};
+    Vector normalize(const Vector &lag) const {
+        const Vector local = axes_.col(0) * lag.x() + axes_.col(1) * lag.y() + axes_.col(2) * lag.z();
+        return local.cwiseQuotient(ranges_);
+    }
+    Vector bounds() const {
+        // A rotated enclosing box bounds the ellipsoid, as does its longest radius.
+        return (axes_.cwiseAbs().transpose() * ranges_).cwiseMin(ranges_.maxCoeff());
     }
 };
 
@@ -447,16 +463,15 @@ public:
     }
     // Correlation is precisely 0.05 at unit normalized distance for the two
     // asymptotic models. Spherical correlation reaches zero at unit distance.
-    double correlation(Vec3 lag) const {
-        if (lag.x == 0 && lag.y == 0 && lag.z == 0)
+    double correlation(const Vector &lag) const {
+        if ((lag.array() == 0).all())
             return 1;
         double result = 0;
         constexpr double log20 = 2.9957322735539909934;
         for (const auto &term : terms_) {
             if (term.fraction == 0)
                 continue;
-            const Vec3 u = term.frame.normalize(lag);
-            const double r2 = dot(u, u);
+            const double r2 = squared_length(term.frame.normalize(lag));
             if (std::isnan(r2))
                 throw std::overflow_error("SGS covariance coordinate overflow");
             double rho;
@@ -481,7 +496,7 @@ inline double Covariance::sill() const { return detail::Model(*this).sill; }
 inline double Covariance::value(Vec3 lag) const {
     detail::require(detail::finite(lag), "SGS covariance lag must be finite");
     const detail::Model prepared(*this);
-    return prepared.sill * prepared.correlation(lag);
+    return prepared.sill * prepared.correlation(detail::to_eigen(lag));
 }
 
 // Weighted empirical distribution. Equal values share their group's midrank.
@@ -578,37 +593,36 @@ public:
 
 namespace detail {
 
+inline constexpr double search_limit = 1 + 16 * std::numeric_limits<double>::epsilon();
+
 // The tree is built once per region in dimensionless search coordinates.
 // Its split planes prune by ellipsoidal distance; subtree counts prune cells
 // that have not yet received any data. A capped heap keeps the nearest points.
 struct KdNode {
-    Vec3 position;
+    Vector position;
     std::size_t cell, informed_count = 0;
-    unsigned axis = 0;
+    Eigen::Index axis = 0;
 };
 using Neighbor = std::pair<double, std::size_t>; // squared distance, then linear cell index
 using Heap = std::priority_queue<Neighbor>;
 
-class Neighborhood {
+class KdTree {
     std::vector<KdNode> nodes_;
     static std::size_t middle(std::size_t lo, std::size_t hi) { return lo + (hi - lo) / 2; }
     void build(std::size_t lo, std::size_t hi, std::vector<std::size_t> &tree_positions) {
         if (lo == hi)
             return;
-        Vec3 low = nodes_[lo].position, high = low;
+        Vector low = nodes_[lo].position, high = low;
         for (std::size_t i = lo + 1; i < hi; ++i) {
-            const Vec3 p = nodes_[i].position;
-            low = {(std::min)(low.x, p.x), (std::min)(low.y, p.y), (std::min)(low.z, p.z)};
-            high = {(std::max)(high.x, p.x), (std::max)(high.y, p.y), (std::max)(high.z, p.z)};
+            low = low.cwiseMin(nodes_[i].position);
+            high = high.cwiseMax(nodes_[i].position);
         }
-        const Vec3 spread = difference(high, low);
-        unsigned axis = spread.y > spread.x ? 1 : 0;
-        if (spread.z > component(spread, axis))
-            axis = 2;
+        Eigen::Index axis;
+        (high - low).maxCoeff(&axis);
         const std::size_t mid = middle(lo, hi);
         std::nth_element(nodes_.begin() + lo, nodes_.begin() + mid, nodes_.begin() + hi,
                          [axis](const KdNode &a, const KdNode &b) {
-                             const double x = component(a.position, axis), y = component(b.position, axis);
+                             const double x = a.position[axis], y = b.position[axis];
                              return x == y ? a.cell < b.cell : x < y;
                          });
         nodes_[mid].axis = axis;
@@ -617,9 +631,9 @@ class Neighborhood {
         build(mid + 1, hi, tree_positions);
     }
     static double radius2(const Heap &heap, std::size_t cap) {
-        return heap.size() == cap ? heap.top().first : 1 + 16 * std::numeric_limits<double>::epsilon();
+        return heap.size() == cap ? heap.top().first : search_limit;
     }
-    void visit(std::size_t lo, std::size_t hi, Vec3 target, std::size_t cap,
+    void visit(std::size_t lo, std::size_t hi, const Vector &target, std::size_t cap,
                const std::vector<double> &known, Heap &heap) const {
         if (lo == hi)
             return;
@@ -627,10 +641,10 @@ class Neighborhood {
         const auto &node = nodes_[mid];
         if (!node.informed_count)
             return;
-        const Vec3 diff = difference(target, node.position);
-        const double plane = component(diff, node.axis);
+        const Vector diff = target - node.position;
+        const double plane = diff[node.axis];
         if (std::isfinite(known[node.cell])) {
-            const double dist = dot(diff, diff);
+            const double dist = squared_length(diff);
             const Neighbor candidate{dist, node.cell};
             if (dist <= radius2(heap, cap) && (heap.size() < cap || candidate < heap.top())) {
                 heap.push(candidate);
@@ -645,8 +659,7 @@ class Neighborhood {
     }
 
 public:
-    void add(Vec3 position, std::size_t cell) {
-        require(finite(position), "SGS grid exceeds search-coordinate range");
+    void add(const Vector &position, std::size_t cell) {
         nodes_.push_back({position, cell});
     }
     void build(std::vector<std::size_t> &tree_positions) { build(0, nodes_.size(), tree_positions); }
@@ -675,83 +688,245 @@ public:
     }
 };
 
-inline Vec3 grid_lag(const Grid &g, std::size_t a, std::size_t b) {
-    auto difference_index = [](std::size_t i, std::size_t j) {
-        return i >= j ? static_cast<double>(i - j) : -static_cast<double>(j - i);
-    };
-    const double x = difference_index(a % g.nx, b % g.nx) * g.spacing.x;
-    a /= g.nx;
-    b /= g.nx;
-    return {x, difference_index(a % g.ny, b % g.ny) * g.spacing.y,
-            difference_index(a / g.ny, b / g.ny) * g.spacing.z};
+// Grid::validate bounds each axis below 2^52. Subtract integer coordinates
+// before scaling so that large map origins never enter a covariance lag.
+using Index3 = Eigen::Matrix<std::int64_t, 3, 1>;
+inline Index3 coordinates(const Grid &grid, std::size_t cell) {
+    const auto row = cell / grid.nx;
+    return {std::int64_t(cell % grid.nx), std::int64_t(row % grid.ny), std::int64_t(row / grid.ny)};
 }
+
+class Neighborhood {
+    struct Offset {
+        int x, y, z;
+        double distance2;
+    };
+    const Grid &grid_;
+    const std::vector<int> &regions_;
+    std::map<int, KdTree> trees_;
+    std::vector<std::size_t> tree_positions_;
+    std::vector<Vector> positions_;
+    std::vector<Offset> offsets_;
+    std::vector<Neighbor> candidates_;
+    double slack_ = 0;
+
+    int region(std::size_t cell) const { return regions_.empty() ? 0 : regions_[cell]; }
+
+    // Only enumerate a bounded box. For a wide search, sparse mask or multiple
+    // domains the trees skip empty subtrees and never materialize that box.
+    bool prepare_offsets(const Frame &frame, const Ellipsoid &search) {
+        constexpr int max_box_cells = 32768;
+        if (!regions_.empty()) {
+            const int first = regions_.front();
+            const auto same_region = [first](int id) { return id == first; };
+            if (first < 0 || !std::all_of(regions_.begin(), regions_.end(), same_region))
+                return false;
+        }
+        const Vector step = to_eigen(grid_.spacing);
+        const Vector last = coordinates(grid_, grid_.size() - 1).cast<double>();
+        const double shortest = to_eigen(search.ranges).minCoeff();
+        if (shortest < (std::numeric_limits<double>::min)())
+            return false;
+        // An offset and a difference of normalized positions round differently.
+        // Bound the slack in squared distance near the unit sphere by the
+        // coordinate scale. Only the original positions decide membership.
+        const double scale = last.cwiseProduct(step).maxCoeff() / shortest;
+        slack_ = 256 * std::numeric_limits<double>::epsilon() * (1 + scale);
+        if (slack_ > 1e-4)
+            return false;
+        const Vector bounds = (frame.bounds() * (1 + slack_)).cwiseQuotient(step);
+        const Vector radius = bounds.array().ceil().matrix().cwiseMin(last);
+        if ((2 * radius.array() + 1).prod() > max_box_cells)
+            return false;
+        const Eigen::Vector3i r = radius.cast<int>();
+        for (int z = -r.z(); z <= r.z(); ++z)
+            for (int y = -r.y(); y <= r.y(); ++y)
+                for (int x = -r.x(); x <= r.x(); ++x) {
+                    const double d2 = squared_length(frame.normalize(Vector(x, y, z).cwiseProduct(step)));
+                    if ((x || y || z) && d2 <= search_limit + slack_)
+                        offsets_.push_back({x, y, z, d2});
+                }
+        std::sort(offsets_.begin(), offsets_.end(), [](const Offset &a, const Offset &b) {
+            return a.distance2 < b.distance2;
+        });
+        return true;
+    }
+
+public:
+    Neighborhood(const Grid &grid, const Ellipsoid &search, const std::vector<int> &regions,
+                 const std::vector<double> &known)
+        : grid_(grid), regions_(regions) {
+        const Frame frame(search);
+        const bool scan = prepare_offsets(frame, search);
+        if (scan)
+            positions_.resize(known.size());
+        else
+            tree_positions_.resize(known.size());
+        for (std::size_t cell = 0; cell < known.size(); ++cell) {
+            if (region(cell) < 0)
+                continue;
+            const Vector lag = coordinates(grid, cell).cast<double>().cwiseProduct(to_eigen(grid.spacing));
+            const Vector position = frame.normalize(lag);
+            require(position.allFinite(), "SGS grid exceeds search-coordinate range");
+            if (scan)
+                positions_[cell] = position;
+            else
+                trees_[region(cell)].add(position, cell);
+        }
+        if (!scan) {
+            for (auto &domain : trees_)
+                domain.second.build(tree_positions_);
+            for (std::size_t cell = 0; cell < known.size(); ++cell)
+                if (std::isfinite(known[cell]))
+                    mark(cell);
+        }
+    }
+
+    void mark(std::size_t cell) {
+        if (!tree_positions_.empty())
+            trees_.at(region(cell)).mark(tree_positions_[cell]);
+    }
+
+    void nearest(std::size_t cell, std::size_t cap, const std::vector<double> &known,
+                 std::vector<std::size_t> &out) {
+        if (!tree_positions_.empty()) {
+            trees_.at(region(cell)).nearest(tree_positions_[cell], cap, known, out);
+            return;
+        }
+        const Index3 p = coordinates(grid_, cell);
+        candidates_.clear();
+        double cutoff = search_limit + slack_;
+        for (const auto &offset : offsets_) {
+            if (offset.distance2 > cutoff)
+                break;
+            const auto x = std::size_t(p.x() + offset.x), y = std::size_t(p.y() + offset.y);
+            const auto z = std::size_t(p.z() + offset.z);
+            if (x >= grid_.nx || y >= grid_.ny || z >= grid_.nz)
+                continue;
+            const auto other = x + grid_.nx * (y + grid_.ny * z);
+            if (!std::isfinite(known[other]))
+                continue;
+            const double d2 = squared_length(positions_[cell] - positions_[other]);
+            if (d2 > search_limit)
+                continue;
+            candidates_.emplace_back(d2, other);
+            // Include the entire near-tie group, then order by exact distance and cell.
+            if (candidates_.size() == cap)
+                cutoff = offset.distance2 + 2 * slack_;
+        }
+        std::sort(candidates_.begin(), candidates_.end());
+        out.resize((std::min)(cap, candidates_.size()));
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = candidates_[i].second;
+    }
+};
+
+// One table per realization. Signed lags matter when the axes are rotated.
+// Fill only entries that occur, and evaluate longer lags directly.
+class CorrelationCache {
+    const Model &model_;
+    Vector step_;
+    Index3 radius_, width_;
+    std::vector<double> table_;
+
+public:
+    CorrelationCache(const Grid &grid, const Model &model)
+        : model_(model), step_(to_eigen(grid.spacing)),
+          radius_(coordinates(grid, grid.size() - 1).cwiseMin(Index3(32, 32, 8))),
+          width_(2 * radius_ + Index3::Ones()), table_(std::size_t(width_.prod()), -1.) {}
+
+    double operator()(const Index3 &lag) {
+        const auto compute = [&] { return model_.correlation(lag.cast<double>().cwiseProduct(step_)); };
+        if ((lag.array().abs() > radius_.array()).any())
+            return compute();
+        const Index3 index = lag + radius_;
+        auto &value = table_[index.x() + width_.x() * (index.y() + width_.y() * index.z())];
+        if (value < 0) // All supported kernels are nonnegative.
+            value = compute();
+        return value;
+    }
+};
 
 struct Conditional {
     double mean, variance;
 };
+
 class KrigingWorkspace {
-    std::vector<double> factor_, target_, residual_, ones_;
+    const Grid &grid_;
+    const Model &model_;
+    CorrelationCache correlation_;
+    std::vector<Index3> locations_;
+    Eigen::MatrixXd matrix_, rhs_;
+
+    Eigen::Index assemble(std::size_t cell, const std::vector<std::size_t> &neighbors,
+                          const std::vector<double> &known, double center, bool ordinary) {
+        // The nonempty square matrix must fit both Eigen's index and a byte count.
+        constexpr auto max_entries = (std::min)(std::size_t((std::numeric_limits<Eigen::Index>::max)()),
+                                                (std::numeric_limits<std::size_t>::max)() / sizeof(double));
+        if (neighbors.size() > max_entries / neighbors.size())
+            throw std::length_error("SGS kriging matrix too large");
+        const auto n = static_cast<Eigen::Index>(neighbors.size());
+        if (n > matrix_.rows()) {
+            matrix_.resize(n, n);
+            rhs_.resize(n, 3);
+            locations_.resize(neighbors.size());
+        }
+        const Index3 target_cell = coordinates(grid_, cell);
+        for (Eigen::Index i = 0; i < n; ++i)
+            locations_[i] = coordinates(grid_, neighbors[i]);
+
+        // Only the lower triangle is read. Keep buffers when the neighborhood shrinks.
+        for (Eigen::Index j = 0; j < n; ++j) {
+            matrix_(j, j) = 1.;
+            for (Eigen::Index i = j + 1; i < n; ++i)
+                matrix_(i, j) = correlation_(locations_[i] - locations_[j]);
+            rhs_(j, 0) = correlation_(locations_[j] - target_cell);
+            rhs_(j, 1) = known[neighbors[j]] - center;
+        }
+        if (ordinary)
+            rhs_.col(2).head(n).setOnes();
+        return n;
+    }
 
 public:
-    Conditional condition(const Grid &grid, const Model &model, const Options &opt, std::size_t cell,
-                          const std::vector<std::size_t> &neighbors, const std::vector<double> &known) {
-        const std::size_t n = neighbors.size();
-        if (!n)
-            return {opt.mean, model.sill};
+    KrigingWorkspace(const Grid &grid, const Model &model)
+        : grid_(grid), model_(model), correlation_(grid, model) {}
+
+    Conditional condition(const Options &opt, std::size_t cell, const std::vector<std::size_t> &neighbors,
+                          const std::vector<double> &known) {
+        if (neighbors.empty())
+            return {opt.mean, model_.sill};
         const bool ordinary = opt.kriging == Kriging::ordinary;
-        factor_.resize(product(n, n));
-        target_.resize(n);
-        residual_.resize(n);
-        if (ordinary)
-            ones_.resize(n);
-        // Factor K/sill = L*L'. Simultaneously whiten target correlations,
-        // conditioning residuals and (for ordinary kriging) the vector of ones.
-        // Center OK at a neighbor so the arbitrary unconditional mean does not
-        // affect a nonempty neighborhood, even when its magnitude is very large.
+        // Center ordinary kriging on a neighbor, independently of the prior mean.
         const double center = ordinary ? known[neighbors.front()] : opt.mean;
-        for (std::size_t i = 0; i < n; ++i) {
-            double target = model.correlation(grid_lag(grid, neighbors[i], cell));
-            double residual = known[neighbors[i]] - center, one = 1;
-            double *row = factor_.data() + i * n;
-            for (std::size_t j = 0; j <= i; ++j) {
-                double v = i == j ? 1 : model.correlation(grid_lag(grid, neighbors[i], neighbors[j]));
-                const double *prev = factor_.data() + j * n;
-                for (std::size_t k = 0; k < j; ++k)
-                    v -= row[k] * prev[k];
-                if (i == j) {
-                    if (!(v > 0 && std::isfinite(v)))
-                        throw std::runtime_error("SGS covariance matrix not numerically positive definite");
-                    row[i] = std::sqrt(v);
-                } else {
-                    row[j] = v / prev[j];
-                    target -= row[j] * target_[j];
-                    residual -= row[j] * residual_[j];
-                    if (ordinary)
-                        one -= row[j] * ones_[j];
-                }
-            }
-            target_[i] = target / row[i];
-            residual_[i] = residual / row[i];
-            if (ordinary)
-                ones_[i] = one / row[i];
+        const auto n = assemble(cell, neighbors, known, center, ordinary);
+
+        // K = L Lᵀ. The moments need only L⁻¹ times each right-hand side.
+        auto K = matrix_.topLeftCorner(n, n);
+        auto rhs = rhs_.topLeftCorner(n, ordinary ? 3 : 2);
+        Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> chol(K);
+        if (chol.info() != Eigen::Success)
+            throw std::runtime_error("SGS covariance matrix not numerically positive definite");
+        for (Eigen::Index j = 0; j < rhs.cols(); ++j) {
+            auto column = rhs.col(j);
+            chol.matrixL().solveInPlace(column);
         }
-        const auto dotn = [](const std::vector<double> &a, const std::vector<double> &b) {
-            return std::inner_product(a.begin(), a.end(), b.begin(), 0.0);
-        };
-        const double squared = dotn(target_, target_);
-        double mean = center + dotn(target_, residual_), variance = 1 - squared;
+        const auto target = rhs.col(0), residual = rhs.col(1);
+        const double squared = target.squaredNorm();
+        double mean = center + target.dot(residual), variance = 1 - squared;
         if (ordinary) {
-            const double delta = 1 - dotn(target_, ones_);
-            const double norm = dotn(ones_, ones_);
+            const auto ones = rhs.col(2);
+            const double delta = 1 - target.dot(ones);
+            const double norm = ones.squaredNorm();
             if (!(norm > 0 && std::isfinite(norm)))
                 throw std::runtime_error("SGS unstable ordinary kriging");
-            mean += (delta / norm) * dotn(ones_, residual_);
+            mean += (delta / norm) * ones.dot(residual);
             variance += (delta / norm) * delta;
         }
         const double tolerance = 64 * std::numeric_limits<double>::epsilon() * double(n) * (1 + squared);
         if (!std::isfinite(variance) || variance < -tolerance)
             throw std::runtime_error("SGS invalid conditional variance; inspect covariance conditioning");
-        variance = (std::max)(0.0, variance) * model.sill;
+        variance = (std::max)(0.0, variance) * model_.sill;
         if (!std::isfinite(mean) || !std::isfinite(variance))
             throw std::overflow_error("SGS conditional moments overflow");
         return {mean, variance};
@@ -815,7 +990,6 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
     const bool use_scores = options.distribution != Distribution::gaussian;
     require(!transform || !use_scores, "SGS choose either a custom table or a distribution");
     detail::Model model(covariance);
-    const detail::Frame search(options.search);
     auto region = [&regions](std::size_t cell) { return regions.empty() ? 0 : regions[cell]; };
     std::vector<double> values(count, std::numeric_limits<double>::quiet_NaN());
     for (const CellData &datum : hard) {
@@ -844,15 +1018,13 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
         model.sill = 1.;
         options.mean = 0.;
     }
-    std::map<int, detail::Neighborhood> domains;
-    std::vector<std::size_t> tree_positions(count), path;
+    std::vector<std::size_t> path;
     for (std::size_t cell = 0; cell < count; ++cell) {
         const int id = region(cell);
         if (id < 0)
             continue;
         if (base)
             detail::require(std::isfinite((*base)[cell]), "SGS active base elevation must be finite");
-        domains[id].add(search.normalize(detail::grid_lag(grid, cell, 0)), cell);
         if (std::isnan(values[cell]))
             path.push_back(cell);
         else if (scores) {
@@ -866,12 +1038,7 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
                 throw std::overflow_error("SGS hard elevation residual overflow");
         }
     }
-    for (auto &domain : domains)
-        domain.second.build(tree_positions);
-    for (std::size_t cell = 0; cell < count; ++cell) {
-        if (std::isfinite(values[cell]))
-            domains.at(region(cell)).mark(tree_positions[cell]);
-    }
+    Neighborhood search(grid, options.search, regions, values);
     std::optional<Colocated> colocated;
     if (options.colocated_cokriging)
         colocated.emplace(options, model.sill, secondary, values, regions);
@@ -879,16 +1046,15 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
     std::shuffle(path.begin(), path.end(), rng);
     std::normal_distribution<double> normal;
     std::vector<std::size_t> neighbors;
-    detail::KrigingWorkspace solver;
+    KrigingWorkspace solver(grid, model);
     for (std::size_t cell : path) {
-        auto &domain = domains.at(region(cell));
-        domain.nearest(tree_positions[cell], options.max_neighbors, values, neighbors);
-        auto moments = solver.condition(grid, model, options, cell, neighbors, values);
+        search.nearest(cell, options.max_neighbors, values, neighbors);
+        auto moments = solver.condition(options, cell, neighbors, values);
         if (colocated) moments = colocated->condition(moments, secondary[cell]);
         values[cell] = moments.mean + std::sqrt(moments.variance) * normal(rng);
         if (!std::isfinite(values[cell]))
             throw std::overflow_error("SGS simulated value overflow");
-        domain.mark(tree_positions[cell]);
+        search.mark(cell);
     }
     if (base || transform || scores) {
         // Previously drawn neighbors must remain in score space until the
