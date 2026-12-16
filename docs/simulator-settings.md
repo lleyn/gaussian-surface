@@ -18,9 +18,8 @@ add_subdirectory(path/to/gaussian_surface)
 target_link_libraries(your_app PRIVATE gaussian_surface::form gaussian_surface::gaussian_surface)
 ```
 
-Для приложения, которому нужен только редактор настроек, достаточно
-`add_subdirectory(path/to/gaussian_surface/ui form-build)` и цели
-`gaussian_surface::form`. Этот модуль зависит от Qt Widgets.
+Для подключения одних форм достаточно `add_subdirectory(path/to/gaussian_surface/ui form-build)`
+и цели `gaussian_surface::form`. Модуль использует Qt Widgets и стандартные потоки C++.
 
 ```cpp
 #include <gaussian_surface/ui/Form.h>
@@ -47,6 +46,178 @@ void editSurface(QWidget* parent, gaussian_surface::FormSettings& saved,
 можно скопировать и хранить после закрытия диалога. ОК проверяет значения
 и сохраняет весь набор. «Отмена» восстанавливает состояние до редактирования.
 Совместимость параметров с конкретной сеткой и точками проверяет `Simulator`.
+
+### Виджет SGS и GRFS
+
+Для самостоятельных алгоритмов из `sgs.hpp` и `surface_grfs.hpp` используйте
+[OptionGaussForm](../ui/OptionGaussForm.ui). Виджет создаёт собственную модель
+и сразу записывает в неё корректные изменения. Пример подключения в окне приложения
+с кнопкой расчёта `runButton` и компоновкой `layout` приведён ниже.
+
+```cpp
+#include <gaussian_surface/ui/OptionGaussForm.h>
+#include <QSettings>
+
+auto* form = new gaussian_surface::ui::OptionGaussForm(parent);
+layout->addWidget(form);
+QSettings storage;
+storage.beginGroup("SurfaceSimulation");
+form->model()->restoreSettings(storage);
+runButton->setEnabled(form->isValid());
+QObject::connect(form, &gaussian_surface::ui::OptionGaussForm::validityChanged,
+                 runButton, &QWidget::setEnabled);
+```
+
+Для подключения внешней модели передайте её в `setModel()`. Если создаёте
+модель через `createOption()`, храните возвращённый `QSharedPointer` в приложении.
+Сигнал `modelDataChanged(true)` сообщает об изменении настроек.
+Для сохранения вызовите `form->model()->saveSettings(storage)` в той же группе.
+
+Перед запуском проверьте `form->isValid()` и скопируйте параметры в потоке интерфейса.
+Для двух алгоритмов используются разные форматы сеток и точек.
+
+```cpp
+const auto settings = form->model()->settings();
+if (settings.algorithm == gaussian_surface::ui::SurfaceAlgorithm::SGS) {
+    // Внешние границы ячеек, базовые отметки в центрах, точки x, y, value, weight.
+    result = settings.generateSgs(cellGrid, base, weightedPoints);
+} else {
+    // Узлы сетки, точки x, y, value. Базовую карту можно опустить.
+    result = settings.generateGrfs(nodeGrid, points, trend);
+}
+```
+
+Форма задаёт радиус влияния для обоих методов и отдельный радиус поиска для SGS
+в единицах XY. Анизотропию задаёт приложение отдельно. В автономной сборке
+при изменении радиусов сохраняются переданные через `setSettings()` отношения
+полуосей и азимуты. По умолчанию оба радиуса действуют одинаково во всех направлениях.
+Без фиксированного seed каждый вызов получает новое зерно.
+Кнопка «Из данных» появляется после `form->setDataRange(minZ, maxZ)`.
+При включённой проверке диапазона выход итоговых отметок за границы вызывает
+`std::range_error`. Это сохраняет точную привязку к контрольным точкам.
+
+Настройки кригинга и числа соседей SGS и GRFS хранятся независимо.
+В GRFS переключите «Поиск точек» на «Локальный», чтобы изменить «Максимум соседей»
+и «Приближённый поиск». Коэффициент «Расширение FFT» равен 1 по умолчанию.
+[Описание режимов и ограничений](surface-grfs.md#настройки-кригинга-и-fft).
+
+Разделы «Распределение» и «Совместный кригинг со второй картой» общие для SGS и GRFS. Выбор сохраняется при переключении методов. Для совместимости с предыдущими настройками ключи распределения остались в группе `grfs/`. В режиме «Гауссово по вариограмме» сохраняется прежний расчёт. В режимах «По исходным данным» и «Нормальное» при наличии базы среднее, разброс и границы относятся к отклонениям от базы. Анизотропию задаёт приложение.
+
+- [SGS с взвешенными точками и примером оценки](sgs.md#распределение-и-взвешенные-точки)
+- [GRFS с билинейными наблюдениями](surface-grfs.md#распределение-высот)
+
+Флажки оценки включают расчёт по текущим данным при запуске. Для разовой подстановки среднего, разброса и границ передайте статистику в форму. При смене данных, базы или метода обновите её. Для SGS одна занятая ячейка даёт одно отклонение, для GRFS используется одно наблюдение на уникальную пару XY.
+
+```cpp
+const auto stats = sgs::estimate_statistics(cellGrid, base, weightedPoints);
+// Для GRFS используйте surface_grfs::estimate_statistics(nodeGrid, points, trend).
+form->setDistributionStatistics(stats.mean, stats.standard_deviation, stats.minimum, stats.maximum);
+```
+
+Приложение передаёт список доступных вторичных карт. Выбор сохраняется по имени. В автономной сборке карты передаются как `QMap<QString, std::vector<double>>`. Сетки должны совпадать с сеткой соответствующего метода. Когда совместный кригинг отключён, карты можно опустить.
+
+```cpp
+form->setSecondaryVariables(maps.keys());
+// После выбора параметров и проверки form->isValid()
+const auto settings = form->model()->settings();
+if (settings.algorithm == gaussian_surface::ui::SurfaceAlgorithm::SGS)
+    result = settings.generateSgs(cellGrid, base, weightedPoints, {}, maps);
+else
+    result = settings.generateGrfs(nodeGrid, points, trend, maps);
+```
+
+### Подключение к внешнему CalcSurface
+
+Внешнее приложение предоставляет `CalcSurface_OptionForm.h`, сетку, ковариацию и карты. Для файла `CalcSurface_OptionGaussForm.ui` оставьте имя класса `OptionGaussForm`, чтобы UIC создал `Ui::OptionGaussForm`. Используйте имена файлов из примера при переносе трёх файлов формы в CalcSurface. После переименования обновите включения и перезапустите UIC и MOC.
+
+
+```cpp
+#include "CalcSurface_OptionGaussForm.h"
+#include "sgs.hpp"
+#include "surface_grfs.hpp"
+#include <QRandomGenerator>
+
+template<class Options>
+void applyDistribution(const GeoOperations::CalcSurface::OptionGaussData &data, Options &options)
+{
+    using Data = GeoOperations::CalcSurface::OptionGaussData;
+    using Distribution = gaussian_surface::marginal::Distribution;
+    options.colocated_cokriging = data.getColocatedCokriging();
+    options.estimate_correlation = data.getEstimateCorrelation();
+    options.correlation_coefficient = data.getCorrelationCoefficient();
+    if (data.getDistribution() == Data::Distribution::GAUSSIAN)
+        return;
+
+    if (data.getDistribution() == Data::Distribution::NORMAL) {
+        options.distribution = Distribution::normal;
+        options.mean = data.getNormalMean();
+        options.standard_deviation = data.getStandardDeviation();
+        options.estimate_normal = data.getEstimateNormal();
+    } else {
+        options.distribution = Distribution::empirical;
+    }
+    if (data.getMinimumMode() != Data::BoundMode::AUTOMATIC)
+        options.minimum = data.getDistributionMinimum();
+    if (data.getMaximumMode() != Data::BoundMode::AUTOMATIC)
+        options.maximum = data.getDistributionMaximum();
+    options.minimum_relative = data.getMinimumMode() == Data::BoundMode::RELATIVE;
+    options.maximum_relative = data.getMaximumMode() == Data::BoundMode::RELATIVE;
+}
+
+sgs::Options sgsOptions(const GeoOperations::CalcSurface::OptionGaussData &data)
+{
+    using Data = GeoOperations::CalcSurface::OptionGaussData;
+    sgs::Options options;
+    options.seed = data.getSeedEnable() ? data.getSeed() : QRandomGenerator::global()->generate64();
+    options.kriging = data.getKriging() == Data::Kriging::ORDINARY
+        ? sgs::Kriging::ordinary : sgs::Kriging::simple;
+    options.mean = data.getResidualMean();
+    const auto radius = data.getSearchRadius();
+    options.search = {{radius, radius, 1}};
+    options.max_neighbors = data.getMaxNeighbors();
+    applyDistribution(data, options);
+    return options;
+}
+
+surface_grfs::Options grfsOptions(const GeoOperations::CalcSurface::OptionGaussData &data)
+{
+    using Data = GeoOperations::CalcSurface::OptionGaussData;
+    surface_grfs::Options options;
+    options.kriging = data.getGrfsKriging() == Data::Kriging::ORDINARY
+        ? surface_grfs::Kriging::ordinary : surface_grfs::Kriging::simple;
+    options.search_mode = data.getSearchMode() == Data::SearchMode::LOCAL
+        ? surface_grfs::SearchMode::local : surface_grfs::SearchMode::global;
+    options.max_neighbors = data.getGrfsMaxNeighbors();
+    options.approximate_search = data.getApproximateSearch();
+    options.simulation_extent_factor = data.getSimulationExtentFactor();
+    if (data.getDistribution() == Data::Distribution::GAUSSIAN && data.getMeanEnable())
+        options.mean = data.getMean();
+    applyDistribution(data, options);
+    options.fft_threads = data.getFftThreads();
+    options.max_embedding_nodes = data.getMaxEmbeddingNodes();
+    options.max_control_points = data.getMaxControlPoints();
+    return options;
+}
+```
+
+Перед расчётом проверьте `form->isValid()`. Выбранную карту найдите по `data.getSecondaryVariable()` и передайте её вектор как `secondary`. Если совместный кригинг выключен, передайте пустой вектор. Проверяйте наличие выбранной карты при каждом запуске. Замените полуоси и угол поиска SGS параметрами внешней анизотропии, если она включена.
+
+```cpp
+// Ветка SGS
+const auto opt = sgsOptions(data);
+const auto heights = sgs::simulate_surface_cells(cellGrid, base, weightedPoints,
+                                                 covariance, opt, {}, secondary);
+```
+
+```cpp
+// Ветка GRFS
+const auto opt = grfsOptions(data);
+const auto seed = data.getSeedEnable() ? data.getSeed() : QRandomGenerator::global()->generate64();
+const surface_grfs::Simulator sim(nodeGrid, covariance, points, trend, opt, secondary);
+const auto heights = sim.generate(seed);
+```
+
+При включённом `data.getMinMax()` приложение отдельно проверяет абсолютные отметки результата по `getMinMax_Min()` и `getMinMax_Max()`. Границы распределения уже учтены алгоритмом.
 
 ## Минимальный пример
 

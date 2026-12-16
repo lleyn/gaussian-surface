@@ -1,14 +1,19 @@
 #include <gaussian_surface/ui/Form.h>
+#include <gaussian_surface/ui/OptionGaussForm.h>
 #include <gaussian_surface/simulator.h>
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QSettings>
 #include <QSpinBox>
+#include <QTemporaryDir>
 
 #include <cmath>
 #include <iostream>
@@ -26,7 +31,7 @@ void check(bool condition, const char* message) {
 }
 
 template<class Widget>
-Widget* control(Form& form, const char* name) {
+Widget* control(QWidget& form, const char* name) {
     auto* widget = form.findChild<Widget*>(QString::fromLatin1(name));
     if (!widget) throw std::runtime_error(std::string("Missing form control: ") + name);
     return widget;
@@ -178,6 +183,408 @@ void simulateFromDialog() {
                   && std::abs(output.grid.back() - 2710) < 1e-6, "Simulator failed on dialog output");
     }
 }
+
+void stochasticForm() {
+    ui::OptionGaussForm form;
+    form.show();
+    auto select = [](QComboBox* box, int value) {
+        const int index = box->findData(value);
+        check(index >= 0, "Missing combo box item");
+        box->setCurrentIndex(index);
+        box->activated(index);
+    };
+    auto edit = [&](const char* name, double value) {
+        auto* box = control<QDoubleSpinBox>(form, name);
+        box->setValue(value);
+        box->editingFinished();
+    };
+    auto* algorithm = control<QComboBox>(form, "algorithmCombo");
+    auto* sgsModel = control<QComboBox>(form, "variogrammSelectCombo");
+    auto* grfsModel = control<QComboBox>(form, "grfsModelCombo");
+    auto* seed = control<QLineEdit>(form, "seedSpinBox");
+    auto* neighbors = control<QLineEdit>(form, "maxNeighborsEdit");
+    check(form.isValid() && sgsModel->isVisible() && sgsModel->count() == 3 &&
+          !grfsModel->isVisible() && !seed->isEnabled(), "Wrong initial SGS controls");
+    control<QCheckBox>(form, "seedCheckBox")->click();
+    seed->setText("18446744073709551615");
+    seed->editingFinished();
+    select(sgsModel, int(GeoOperations::CalcSurface::ModelFunction::EXPONENTIAL));
+    edit("radiusInfluenceEdit", 30);
+    edit("nuggetEdit", 0.25);
+    edit("partialSillEdit", 3.75);
+    edit("searchRadiusEdit", 40);
+    neighbors->setText("3");
+    neighbors->editingFinished();
+    select(control<QComboBox>(form, "krigingCombo"), 1);
+    check(form.isValid(), "Valid SGS settings rejected");
+
+    const sgs::SurfaceCellGrid grid{4, 3, 0, 40, 0, 30};
+    const std::vector<double> base(12, 100);
+    const std::vector<sgs::SurfacePoint> points{{2, 3, 110, 1}, {6, 8, 102, 3}};
+    const sgs::Covariance covariance{0.25, {{sgs::Kernel::exponential, 3.75, {{30, 30, 1}}}}};
+    sgs::Options options;
+    options.seed = std::numeric_limits<std::uint64_t>::max();
+    options.search = {{40, 40, 1}};
+    options.max_neighbors = 3;
+    options.kriging = sgs::Kriging::ordinary;
+    const auto& settings = form.model()->settings();
+    check(settings.generateSgs(grid, base, points) ==
+          sgs::simulate_surface_cells(grid, base, points, covariance, options),
+          "SGS did not receive the selected parameters");
+    neighbors->setText("0");
+    neighbors->editingFinished();
+    check(!form.isValid() && settings.maxNeighbors == 3, "Invalid neighbor count committed");
+    select(algorithm, 1);
+    check(form.isValid() && grfsModel->isVisible() && !neighbors->isVisible() &&
+          !sgsModel->isVisible(), "Inactive SGS controls blocked GRFS");
+    select(grfsModel, int(ui::OptionGaussData::GrfsModel::MATERN32));
+    control<QCheckBox>(form, "meanCheckBox")->click();
+    edit("meanEdit", 102);
+    const surface_grfs::Grid nodes{4, 3, 0, 0, 10, 10};
+    const std::vector<surface_grfs::Point> picks{{5, 5, 105}};
+    const surface_grfs::Covariance grfsCov{0.25, {{surface_grfs::Kernel::matern32, 3.75, 30, 30, 0}}};
+    surface_grfs::Options grfsOptions;
+    grfsOptions.mean = 102;
+    const surface_grfs::Simulator simulator(nodes, grfsCov, picks, {}, grfsOptions);
+    check(settings.generateGrfs(nodes, picks) == simulator.generate(options.seed),
+          "GRFS did not receive the selected parameters");
+
+    auto* grfsKriging = control<QComboBox>(form, "grfsKrigingCombo");
+    auto* search = control<QComboBox>(form, "searchModeCombo");
+    auto* grfsNeighbors = control<QLineEdit>(form, "grfsMaxNeighborsEdit");
+    auto* approx = control<QCheckBox>(form, "approximateSearchCheckBox");
+    auto* extent = control<QDoubleSpinBox>(form, "simulationExtentFactorEdit");
+    check(grfsKriging->currentData().toInt() == 0 && search->currentData().toInt() == 0 &&
+          grfsNeighbors->text() == "12" && !grfsNeighbors->isEnabled() &&
+          !approx->isEnabled() && extent->value() == 1, "Invalid GRFS defaults");
+    select(grfsKriging, 1);
+    select(search, 1);
+    check(grfsNeighbors->isEnabled() && approx->isEnabled(), "Local search options disabled");
+    grfsNeighbors->setText("0");
+    grfsNeighbors->editingFinished();
+    check(!form.isValid() && settings.grfsMaxNeighbors == 12, "Invalid local limit committed");
+    grfsNeighbors->setText("1");
+    grfsNeighbors->editingFinished();
+    approx->click();
+    edit("simulationExtentFactorEdit", 0);
+    grfsOptions.kriging = surface_grfs::Kriging::ordinary;
+    grfsOptions.search_mode = surface_grfs::SearchMode::local;
+    grfsOptions.max_neighbors = 1;
+    grfsOptions.approximate_search = true;
+    grfsOptions.simulation_extent_factor = 0;
+    const std::vector<surface_grfs::Point> localPicks{{5,5,105},{30,20,99},{0,20,100}};
+    check(form.isValid() && settings.approximateSearch &&
+          settings.generateGrfs(nodes, localPicks) ==
+              surface_grfs::Simulator(nodes, grfsCov, localPicks, {}, grfsOptions).generate(options.seed),
+          "GRFS local parameters did not reach simulator");
+    select(search, 0);
+    check(!grfsNeighbors->isEnabled() && !approx->isEnabled(), "Global search controls");
+    select(search, 1);
+    check(approx->isChecked() && grfsNeighbors->text() == "1", "Lost local settings");
+    edit("simulationExtentFactorEdit", 2.5);
+    grfsOptions.simulation_extent_factor = 2.5;
+    check(settings.generateGrfs(nodes, localPicks) ==
+              surface_grfs::Simulator(nodes, grfsCov, localPicks, {}, grfsOptions).generate(options.seed),
+          "GRFS fractional padding did not reach simulator");
+
+    form.setDataRange(-100, 100);
+    control<QCheckBox>(form, "minmaxCheckBox")->click();
+    control<QPushButton>(form, "minmaxButton")->click();
+    check(settings.minimum == -100 && settings.maximum == 100, "Data range was lost");
+    bool rejected = false;
+    try { settings.generateGrfs(nodes, picks); }
+    catch (const std::range_error&) { rejected = true; }
+    check(rejected, "Out-of-range realization accepted");
+    edit("minSpinBox", 110);
+    check(!form.isValid() && settings.minimum == -100, "Inverted range committed");
+    control<QCheckBox>(form, "minmaxCheckBox")->click();
+    check(form.isValid(), "Unused bounds blocked calculation");
+
+    QTemporaryDir directory;
+    check(directory.isValid(), "Could not create settings directory");
+    const auto file = directory.filePath("options.ini");
+    {
+        QSettings storage(file, QSettings::IniFormat);
+        form.model()->saveSettings(storage);
+    }
+    QSettings storage(file, QSettings::IniFormat);
+    for (auto key : {"minor_radius", "azimuth", "sgs/search_minor", "sgs/search_azimuth"}) {
+        check(!storage.contains(key), "The widget persisted external anisotropy");
+        storage.setValue(key, "external");
+    }
+    auto restored = form.createOption();
+    check(restored->restoreSettings(storage) && algorithm->currentIndex() == 1 &&
+          grfsModel->currentData().toInt() == int(ui::OptionGaussData::GrfsModel::MATERN32) &&
+          seed->text() == "18446744073709551615" && seed->isEnabled(),
+          "Restoring GRFS settings lost model or seed");
+    check(grfsKriging->currentData().toInt() == 1 && search->currentData().toInt() == 1 &&
+          grfsNeighbors->text() == "1" && approx->isChecked() && extent->value() == 2.5,
+          "Restoring GRFS search and FFT settings");
+    storage.setValue("grfs/simulation_extent_factor", -1.0);
+    check(!restored->restoreSettings(storage) && restored->getSimulationExtentFactor() == 2.5,
+          "Invalid extent was restored");
+    storage.setValue("grfs/simulation_extent_factor", 2.5);
+    select(grfsKriging, 0);
+    select(algorithm, 0);
+    check(form.isValid() && neighbors->text() == "3" && restored->getKriging() == ui::OptionGaussData::Kriging::ORDINARY &&
+          !grfsKriging->isVisible() &&
+          sgsModel->currentData().toInt() == int(GeoOperations::CalcSurface::ModelFunction::EXPONENTIAL),
+          "Restoring settings lost the inactive SGS configuration");
+    check(restored->getRadiusInfluence() == 30 && restored->getSearchRadius() == 40,
+          "The two independent radii were not restored");
+
+    auto external = restored->settings();
+    external.searchMode = surface_grfs::SearchMode::global;
+    external.grfsKriging = surface_grfs::Kriging::ordinary;
+    external.grfsMaxNeighbors = 7;
+    external.approximateSearch = false;
+    external.simulationExtentFactor = 1.25;
+    external.minorRange = 15;
+    external.azimuth = 35;
+    external.searchMinor = 10;
+    external.searchAzimuth = 65;
+    restored->setSettings(external);
+    check(grfsKriging->currentData().toInt() == 1 && !approx->isChecked() &&
+          search->currentData().toInt() == 0 && grfsNeighbors->text() == "7" && extent->value() == 1.25,
+          "External GRFS settings did not populate controls");
+    edit("radiusInfluenceEdit", 50);
+    edit("searchRadiusEdit", 80);
+    check(restored->settings().minorRange == 25 && restored->settings().azimuth == 35 &&
+          restored->settings().searchMinor == 20 && restored->settings().searchAzimuth == 65,
+          "Changing a radius lost the externally supplied anisotropy");
+    storage.setValue("seed", "-1");
+    check(!restored->restoreSettings(storage) && restored->settings().seed == options.seed,
+          "Corrupt settings changed the model");
+    restored.clear();
+    check(!form.isEnabled() && !form.isValid(), "Editor used a destroyed model");
+
+    QSettings singleRadius(directory.filePath("one-radius.ini"), QSettings::IniFormat);
+    singleRadius.setValue("radius", 250.5);
+    singleRadius.setValue("sgs/search_major", 125.5);
+    singleRadius.setValue("sgs/search_minor", 10);
+    singleRadius.setValue("sgs/search_azimuth", 45);
+    ui::OptionGaussForm standalone;
+    check(standalone.model()->restoreSettings(singleRadius) &&
+          standalone.model()->settings().grfsKriging == surface_grfs::Kriging::simple &&
+          standalone.model()->settings().searchMode == surface_grfs::SearchMode::global &&
+          standalone.model()->settings().grfsMaxNeighbors == 12 &&
+          standalone.model()->settings().simulationExtentFactor == 1. &&
+          standalone.model()->settings().minorRange == 250.5 &&
+          standalone.model()->settings().searchMajor == 125.5 &&
+          standalone.model()->settings().searchMinor == 125.5 &&
+          standalone.model()->settings().searchAzimuth == 0,
+          "Legacy search radius was lost or loaded with obsolete anisotropy");
+}
+
+void grfsDistributionForm() {
+    using namespace surface_grfs;
+    using Data = ui::OptionGaussData;
+    ui::OptionGaussForm form;
+    form.show();
+    const auto select = [&](const char* name, auto value) {
+        auto* combo = control<QComboBox>(form, name);
+        const int index = combo->findData(int(value));
+        check(index >= 0, "Missing distribution setting");
+        combo->setCurrentIndex(index);
+        combo->activated(index);
+    };
+    const auto edit = [&](const char* name, double value) {
+        auto* box = control<QDoubleSpinBox>(form, name);
+        box->setValue(value);
+        box->editingFinished();
+    };
+    auto* type = control<QComboBox>(form, "distributionCombo");
+    auto* normal = control<QDoubleSpinBox>(form, "normalMeanEdit");
+    auto* deviation = control<QDoubleSpinBox>(form, "standardDeviationEdit");
+    auto* estimate = control<QCheckBox>(form, "estimateNormalCheckBox");
+    auto* manual = control<QPushButton>(form, "estimateButton");
+    check(type->isVisible(), "SGS distribution settings missing");
+    select("algorithmCombo",Data::Method::GRFS);
+    check(type->isVisible() && type->count()==3 && !normal->isVisible() &&
+          type->currentData().toInt()==int(Data::Distribution::GAUSSIAN), "Default distribution");
+    select("distributionCombo",Data::Distribution::NORMAL);
+    check(normal->isVisible() && deviation->isEnabled() && !manual->isVisible() &&
+          !control<QCheckBox>(form,"meanCheckBox")->isVisible(), "Normal controls");
+    form.model()->setSeedEnable(true);
+    form.model()->setSeed(22);
+    edit("radiusInfluenceEdit",1.);
+    edit("normalMeanEdit",100.);
+    edit("standardDeviationEdit",5.);
+    select("minimumModeCombo",Data::BoundMode::ABSOLUTE);
+    edit("distributionMinimumEdit",90.);
+    select("maximumModeCombo",Data::BoundMode::ABSOLUTE);
+    edit("distributionMaximumEdit",89.);
+    check(!form.isValid(), "Inverted normal interval accepted");
+    edit("distributionMaximumEdit",110.);
+    const surface_grfs::Grid grid{8,5,0,0,1,1};
+    const std::vector<surface_grfs::Point> points{{0,0,96},{3,0,104}};
+    surface_grfs::Options o;
+    o.mean = 100.;
+    o.standard_deviation = 5.;
+    o.distribution = Distribution::normal;
+    o.minimum = 90.;
+    o.maximum = 110.;
+    const auto& settings = form.model()->settings();
+    auto compare = [&]() {
+        const surface_grfs::Simulator direct(grid,surface_grfs::Covariance{},points,{},o);
+        check(form.isValid() && settings.generateGrfs(grid,points)==direct.generate(22),
+              "GRFS distribution did not reach simulator");
+    };
+    compare();
+    estimate->click();
+    o.estimate_normal = true;
+    compare();
+    const auto stats = estimate_statistics(grid,points);
+    form.setDistributionStatistics(stats.mean,stats.standard_deviation);
+    check(!normal->isEnabled() && manual->isVisible() && deviation->value()==4., "Fitted statistics");
+    manual->click();
+    check(!estimate->isChecked() && normal->isEnabled() && settings.standardDeviation==4. &&
+          settings.normalMean==100., "Manual estimate");
+    select("distributionCombo",Data::Distribution::EMPIRICAL);
+    check(!normal->isVisible() && !estimate->isVisible(), "Empirical controls");
+    select("maximumModeCombo",Data::BoundMode::RELATIVE);
+    edit("distributionMaximumEdit",25.);
+    select("maximumModeCombo",Data::BoundMode::AUTOMATIC);
+    auto* upper = control<QDoubleSpinBox>(form, "distributionMaximumEdit");
+    check(!upper->isEnabled() && upper->text() == QStringLiteral("—"), "Auto displayed manual value");
+    select("maximumModeCombo",Data::BoundMode::RELATIVE);
+    check(upper->value()==25., "Lost saved relative bound");
+    o.distribution = Distribution::empirical;
+    o.maximum = 25.;
+    o.maximum_relative = true;
+    compare();
+    QTemporaryDir directory;
+    check(directory.isValid(), "Cannot write distribution settings");
+    QSettings storage(directory.filePath("distribution.ini"), QSettings::IniFormat);
+    form.model()->saveSettings(storage);
+    ui::OptionGaussForm restored;
+    check(restored.model()->restoreSettings(storage) &&
+          restored.model()->getDistribution()==Data::Distribution::EMPIRICAL &&
+          restored.model()->getStandardDeviation()==4. && restored.model()->getNormalMean()==100. &&
+          restored.model()->getMinimumMode()==Data::BoundMode::ABSOLUTE &&
+          restored.model()->getMaximumMode()==Data::BoundMode::RELATIVE &&
+          restored.model()->settings().generateGrfs(grid,points)==settings.generateGrfs(grid,points),
+          "Restored distribution changed results");
+    storage.setValue("grfs/distribution",999);
+    check(!restored.model()->restoreSettings(storage) &&
+          restored.model()->getDistribution()==Data::Distribution::EMPIRICAL, "Unknown distribution accepted");
+    auto external = settings;
+    external.distribution = Distribution::normal;
+    external.estimateNormal = true;
+    restored.model()->setSettings(external);
+    check(restored.model()->getEstimateNormal() &&
+          restored.model()->getDistribution()==Data::Distribution::NORMAL, "External distribution lost");
+    select("distributionCombo",Data::Distribution::GAUSSIAN);
+    check(!normal->isVisible() && !control<QWidget>(form,"boundsPanel")->isVisible(),
+          "Gaussian mode retained the truncation UI");
+}
+
+void sharedDistributionAndCokriging() {
+    using Data = ui::OptionGaussData;
+    ui::OptionGaussForm form;
+    form.show();
+    auto* data = form.model();
+    auto* group = control<QGroupBox>(form, "cokrigingBox");
+    auto* variable = control<QComboBox>(form, "secondaryVariableCombo");
+    auto* rho = control<QDoubleSpinBox>(form, "correlationEdit");
+    auto* estimate = control<QCheckBox>(form, "estimateCorrelationCheckBox");
+    auto* fit = control<QPushButton>(form, "estimateButton");
+    check(group->isVisible() && !group->isChecked() && !variable->isEnabled() && !rho->isEnabled(),
+          "Unexpected secondary defaults");
+    const sgs::SurfaceCellGrid grid{4,2,0,4,0,2};
+    const std::vector<double> base(8,10), secondary{-1,1,-1,1,-1,1,-1,1};
+    const std::vector<sgs::SurfacePoint> points{{.2,.5,10,1},{.4,.5,14,3},{1.5,.5,17,1}};
+    const auto stats = sgs::estimate_statistics(grid,base,points);
+    form.setDistributionStatistics(stats.mean,stats.standard_deviation,stats.minimum,stats.maximum);
+    data->setSeedEnable(true);
+    data->setSeed(18);
+    data->setRadiusInfluence(1);
+    data->setSearchRadius(8);
+    data->setDistribution(Data::Distribution::NORMAL);
+    check(fit->isVisible() && !control<QWidget>(form,"residualMeanEdit")->isVisible(), "SGS normal mean controls");
+    fit->click();
+    check(data->getNormalMean()==5 && data->getStandardDeviation()==2, "SGS estimate button");
+    control<QPushButton>(form,"estimateBoundsButton")->click();
+    check(data->getMinimumMode()==Data::BoundMode::ABSOLUTE && data->getMaximumMode()==Data::BoundMode::ABSOLUTE &&
+          data->getDistributionMinimum()==3 && data->getDistributionMaximum()==7, "SGS residual bounds estimate");
+    data->setMinimumMode(Data::BoundMode::RELATIVE);
+    data->setDistributionMinimum(25);
+    data->setMaximumMode(Data::BoundMode::RELATIVE);
+    data->setDistributionMaximum(-1);
+    check(!form.isValid(), "SGS accepted negative relative expansion");
+    data->setDistributionMaximum(25);
+    sgs::Options o;
+    o.seed = 18;
+    o.distribution = sgs::Distribution::normal;
+    o.mean = 5;
+    o.standard_deviation = 2;
+    o.minimum = o.maximum = 25;
+    o.minimum_relative = o.maximum_relative = true;
+    const auto& s = data->settings();
+    check(form.isValid() && s.generateSgs(grid,base,points)==sgs::simulate_surface_cells(grid,base,points,{},o),
+          "Manual normal distribution did not reach SGS");
+    control<QCheckBox>(form,"estimateNormalCheckBox")->click();
+    data->setNormalMean(80);
+    o.estimate_normal = true;
+    check(s.generateSgs(grid,base,points)==sgs::simulate_surface_cells(grid,base,points,{},o),
+          "Automatic normal distribution did not reach SGS");
+    form.setSecondaryVariables({"other","map","map"});
+    group->setChecked(true);
+    group->clicked(true);
+    check(!form.isValid() && variable->isEnabled() && rho->isEnabled() && variable->count()==3, "Missing secondary grid accepted");
+    variable->activated(variable->findData(QStringLiteral("map")));
+    rho->setValue(-.6);
+    rho->editingFinished();
+    const ui::SurfaceSimulationSettings::SecondaryMaps maps{{"map",secondary},{"other",base}};
+    o.colocated_cokriging = true;
+    o.correlation_coefficient = -.6;
+    check(form.isValid() && s.secondaryVariable=="map" &&
+          s.generateSgs(grid,base,points,{},maps)==sgs::simulate_surface_cells(grid,base,points,{},o,{},secondary),
+          "SGS ignored secondary selection or manual correlation");
+    bool rejected = false;
+    try { s.generateSgs(grid,base,points); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "Unavailable map silently ignored");
+    estimate->click();
+    o.estimate_correlation = true;
+    data->setDistribution(Data::Distribution::EMPIRICAL);
+    o.distribution = sgs::Distribution::empirical;
+    const auto expected = sgs::simulate_surface_cells(grid,base,points,{},o,{},secondary);
+    check(!rho->isEnabled() && s.generateSgs(grid,base,points,{},maps)==expected, "SGS correlation estimate");
+    QTemporaryDir directory;
+    check(directory.isValid(), "Cannot write secondary settings");
+    QSettings storage(directory.filePath("secondary.ini"), QSettings::IniFormat);
+    data->saveSettings(storage);
+    ui::OptionGaussForm restored;
+    check(restored.model()->restoreSettings(storage) && !restored.isValid(), "Missing saved map not detected");
+    restored.setSecondaryVariables({"map"});
+    check(restored.isValid() && restored.model()->getCorrelationCoefficient()==-.6 &&
+          restored.model()->settings().generateSgs(grid,base,points,{},maps)==expected, "Secondary round trip");
+    storage.setValue("cokriging/correlation_coefficient",1.01);
+    check(!restored.model()->restoreSettings(storage), "Invalid stored correlation accepted");
+
+    data->setMethod(Data::Method::GRFS);
+    check(data->getDistribution()==Data::Distribution::EMPIRICAL && group->isVisible(), "Lost shared controls");
+    const surface_grfs::Grid nodes{4,2,0,0,1,1};
+    const std::vector<surface_grfs::Point> observations{{0,0,13},{1,0,17}};
+    surface_grfs::Options go;
+    go.distribution = surface_grfs::Distribution::empirical;
+    go.minimum = go.maximum = 25;
+    go.minimum_relative = go.maximum_relative = true;
+    go.colocated_cokriging = go.estimate_correlation = true;
+    check(s.generateGrfs(nodes,observations,base,maps)==
+          surface_grfs::Simulator(nodes,{},observations,base,go,secondary).generate(18), "GRFS secondary selection");
+    data->setDistribution(Data::Distribution::NORMAL);
+    check(!fit->isVisible(), "SGS statistics leaked into GRFS");
+    data->setMethod(Data::Method::SGS);
+    check(fit->isVisible(), "SGS statistics lost on switch");
+    auto external = s;
+    external.estimateCorrelation = false;
+    external.correlationCoefficient = .25;
+    restored.model()->setSettings(external);
+    check(restored.isValid() && restored.model()->getSecondaryVariable()=="map" &&
+          restored.model()->getCorrelationCoefficient()==.25 && !restored.model()->getEstimateCorrelation(),
+          "External correlation lost");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -188,6 +595,9 @@ int main(int argc, char** argv) {
         cancelAndValidate();
         modes();
         simulateFromDialog();
+        stochasticForm();
+        grfsDistributionForm();
+        sharedDistributionAndCokriging();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Form test failed: " << e.what() << '\n';

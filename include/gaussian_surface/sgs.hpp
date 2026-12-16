@@ -75,6 +75,8 @@
  * https://geostatisticslessons.com/pdfs/multigaussian.pdf
  */
 
+#include "surface_distribution.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -183,6 +185,9 @@ struct Covariance {
     double sill() const;
     double value(Vec3 lag) const;
 };
+using gaussian_surface::marginal::Distribution;
+using gaussian_surface::marginal::Statistics;
+
 enum class Kriging { simple, ordinary };
 struct Options {
     std::uint64_t seed = 0;
@@ -190,6 +195,19 @@ struct Options {
     double mean = 0; // Known constant for SK; unconditional fallback for OK.
     Ellipsoid search{{8, 8, 8}, 0, 0, 0};
     std::size_t max_neighbors = 16;
+
+    // Normal and empirical modes work in unit-variance score space. For
+    // surfaces the distribution, including mean and bounds, is on residuals.
+    Distribution distribution = Distribution::gaussian;
+    double standard_deviation = 1.;
+    bool estimate_normal = false;
+    std::optional<double> minimum, maximum;
+    bool minimum_relative = false, maximum_relative = false;
+
+    // The secondary grid is supplied separately and has the same indexing.
+    bool colocated_cokriging = false;
+    double correlation_coefficient = 0.8;
+    bool estimate_correlation = false;
 };
 struct CellData {
     std::size_t cell;
@@ -430,9 +448,9 @@ class Neighborhood {
             const double dist = dot(diff, diff);
             const Neighbor candidate{dist, node.cell};
             if (dist <= radius2(heap, cap) && (heap.size() < cap || candidate < heap.top())) {
-                if (heap.size() == cap)
-                    heap.pop();
                 heap.push(candidate);
+                if (heap.size() > cap)
+                    heap.pop();
             }
         }
         const bool left = plane <= 0;
@@ -555,10 +573,52 @@ public:
     }
 };
 
+// Colocated Markov model: Y = rho * (X - m)/sigma + sqrt(1-rho^2) * e.
+// Given a local kriging estimate for X, condition on Y at this cell only.
+// The secondary variable is standardized once across the active grid.
+class Colocated {
+    Statistics secondary_;
+    double rho_, mean_, scale_;
+
+public:
+    Colocated(const Options &options, double sill, const std::vector<double> &secondary,
+              const std::vector<double> &known, const std::vector<int> &regions)
+        : rho_(options.correlation_coefficient), mean_(options.mean), scale_(std::sqrt(sill)) {
+        require(secondary.size() == known.size(), "SGS secondary grid size mismatch");
+        std::vector<double> active, primary_pairs, secondary_pairs;
+        for (std::size_t i = 0; i < secondary.size(); ++i) {
+            if (!regions.empty() && regions[i] < 0) continue;
+            require(std::isfinite(secondary[i]), "SGS secondary value is not finite");
+            active.push_back(secondary[i]);
+            if (options.estimate_correlation && std::isfinite(known[i])) {
+                primary_pairs.push_back(known[i]);
+                secondary_pairs.push_back(secondary[i]);
+            }
+        }
+        secondary_ = gaussian_surface::marginal::statistics(active);
+        require(secondary_.standard_deviation > 0, "SGS constant secondary grid");
+        if (options.estimate_correlation)
+            rho_ = gaussian_surface::marginal::correlation(primary_pairs, secondary_pairs);
+        require(std::isfinite(rho_) && std::abs(rho_) <= 1., "SGS correlation outside [-1,1]");
+    }
+
+    Conditional condition(Conditional prior, double secondary) const {
+        if (rho_ == 0.) return prior;
+        const double y = (secondary - secondary_.mean) / secondary_.standard_deviation;
+        const double noise = 1. - rho_*rho_;
+        if (noise == 0.) return {mean_ + scale_*rho_*y, 0.};
+        const double relative = prior.variance / scale_ / scale_;
+        const double denominator = noise + rho_*rho_*relative;
+        const double gain = rho_*relative / denominator;
+        return {prior.mean + gain * (scale_*y - rho_*(prior.mean - mean_)),
+                prior.variance * (noise / denominator)};
+    }
+};
+
 inline std::vector<double> simulate_field(const Grid &grid, const Covariance &covariance,
-                                         const Options &options, const std::vector<CellData> &hard,
+                                         Options options, const std::vector<CellData> &hard,
                                          const std::vector<int> &regions, const NormalScores *transform,
-                                         const std::vector<double> *base) {
+                                         const std::vector<double> *base, const std::vector<double> &secondary) {
     grid.validate();
     const std::size_t count = grid.size();
     detail::require(!base || base->size() == count, "SGS base surface size mismatch");
@@ -566,7 +626,10 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
     detail::require(std::isfinite(options.mean) && options.max_neighbors > 0 &&
                         (options.kriging == Kriging::simple || options.kriging == Kriging::ordinary),
                     "SGS invalid mean, kriging type or neighbor cap");
-    const detail::Model model(covariance);
+    gaussian_surface::marginal::validate(options);
+    const bool use_scores = options.distribution != Distribution::gaussian;
+    require(!transform || !use_scores, "SGS choose either a custom table or a distribution");
+    detail::Model model(covariance);
     const detail::Frame search(options.search);
     auto region = [&regions](std::size_t cell) { return regions.empty() ? 0 : regions[cell]; };
     std::vector<double> values(count, std::numeric_limits<double>::quiet_NaN());
@@ -580,6 +643,22 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
                         "SGS conflicting values in one cell");
         existing = datum.value;
     }
+    std::optional<gaussian_surface::marginal::ScoreTransform> scores;
+    if (use_scores) {
+        // Fit once per occupied cell, after resolving duplicates and weights.
+        std::vector<double> samples;
+        samples.reserve(hard.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            if (std::isnan(values[i])) continue;
+            if (base) values[i] -= (*base)[i];
+            require(std::isfinite(values[i]), "SGS nonfinite distribution sample");
+            samples.push_back(values[i]);
+        }
+        scores.emplace(options, std::move(samples));
+        // Model already holds the normalized contribution of each structure.
+        model.sill = 1.;
+        options.mean = 0.;
+    }
     std::map<int, detail::Neighborhood> domains;
     std::vector<std::size_t> tree_positions(count), path;
     for (std::size_t cell = 0; cell < count; ++cell) {
@@ -591,7 +670,10 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
         domains[id].add(search.normalize(detail::grid_lag(grid, cell, 0)), cell);
         if (std::isnan(values[cell]))
             path.push_back(cell);
-        else if (transform)
+        else if (scores) {
+            values[cell] = scores->forward(values[cell]);
+            require(std::isfinite(values[cell]), "SGS normal score overflow");
+        } else if (transform)
             values[cell] = transform->forward(values[cell]);
         else if (base) {
             values[cell] -= (*base)[cell];
@@ -605,6 +687,9 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
         if (std::isfinite(values[cell]))
             domains.at(region(cell)).mark(tree_positions[cell]);
     }
+    std::optional<Colocated> colocated;
+    if (options.colocated_cokriging)
+        colocated.emplace(options, model.sill, secondary, values, regions);
     std::mt19937_64 rng(options.seed);
     std::shuffle(path.begin(), path.end(), rng);
     std::normal_distribution<double> normal;
@@ -613,23 +698,23 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
     for (std::size_t cell : path) {
         auto &domain = domains.at(region(cell));
         domain.nearest(tree_positions[cell], options.max_neighbors, values, neighbors);
-        const auto moments = solver.condition(grid, model, options, cell, neighbors, values);
+        auto moments = solver.condition(grid, model, options, cell, neighbors, values);
+        if (colocated) moments = colocated->condition(moments, secondary[cell]);
         values[cell] = moments.mean + std::sqrt(moments.variance) * normal(rng);
         if (!std::isfinite(values[cell]))
             throw std::overflow_error("SGS simulated value overflow");
         domain.mark(tree_positions[cell]);
     }
-    if (base) {
+    if (base || transform || scores) {
+        // Previously drawn neighbors must remain in score space until the
+        // entire path has been simulated. Preserve hard values bit for bit.
         for (std::size_t cell : path) {
-            values[cell] += (*base)[cell];
+            if (scores) values[cell] = scores->inverse(values[cell]);
+            if (transform) values[cell] = transform->inverse(values[cell]);
+            if (base) values[cell] += (*base)[cell];
             if (!std::isfinite(values[cell]))
-                throw std::overflow_error("SGS surface elevation overflow");
+                throw std::overflow_error("SGS back-transform overflow");
         }
-    } else if (transform) {
-        for (std::size_t cell : path)
-            values[cell] = transform->inverse(values[cell]);
-    }
-    if (base || transform) {
         for (const CellData &datum : hard)
             values[datum.cell] = datum.value;
     }
@@ -646,8 +731,9 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
 inline std::vector<double> simulate(const Grid &grid, const Covariance &covariance,
                                     const Options &options = {}, const std::vector<CellData> &hard = {},
                                     const std::vector<int> &regions = {},
-                                    const NormalScores *transform = nullptr) {
-    return detail::simulate_field(grid, covariance, options, hard, regions, transform, nullptr);
+                                    const NormalScores *transform = nullptr,
+                                    const std::vector<double> &secondary = {}) {
+    return detail::simulate_field(grid, covariance, options, hard, regions, transform, nullptr, secondary);
 }
 
 struct SurfaceGrid {
@@ -662,9 +748,10 @@ struct SurfaceGrid {
 inline std::vector<double> simulate_surface(const SurfaceGrid &grid, const std::vector<double> &base,
                                             const Covariance &covariance, const Options &options = {},
                                             const std::vector<CellData> &hard = {},
-                                            const std::vector<int> &regions = {}) {
+                                            const std::vector<int> &regions = {},
+                                            const std::vector<double> &secondary = {}) {
     const Grid layer{grid.nx, grid.ny, 1, {grid.x0, grid.y0, 0}, {grid.dx, grid.dy, 1}};
-    return detail::simulate_field(layer, covariance, options, hard, regions, nullptr, &base);
+    return detail::simulate_field(layer, covariance, options, hard, regions, nullptr, &base, secondary);
 }
 
 struct SurfaceCellGrid {
@@ -677,27 +764,13 @@ struct SurfacePoint {
     double weight = 1;  // Nonnegative relative weight within the containing cell.
 };
 
-// The base and result contain nx * ny values at the cell centers. Index is
-// iy * nx + ix, from left to right within a row and bottom to top across rows.
-// The outer edges are included. A point on a shared edge goes to the cell with
-// the larger index along that axis. Points outside the grid cause an error.
-// Positive-weight points in a cell give one exact, weighted-average elevation
-// at its center. Zero-weight points contribute nothing. Covariance and mean
-// describe residuals from the base, as in simulate_surface. Optional regions
-// follow the same indexing and rules as in simulate_surface.
-//
-// Example with three columns and two rows:
-//   const sgs::SurfaceCellGrid grid{3, 2, 100, 160, 200, 220};
-//   const std::vector<double> base{10, 11, 12, 13, 14, 15};
-//   const std::vector<sgs::SurfacePoint> points{{105, 202, 10, 1}, {115, 208, 14, 3}};
-//   auto result = sgs::simulate_surface_cells(grid, base, points, sgs::Covariance{});
-//   // result[0] == 13
-inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid &grid,
-                                                  const std::vector<double> &base,
-                                                  const std::vector<SurfacePoint> &points,
-                                                  const Covariance &covariance,
-                                                  const Options &options = {},
-                                                  const std::vector<int> &regions = {}) {
+namespace detail {
+struct SurfaceCells {
+    Grid layer;
+    std::vector<CellData> hard;
+};
+
+inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid &grid, const std::vector<SurfacePoint> &points) {
     detail::require(grid.nx && grid.ny, "SGS surface cell counts must be positive");
     const double dx = (grid.maxx - grid.minx) / double(grid.nx);
     const double dy = (grid.maxy - grid.miny) / double(grid.ny);
@@ -755,7 +828,52 @@ inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid &grid,
     hard.reserve(cells.size());
     for (const auto &cell : cells)
         hard.push_back({cell.first, static_cast<double>(cell.second.mean)});
-    return detail::simulate_field(layer, covariance, options, hard, regions, nullptr, &base);
+    return {layer, std::move(hard)};
+}
+} // namespace detail
+
+// Statistics of residuals at the centers of the occupied cells. The point
+// weights determine the elevation within a cell, not its frequency.
+inline Statistics estimate_statistics(const SurfaceCellGrid &grid, const std::vector<double> &base,
+                                      const std::vector<SurfacePoint> &points, const std::vector<int> &regions = {}) {
+    const auto cells = detail::prepare_surface_cells(grid, points);
+    detail::require(base.size() == cells.layer.size(), "SGS base surface size mismatch");
+    detail::require(regions.empty() || regions.size() == base.size(), "SGS region array size mismatch");
+    std::vector<double> samples;
+    samples.reserve(cells.hard.size());
+    for (const auto &datum : cells.hard) {
+        detail::require(regions.empty() || regions[datum.cell] >= 0, "SGS inactive control cell");
+        const double value = datum.value - base[datum.cell];
+        detail::require(std::isfinite(value), "SGS nonfinite distribution sample");
+        samples.push_back(value);
+    }
+    return gaussian_surface::marginal::statistics(samples);
+}
+
+// The base and result contain nx * ny values at the cell centers. Index is
+// iy * nx + ix, from left to right within a row and bottom to top across rows.
+// The outer edges are included. A point on a shared edge goes to the cell with
+// the larger index along that axis. Points outside the grid cause an error.
+// Positive-weight points in a cell give one exact, weighted-average elevation
+// at its center. Zero-weight points contribute nothing. Covariance and mean
+// describe residuals from the base, as in simulate_surface. Optional regions
+// follow the same indexing and rules as in simulate_surface.
+//
+// Example with three columns and two rows:
+//   const sgs::SurfaceCellGrid grid{3, 2, 100, 160, 200, 220};
+//   const std::vector<double> base{10, 11, 12, 13, 14, 15};
+//   const std::vector<sgs::SurfacePoint> points{{105, 202, 10, 1}, {115, 208, 14, 3}};
+//   auto result = sgs::simulate_surface_cells(grid, base, points, sgs::Covariance{});
+//   // result[0] == 13
+inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid &grid,
+                                                  const std::vector<double> &base,
+                                                  const std::vector<SurfacePoint> &points,
+                                                  const Covariance &covariance,
+                                                  const Options &options = {},
+                                                  const std::vector<int> &regions = {},
+                                                  const std::vector<double> &secondary = {}) {
+    const auto cells = detail::prepare_surface_cells(grid, points);
+    return detail::simulate_field(cells.layer, covariance, options, cells.hard, regions, nullptr, &base, secondary);
 }
 
 } // namespace sgs

@@ -23,6 +23,22 @@ OptionGaussData::OptionGaussData(QObject *parent)
       m_residual_mean(0),
       m_search_radius(def_radius),
       m_max_neighbors(16),
+      m_grfs_kriging(Kriging::SIMPLE),
+      m_search_mode(SearchMode::GLOBAL),
+      m_grfs_max_neighbors(12),
+      m_approximate_search(false),
+      m_simulation_extent_factor(1),
+      m_colocated_cokriging(false),
+      m_correlation_coefficient(0.8),
+      m_estimate_correlation(false),
+      m_distribution(Distribution::GAUSSIAN),
+      m_estimate_normal(false),
+      m_normal_mean(0),
+      m_standard_deviation(1),
+      m_minimum_mode(BoundMode::AUTOMATIC),
+      m_maximum_mode(BoundMode::AUTOMATIC),
+      m_distribution_minimum(0),
+      m_distribution_maximum(0),
       m_mean_enable(false),
       m_mean(0),
       m_fft_threads(1),
@@ -54,6 +70,26 @@ int OptionGaussData::saveSettings(GeoSettingsWrapper &gsw) const
     gsw.setValue("sgs/search_radius", m_search_radius);
     gsw.setValue("sgs/max_neighbors", QString::number(m_max_neighbors));
 
+    gsw.setValue("grfs/kriging", static_cast<int>(m_grfs_kriging));
+    gsw.setValue("grfs/search_mode", static_cast<int>(m_search_mode));
+    gsw.setValue("grfs/max_neighbors", QString::number(m_grfs_max_neighbors));
+    gsw.setValue("grfs/approximate_search", m_approximate_search);
+    gsw.setValue("grfs/simulation_extent_factor", m_simulation_extent_factor);
+
+    gsw.setValue("cokriging/colocated_cokriging", m_colocated_cokriging);
+    gsw.setValue("cokriging/secondary_variable", m_secondary_variable);
+    gsw.setValue("cokriging/correlation_coefficient", m_correlation_coefficient);
+    gsw.setValue("cokriging/estimate_correlation", m_estimate_correlation);
+
+    // Retain the original distribution keys for existing CalcSurface projects.
+    gsw.setValue("grfs/distribution", static_cast<int>(m_distribution));
+    gsw.setValue("grfs/estimate_normal", m_estimate_normal);
+    gsw.setValue("grfs/normal_mean", m_normal_mean);
+    gsw.setValue("grfs/standard_deviation", m_standard_deviation);
+    gsw.setValue("grfs/minimum_mode", static_cast<int>(m_minimum_mode));
+    gsw.setValue("grfs/maximum_mode", static_cast<int>(m_maximum_mode));
+    gsw.setValue("grfs/distribution_minimum", m_distribution_minimum);
+    gsw.setValue("grfs/distribution_maximum", m_distribution_maximum);
     gsw.setValue("grfs/use_mean", m_mean_enable);
     gsw.setValue("grfs/mean", m_mean);
     gsw.setValue("grfs/fft_threads", QString::number(m_fft_threads));
@@ -103,6 +139,35 @@ bool OptionGaussData::restoreSettings(GeoSettingsWrapper &gsw)
     data.m_max_neighbors = gsw.value("sgs/max_neighbors", QString::number(data.m_max_neighbors)).toString().toULongLong(&ok);
     if (!ok) return false;
 
+    data.m_grfs_kriging = static_cast<Kriging>(gsw.value("grfs/kriging", static_cast<int>(data.m_grfs_kriging)).toInt(&ok));
+    if (!ok) return false;
+    data.m_search_mode = static_cast<SearchMode>(gsw.value("grfs/search_mode", static_cast<int>(data.m_search_mode)).toInt(&ok));
+    if (!ok) return false;
+    data.m_grfs_max_neighbors = gsw.value("grfs/max_neighbors", QString::number(data.m_grfs_max_neighbors)).toString().toULongLong(&ok);
+    if (!ok) return false;
+    data.m_approximate_search = gsw.value("grfs/approximate_search", data.m_approximate_search).toBool();
+    data.m_simulation_extent_factor = gsw.value("grfs/simulation_extent_factor", data.m_simulation_extent_factor).toReal(&ok);
+    if (!ok) return false;
+    data.m_colocated_cokriging = gsw.value("cokriging/colocated_cokriging", data.m_colocated_cokriging).toBool();
+    data.m_secondary_variable = gsw.value("cokriging/secondary_variable", data.m_secondary_variable).toString();
+    data.m_correlation_coefficient = gsw.value("cokriging/correlation_coefficient", data.m_correlation_coefficient).toReal(&ok);
+    if (!ok) return false;
+    data.m_estimate_correlation = gsw.value("cokriging/estimate_correlation", data.m_estimate_correlation).toBool();
+    data.m_distribution = static_cast<Distribution>(gsw.value("grfs/distribution", static_cast<int>(data.m_distribution)).toInt(&ok));
+    if (!ok) return false;
+    data.m_estimate_normal = gsw.value("grfs/estimate_normal", data.m_estimate_normal).toBool();
+    data.m_normal_mean = gsw.value("grfs/normal_mean", data.m_normal_mean).toReal(&ok);
+    if (!ok) return false;
+    data.m_standard_deviation = gsw.value("grfs/standard_deviation", data.m_standard_deviation).toReal(&ok);
+    if (!ok) return false;
+    data.m_minimum_mode = static_cast<BoundMode>(gsw.value("grfs/minimum_mode", static_cast<int>(data.m_minimum_mode)).toInt(&ok));
+    if (!ok) return false;
+    data.m_maximum_mode = static_cast<BoundMode>(gsw.value("grfs/maximum_mode", static_cast<int>(data.m_maximum_mode)).toInt(&ok));
+    if (!ok) return false;
+    data.m_distribution_minimum = gsw.value("grfs/distribution_minimum", data.m_distribution_minimum).toReal(&ok);
+    if (!ok) return false;
+    data.m_distribution_maximum = gsw.value("grfs/distribution_maximum", data.m_distribution_maximum).toReal(&ok);
+    if (!ok) return false;
     data.m_mean_enable = gsw.value("grfs/use_mean", data.m_mean_enable).toBool();
     data.m_mean = gsw.value("grfs/mean", data.m_mean).toReal(&ok);
     if (!ok) return false;
@@ -131,6 +196,23 @@ bool OptionGaussData::restoreSettings(GeoSettingsWrapper &gsw)
     m_residual_mean = data.m_residual_mean;
     m_search_radius = data.m_search_radius;
     m_max_neighbors = data.m_max_neighbors;
+    m_grfs_kriging = data.m_grfs_kriging;
+    m_search_mode = data.m_search_mode;
+    m_grfs_max_neighbors = data.m_grfs_max_neighbors;
+    m_approximate_search = data.m_approximate_search;
+    m_simulation_extent_factor = data.m_simulation_extent_factor;
+    m_colocated_cokriging = data.m_colocated_cokriging;
+    m_secondary_variable = data.m_secondary_variable;
+    m_correlation_coefficient = data.m_correlation_coefficient;
+    m_estimate_correlation = data.m_estimate_correlation;
+    m_distribution = data.m_distribution;
+    m_estimate_normal = data.m_estimate_normal;
+    m_normal_mean = data.m_normal_mean;
+    m_standard_deviation = data.m_standard_deviation;
+    m_minimum_mode = data.m_minimum_mode;
+    m_maximum_mode = data.m_maximum_mode;
+    m_distribution_minimum = data.m_distribution_minimum;
+    m_distribution_maximum = data.m_distribution_maximum;
     m_mean_enable = data.m_mean_enable;
     m_mean = data.m_mean;
     m_fft_threads = data.m_fft_threads;
@@ -163,6 +245,35 @@ QString OptionGaussData::validationError() const
         return tr("Проверьте среднее отклонение и количество соседей.");
     if (!std::isfinite(m_search_radius) || m_search_radius <= 0)
         return tr("Радиус поиска должен быть положительным.");
+    if (m_grfs_kriging != Kriging::SIMPLE && m_grfs_kriging != Kriging::ORDINARY)
+        return tr("Выберите тип кригинга GRFS.");
+    if (m_search_mode != SearchMode::GLOBAL && m_search_mode != SearchMode::LOCAL)
+        return tr("Выберите режим поиска GRFS.");
+    if (!m_grfs_max_neighbors || m_grfs_max_neighbors > (std::numeric_limits<std::size_t>::max)())
+        return tr("Укажите положительное количество соседей GRFS.");
+    if (!std::isfinite(m_simulation_extent_factor) || m_simulation_extent_factor < 0)
+        return tr("Коэффициент расширения FFT должен быть конечным и неотрицательным.");
+    if (m_colocated_cokriging && m_secondary_variable.trimmed().isEmpty())
+        return tr("Выберите вторичную карту для совместного кригинга.");
+    if (!std::isfinite(m_correlation_coefficient) || std::abs(m_correlation_coefficient) > 1)
+        return tr("Коэффициент корреляции должен быть от −1 до 1.");
+    if (m_distribution < Distribution::GAUSSIAN || m_distribution > Distribution::NORMAL)
+        return tr("Выберите распределение.");
+    if (m_minimum_mode < BoundMode::AUTOMATIC || m_minimum_mode > BoundMode::RELATIVE ||
+        m_maximum_mode < BoundMode::AUTOMATIC || m_maximum_mode > BoundMode::RELATIVE)
+        return tr("Выберите тип границ распределения.");
+    if (!std::isfinite(m_normal_mean) || !std::isfinite(m_standard_deviation) || m_standard_deviation < 0 ||
+        !std::isfinite(m_distribution_minimum) || !std::isfinite(m_distribution_maximum))
+        return tr("Проверьте параметры распределения.");
+    if (m_distribution != Distribution::GAUSSIAN)
+    {
+        if ((m_minimum_mode == BoundMode::RELATIVE && m_distribution_minimum < 0) ||
+            (m_maximum_mode == BoundMode::RELATIVE && m_distribution_maximum < 0))
+            return tr("Расширение диапазона в процентах должно быть неотрицательным.");
+        if (m_minimum_mode == BoundMode::ABSOLUTE && m_maximum_mode == BoundMode::ABSOLUTE &&
+            m_distribution_minimum > m_distribution_maximum)
+            return tr("Нижняя граница распределения превышает верхнюю.");
+    }
     if (m_mean_enable && !std::isfinite(m_mean))
         return tr("Задайте конечную среднюю отметку.");
     if (!m_fft_threads || !m_max_embedding_nodes || !m_max_control_points)
@@ -190,6 +301,22 @@ OptionGaussForm::OptionGaussForm(QWidget *parent)
     krigingCombo->addItem(tr("Простой"), static_cast<int>(OptionGaussData::Kriging::SIMPLE));
     krigingCombo->addItem(tr("Обыкновенный"), static_cast<int>(OptionGaussData::Kriging::ORDINARY));
 
+    grfsKrigingCombo->addItem(tr("Простой"), static_cast<int>(OptionGaussData::Kriging::SIMPLE));
+    grfsKrigingCombo->addItem(tr("Обыкновенный"), static_cast<int>(OptionGaussData::Kriging::ORDINARY));
+    searchModeCombo->addItem(tr("Глобальный"), static_cast<int>(OptionGaussData::SearchMode::GLOBAL));
+    searchModeCombo->addItem(tr("Локальный"), static_cast<int>(OptionGaussData::SearchMode::LOCAL));
+
+    distributionCombo->addItem(tr("Гауссово по вариограмме"), static_cast<int>(OptionGaussData::Distribution::GAUSSIAN));
+    distributionCombo->addItem(tr("По исходным данным"), static_cast<int>(OptionGaussData::Distribution::EMPIRICAL));
+    distributionCombo->addItem(tr("Нормальное"), static_cast<int>(OptionGaussData::Distribution::NORMAL));
+    for (auto *combo : {minimumModeCombo, maximumModeCombo})
+    {
+        combo->addItem(tr("Авто"), static_cast<int>(OptionGaussData::BoundMode::AUTOMATIC));
+        combo->addItem(tr("Значение"), static_cast<int>(OptionGaussData::BoundMode::ABSOLUTE));
+        combo->addItem(tr("Запас, %"), static_cast<int>(OptionGaussData::BoundMode::RELATIVE));
+    }
+
+    setSecondaryVariables({});
     minmaxButton->hide();
     setModel(new OptionGaussData(this));
 }
@@ -205,6 +332,7 @@ void OptionGaussForm::setModel(OptionGaussData *options)
     if (!m_options.isNull())
         disconnect(m_options, nullptr, this, nullptr);
 
+    m_has_statistics = false;
     m_options = options;
     if (!m_options.isNull())
     {
@@ -255,6 +383,19 @@ void OptionGaussForm::updateWidget()
     searchRadiusEdit->setValue(m_options->getSearchRadius());
     maxNeighborsEdit->setText(QString::number(m_options->getMaxNeighbors()));
 
+    grfsKrigingCombo->setCurrentIndex(grfsKrigingCombo->findData(static_cast<int>(m_options->getGrfsKriging())));
+    searchModeCombo->setCurrentIndex(searchModeCombo->findData(static_cast<int>(m_options->getSearchMode())));
+    grfsMaxNeighborsEdit->setText(QString::number(m_options->getGrfsMaxNeighbors()));
+    approximateSearchCheckBox->setChecked(m_options->getApproximateSearch());
+    simulationExtentFactorEdit->setValue(m_options->getSimulationExtentFactor());
+
+    const bool local = m_options->getSearchMode() == OptionGaussData::SearchMode::LOCAL;
+    grfsMaxNeighborsLabel->setEnabled(local);
+    grfsMaxNeighborsEdit->setEnabled(local);
+    approximateSearchCheckBox->setEnabled(local);
+    searchHint->setText(local ? tr("Для каждого узла выбираются ближайшие точки по расстоянию в XY.")
+                              : tr("Все контрольные точки участвуют в одной системе кригинга."));
+
     meanCheckBox->setChecked(m_options->getMeanEnable());
     meanEdit->setValue(m_options->getMean());
     fftThreadsEdit->setText(QString::number(m_options->getFftThreads()));
@@ -262,18 +403,110 @@ void OptionGaussForm::updateWidget()
     maxControlPointsEdit->setText(QString::number(m_options->getMaxControlPoints()));
 
     setMethodEnabled(m_options->getMethod());
+    updateDistribution();
     setMinMaxEnabled(m_options->getMinMax());
     setSeedEnabled(m_options->getSeedEnable());
     meanEdit->setEnabled(m_options->getMeanEnable());
-    showError(m_options->validationError());
+    cokrigingBox->setChecked(m_options->getColocatedCokriging());
+    const int index = secondaryVariableCombo->findData(m_options->getSecondaryVariable());
+    secondaryVariableCombo->setCurrentIndex(index < 0 ? 0 : index);
+    estimateCorrelationCheckBox->setChecked(m_options->getEstimateCorrelation());
+    const bool estimate = m_options->getEstimateCorrelation();
+    correlationEdit->setEnabled(m_options->getColocatedCokriging() && !estimate);
+    correlationEdit->setSpecialValueText(estimate ? tr("Авто") : QString());
+    correlationEdit->setValue(estimate ? correlationEdit->minimum() : m_options->getCorrelationCoefficient());
+    if (m_options->getColocatedCokriging() && index < 0)
+        showError(tr("Карта «%1» недоступна. Выберите другую карту.").arg(m_options->getSecondaryVariable()));
+    else
+        showError(m_options->validationError());
 }
 
 void OptionGaussForm::setMethodEnabled(OptionGaussData::Method method)
 {
     const bool sgs = method == OptionGaussData::Method::SGS;
     pages->setCurrentWidget(sgs ? sgsBox : grfsBox);
+    resourcesBox->setVisible(!sgs);
     variogrammSelectCombo->setVisible(sgs);
     grfsModelCombo->setVisible(!sgs);
+}
+
+void OptionGaussForm::updateDistribution()
+{
+    using Distribution = OptionGaussData::Distribution;
+    const auto type = m_options->getDistribution();
+    const bool gaussian = type == Distribution::GAUSSIAN;
+    const bool normal = type == Distribution::NORMAL;
+    const bool estimate = m_options->getEstimateNormal();
+    const bool hasStatistics = m_has_statistics && m_statistics_method == m_options->getMethod();
+
+    residualMeanLabel->setVisible(gaussian);
+    residualMeanEdit->setVisible(gaussian);
+
+    distributionCombo->setCurrentIndex(distributionCombo->findData(static_cast<int>(type)));
+    meanCheckBox->setVisible(gaussian);
+    meanEdit->setVisible(gaussian);
+    estimateNormalCheckBox->setVisible(normal);
+    estimateNormalCheckBox->setChecked(estimate);
+    estimateButton->setVisible(normal && hasStatistics);
+    normalMeanEdit->setEnabled(!estimate);
+    standardDeviationEdit->setEnabled(!estimate);
+    normalMeanEdit->setValue(estimate && hasStatistics ? m_data_mean : m_options->getNormalMean());
+    standardDeviationEdit->setValue(estimate && hasStatistics ? m_data_deviation : m_options->getStandardDeviation());
+    normalPanel->setVisible(normal && (!estimate || hasStatistics));
+
+    boundsPanel->setVisible(!gaussian);
+    estimateBoundsButton->setVisible(hasStatistics && m_has_bounds);
+    minimumModeCombo->setCurrentIndex(minimumModeCombo->findData(static_cast<int>(m_options->getMinimumMode())));
+    maximumModeCombo->setCurrentIndex(maximumModeCombo->findData(static_cast<int>(m_options->getMaximumMode())));
+    setBoundEdit(distributionMinimumEdit, m_options->getMinimumMode(), m_options->getDistributionMinimum());
+    setBoundEdit(distributionMaximumEdit, m_options->getMaximumMode(), m_options->getDistributionMaximum());
+
+    if (gaussian)
+        distributionHint->setText(tr("Разброс задают наггет и частичная дисперсия."));
+    else if (normal)
+        distributionHint->setText(tr("Границы усекают распределение. С базовой картой они задаются для отклонений от неё."));
+    else
+        distributionHint->setText(tr("Авто — границы исходных значений. С базовой картой используются отклонения от неё."));
+}
+
+void OptionGaussForm::setBoundEdit(QDoubleSpinBox *edit, OptionGaussData::BoundMode mode, qreal value)
+{
+    const bool automatic = mode == OptionGaussData::BoundMode::AUTOMATIC;
+    edit->setEnabled(!automatic);
+    edit->setSpecialValueText(automatic ? tr("—") : QString());
+    edit->setValue(automatic ? edit->minimum() : value);
+}
+
+void OptionGaussForm::setSecondaryVariables(const QStringList &names)
+{
+    secondaryVariableCombo->clear();
+    secondaryVariableCombo->addItem(tr("Выберите карту"), QString());
+    for (const auto &name : names)
+        if (!name.trimmed().isEmpty() && secondaryVariableCombo->findData(name) < 0)
+            secondaryVariableCombo->addItem(name, name);
+
+    if (!m_options.isNull())
+        updateWidget();
+}
+
+void OptionGaussForm::setDistributionStatistics(qreal mean, qreal deviation)
+{
+    const auto missing = std::numeric_limits<qreal>::quiet_NaN();
+    setDistributionStatistics(mean, deviation, missing, missing);
+}
+
+void OptionGaussForm::setDistributionStatistics(qreal mean, qreal deviation, qreal minimum, qreal maximum)
+{
+    m_has_bounds = std::isfinite(minimum) && std::isfinite(maximum) && minimum <= maximum;
+    m_distribution_min = minimum;
+    m_distribution_max = maximum;
+    if (!m_options.isNull())
+        m_statistics_method = m_options->getMethod();
+    m_has_statistics = std::isfinite(mean) && std::isfinite(deviation) && deviation >= 0;
+    m_data_mean = mean;
+    m_data_deviation = deviation;
+    if (!m_options.isNull())
+        updateDistribution();
 }
 
 void OptionGaussForm::setMinMaxEnabled(bool enable)
@@ -435,6 +668,140 @@ void OptionGaussForm::on_maxNeighborsEdit_editingFinished()
 }
 
 // GRFS settings
+
+void OptionGaussForm::on_grfsKrigingCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setGrfsKriging(static_cast<OptionGaussData::Kriging>(grfsKrigingCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_searchModeCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setSearchMode(static_cast<OptionGaussData::SearchMode>(searchModeCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_grfsMaxNeighborsEdit_editingFinished()
+{
+    if (m_options.isNull())
+        return;
+
+    bool ok = false;
+    const quint64 value = grfsMaxNeighborsEdit->text().trimmed().toULongLong(&ok);
+    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
+    {
+        showError(tr("Укажите положительное количество соседей GRFS."));
+        return;
+    }
+    m_options->setGrfsMaxNeighbors(value);
+}
+
+void OptionGaussForm::on_approximateSearchCheckBox_clicked(bool check)
+{
+    if (!m_options.isNull())
+        m_options->setApproximateSearch(check);
+}
+
+void OptionGaussForm::on_simulationExtentFactorEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setSimulationExtentFactor(simulationExtentFactorEdit->value());
+}
+
+// Shared SGS and GRFS settings
+
+void OptionGaussForm::on_cokrigingBox_clicked(bool check)
+{
+    if (!m_options.isNull())
+        m_options->setColocatedCokriging(check);
+}
+
+void OptionGaussForm::on_secondaryVariableCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setSecondaryVariable(secondaryVariableCombo->itemData(index).toString());
+}
+
+void OptionGaussForm::on_correlationEdit_editingFinished()
+{
+    if (!m_options.isNull() && !m_options->getEstimateCorrelation())
+        m_options->setCorrelationCoefficient(correlationEdit->value());
+}
+
+void OptionGaussForm::on_estimateCorrelationCheckBox_clicked(bool check)
+{
+    if (!m_options.isNull())
+        m_options->setEstimateCorrelation(check);
+}
+
+void OptionGaussForm::on_distributionCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setDistribution(static_cast<OptionGaussData::Distribution>(distributionCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_estimateNormalCheckBox_clicked(bool check)
+{
+    if (!m_options.isNull())
+        m_options->setEstimateNormal(check);
+}
+
+void OptionGaussForm::on_normalMeanEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setNormalMean(normalMeanEdit->value());
+}
+
+void OptionGaussForm::on_standardDeviationEdit_editingFinished()
+{
+    if (!m_options.isNull())
+        m_options->setStandardDeviation(standardDeviationEdit->value());
+}
+
+void OptionGaussForm::on_minimumModeCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setMinimumMode(static_cast<OptionGaussData::BoundMode>(minimumModeCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_maximumModeCombo_activated(int index)
+{
+    if (!m_options.isNull() && index >= 0)
+        m_options->setMaximumMode(static_cast<OptionGaussData::BoundMode>(maximumModeCombo->itemData(index).toInt()));
+}
+
+void OptionGaussForm::on_distributionMinimumEdit_editingFinished()
+{
+    if (!m_options.isNull() && distributionMinimumEdit->isEnabled())
+        m_options->setDistributionMinimum(distributionMinimumEdit->value());
+}
+
+void OptionGaussForm::on_distributionMaximumEdit_editingFinished()
+{
+    if (!m_options.isNull() && distributionMaximumEdit->isEnabled())
+        m_options->setDistributionMaximum(distributionMaximumEdit->value());
+}
+
+void OptionGaussForm::on_estimateButton_clicked()
+{
+    if (m_options.isNull() || !m_has_statistics || m_statistics_method != m_options->getMethod())
+        return;
+
+    m_options->setNormalMean(m_data_mean);
+    m_options->setStandardDeviation(m_data_deviation);
+    m_options->setEstimateNormal(false);
+}
+
+void OptionGaussForm::on_estimateBoundsButton_clicked()
+{
+    if (m_options.isNull() || !m_has_statistics || !m_has_bounds || m_statistics_method != m_options->getMethod())
+        return;
+
+    m_options->setMinimumMode(OptionGaussData::BoundMode::ABSOLUTE);
+    m_options->setMaximumMode(OptionGaussData::BoundMode::ABSOLUTE);
+    m_options->setDistributionMinimum(m_distribution_min);
+    m_options->setDistributionMaximum(m_distribution_max);
+}
 
 void OptionGaussForm::on_meanCheckBox_clicked(bool check)
 {

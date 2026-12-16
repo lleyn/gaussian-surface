@@ -6,6 +6,7 @@
 
 #include <QPointer>
 #include <QSharedPointer>
+#include <QStringList>
 
 namespace GeoOperations { namespace CalcSurface
 {
@@ -20,6 +21,9 @@ namespace GeoOperations { namespace CalcSurface
     public:
         enum class Method { SGS, GRFS };
         enum class Kriging { SIMPLE, ORDINARY };
+        enum class SearchMode { GLOBAL, LOCAL };
+        enum class Distribution { GAUSSIAN, EMPIRICAL, NORMAL };
+        enum class BoundMode { AUTOMATIC, ABSOLUTE, RELATIVE };
         enum class GrfsModel { SPHERICAL, EXPONENTIAL, GAUSSIAN, MATERN32 };
 
     protected:
@@ -42,6 +46,24 @@ namespace GeoOperations { namespace CalcSurface
         qreal m_search_radius;
         quint64 m_max_neighbors;
 
+        Kriging m_grfs_kriging;
+        SearchMode m_search_mode;
+        quint64 m_grfs_max_neighbors;
+        bool m_approximate_search;
+        qreal m_simulation_extent_factor;
+
+        bool m_colocated_cokriging;
+        QString m_secondary_variable;
+        qreal m_correlation_coefficient;
+        bool m_estimate_correlation;
+        Distribution m_distribution;
+        bool m_estimate_normal;
+        qreal m_normal_mean;
+        qreal m_standard_deviation;
+        BoundMode m_minimum_mode;
+        BoundMode m_maximum_mode;
+        qreal m_distribution_minimum;
+        qreal m_distribution_maximum;
         bool m_mean_enable;
         qreal m_mean;
         quint64 m_fft_threads;
@@ -96,6 +118,57 @@ namespace GeoOperations { namespace CalcSurface
         quint64 getMaxNeighbors() const { return m_max_neighbors; }
         void setMaxNeighbors(quint64 value) { m_max_neighbors = value; emit modelDataChanged(true); }
 
+        Kriging getGrfsKriging() const { return m_grfs_kriging; }
+        void setGrfsKriging(Kriging value) { m_grfs_kriging = value; emit modelDataChanged(true); }
+
+        SearchMode getSearchMode() const { return m_search_mode; }
+        void setSearchMode(SearchMode value) { m_search_mode = value; emit modelDataChanged(true); }
+
+        quint64 getGrfsMaxNeighbors() const { return m_grfs_max_neighbors; }
+        void setGrfsMaxNeighbors(quint64 value) { m_grfs_max_neighbors = value; emit modelDataChanged(true); }
+
+        bool getApproximateSearch() const { return m_approximate_search; }
+        void setApproximateSearch(bool value) { m_approximate_search = value; emit modelDataChanged(true); }
+
+        qreal getSimulationExtentFactor() const { return m_simulation_extent_factor; }
+        void setSimulationExtentFactor(qreal value) { m_simulation_extent_factor = value; emit modelDataChanged(true); }
+
+        bool getColocatedCokriging() const { return m_colocated_cokriging; }
+        void setColocatedCokriging(bool value) { m_colocated_cokriging = value; emit modelDataChanged(true); }
+
+        QString getSecondaryVariable() const { return m_secondary_variable; }
+        void setSecondaryVariable(const QString &value) { m_secondary_variable = value; emit modelDataChanged(true); }
+
+        qreal getCorrelationCoefficient() const { return m_correlation_coefficient; }
+        void setCorrelationCoefficient(qreal value) { m_correlation_coefficient = value; emit modelDataChanged(true); }
+
+        bool getEstimateCorrelation() const { return m_estimate_correlation; }
+        void setEstimateCorrelation(bool value) { m_estimate_correlation = value; emit modelDataChanged(true); }
+
+        Distribution getDistribution() const { return m_distribution; }
+        void setDistribution(Distribution value) { m_distribution = value; emit modelDataChanged(true); }
+
+        bool getEstimateNormal() const { return m_estimate_normal; }
+        void setEstimateNormal(bool value) { m_estimate_normal = value; emit modelDataChanged(true); }
+
+        qreal getNormalMean() const { return m_normal_mean; }
+        void setNormalMean(qreal value) { m_normal_mean = value; emit modelDataChanged(true); }
+
+        qreal getStandardDeviation() const { return m_standard_deviation; }
+        void setStandardDeviation(qreal value) { m_standard_deviation = value; emit modelDataChanged(true); }
+
+        BoundMode getMinimumMode() const { return m_minimum_mode; }
+        void setMinimumMode(BoundMode value) { m_minimum_mode = value; emit modelDataChanged(true); }
+
+        BoundMode getMaximumMode() const { return m_maximum_mode; }
+        void setMaximumMode(BoundMode value) { m_maximum_mode = value; emit modelDataChanged(true); }
+
+        qreal getDistributionMinimum() const { return m_distribution_minimum; }
+        void setDistributionMinimum(qreal value) { m_distribution_minimum = value; emit modelDataChanged(true); }
+
+        qreal getDistributionMaximum() const { return m_distribution_maximum; }
+        void setDistributionMaximum(qreal value) { m_distribution_maximum = value; emit modelDataChanged(true); }
+
         bool getMeanEnable() const { return m_mean_enable; }
         void setMeanEnable(bool value) { m_mean_enable = value; emit modelDataChanged(true); }
 
@@ -144,6 +217,9 @@ namespace GeoOperations { namespace CalcSurface
         OptionGaussData *model() const { return m_options.data(); }
         void updateWidget() override;
         void setDataRange(qreal min, qreal max);
+        void setSecondaryVariables(const QStringList &names);
+        void setDistributionStatistics(qreal mean, qreal deviation);
+        void setDistributionStatistics(qreal mean, qreal deviation, qreal minimum, qreal maximum);
         bool isValid() const { return !m_options.isNull() && m_valid; }
 
     signals:
@@ -170,6 +246,27 @@ namespace GeoOperations { namespace CalcSurface
         void on_searchRadiusEdit_editingFinished();
         void on_maxNeighborsEdit_editingFinished();
 
+        void on_grfsKrigingCombo_activated(int index);
+        void on_searchModeCombo_activated(int index);
+        void on_grfsMaxNeighborsEdit_editingFinished();
+        void on_approximateSearchCheckBox_clicked(bool check);
+        void on_simulationExtentFactorEdit_editingFinished();
+
+        void on_cokrigingBox_clicked(bool check);
+        void on_secondaryVariableCombo_activated(int index);
+        void on_correlationEdit_editingFinished();
+        void on_estimateCorrelationCheckBox_clicked(bool check);
+
+        void on_distributionCombo_activated(int index);
+        void on_estimateNormalCheckBox_clicked(bool check);
+        void on_normalMeanEdit_editingFinished();
+        void on_standardDeviationEdit_editingFinished();
+        void on_minimumModeCombo_activated(int index);
+        void on_maximumModeCombo_activated(int index);
+        void on_distributionMinimumEdit_editingFinished();
+        void on_distributionMaximumEdit_editingFinished();
+        void on_estimateButton_clicked();
+        void on_estimateBoundsButton_clicked();
         void on_meanCheckBox_clicked(bool check);
         void on_meanEdit_editingFinished();
         void on_fftThreadsEdit_editingFinished();
@@ -177,6 +274,16 @@ namespace GeoOperations { namespace CalcSurface
         void on_maxControlPointsEdit_editingFinished();
 
     private:
+        void updateDistribution();
+        void setBoundEdit(QDoubleSpinBox *edit, OptionGaussData::BoundMode mode, qreal value);
+        OptionGaussData::Method m_statistics_method = OptionGaussData::Method::SGS;
+        bool m_has_statistics = false;
+        qreal m_data_mean = 0;
+        qreal m_data_deviation = 0;
+        qreal m_distribution_min = 0;
+        qreal m_distribution_max = 0;
+        bool m_has_bounds = false;
+
         void setMinMaxEnabled(bool enable);
         void setSeedEnabled(bool enable);
         void setMethodEnabled(OptionGaussData::Method method);

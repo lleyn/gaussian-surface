@@ -2,9 +2,9 @@
 #define GAUSSIAN_SURFACE_SURFACE_GRFS_HPP
 
 // Independent C++17 conditional Gaussian simulator for a regular XY node grid.
-// One Simulator prepares an embedding and a global kriging factor; generate(seed)
+// One Simulator prepares an embedding and a kriging system or search tree; generate(seed)
 // is const and may be called concurrently. Elevation is bilinearly interpolated
-// at the original observation XY. No other project headers are required.
+// at the original observation XY.
 //
 //   using namespace surface_grfs;
 //   Grid grid{201, 151, 0, 0, 25, 25};
@@ -13,7 +13,7 @@
 //   Simulator sim(grid, cov, {{173, 418, -1195}, {825, 310, -1203}}, {}, opt);
 //   auto z = sim.generate(42);           // z[j * grid.nx + i], elevation units
 //
-// Method: u ~ N(0, C), z = m + u + C H' (H C H')^-1 (d - H(m+u)).
+// Default (global simple kriging): u ~ N(0, C), z = m + u + C H' (H C H')^-1 (d - H(m+u)).
 // H interpolates from grid nodes. The nugget belongs to nodal variance. Exact
 // observations, one stationary domain, no measurement noise. Ill-conditioned
 // constraints or an infeasible embedding are reported by exception.
@@ -21,17 +21,21 @@
 // Simulation (GeoCanada 2010). This API implements independent numerical choices.
 // Theory: Dietrich & Newsam, doi:10.1029/94WR02977. See docs/surface-grfs.md.
 //
-// Heights are absolute. Pass a row-major mean/trend grid as argument four, or
+// Observations are absolute. In the default distribution, pass a trend grid or
 // set Options::mean. Without either, use the mean of the unique observations
 // (zero with no observations). The nugget and partial sills are variances in
 // squared height units. Noncompact ranges give 5% remaining correlation.
+// Normal and empirical modes transform observations (residuals with a trend)
+// to normal scores, condition a unit-sill field, then rebind in physical units.
 // XY samples with identical elevations at the same XY are merged. Constraints
 // must be independent as linear combinations of grid nodes.
 //
-// For M embedding nodes and p observations: preparation per attempted FFT
+// In global mode, for M embedding nodes and p observations: preparation per attempted FFT
 // embedding is O(M log M); one dense Cholesky factorization is O(p^3).
 // The general draw costs O(M log M + p^2). Compact-support corrections can
 // replace two FFTs with a spatial pass. info() reports the chosen geometry.
+
+#include "surface_distribution.hpp"
 
 #include <algorithm>
 #include <array>
@@ -41,6 +45,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -70,12 +75,37 @@ struct Covariance {
     std::vector<Structure> structures{{Kernel::spherical, 1, 1, 1, 0}};
 };
 
+enum class Kriging { simple, ordinary };
+enum class SearchMode { global, local };
+
+using gaussian_surface::marginal::Distribution;
+using gaussian_surface::marginal::Statistics;
+
 struct Options {
-    // Used without a trend grid. Empty = mean of distinct hard data (0 if none).
+    // Gaussian mode without a trend: default to the mean of distinct hard data (0 if none).
+    // Ordinary kriging estimates its own offset when observations are present.
     std::optional<double> mean;
     std::size_t fft_threads = 1;
     std::size_t max_embedding_nodes = 16 * 1024 * 1024;
-    std::size_t max_control_points = 2048;
+    std::size_t max_control_points = 2048;  // total distinct input locations
+    Kriging kriging = Kriging::simple;
+    SearchMode search_mode = SearchMode::global;
+    std::size_t max_neighbors = 12;  // local kriging only
+    bool approximate_search = false; // allow up to 10% extra nearest-neighbor distance
+    double simulation_extent_factor = 1.; // 0 = periodic, no padding, 1 = automatic
+
+    // Gaussian preserves the original physical sill. The other modes use a
+    // unit-variance score field. With a trend, transform residuals only.
+    Distribution distribution = Distribution::gaussian;
+    double standard_deviation = 1.;   // normal: mean defaults to 0
+    bool estimate_normal = false;     // fit both mean and population SD
+    std::optional<double> minimum, maximum;
+    bool minimum_relative = false, maximum_relative = false; // outward % of observed span
+
+    // Supply the secondary variable on the simulation grid to Simulator.
+    bool colocated_cokriging = false;
+    double correlation_coefficient = 0.8;
+    bool estimate_correlation = false;
 };
 
 struct PreparationInfo {
@@ -85,6 +115,9 @@ struct PreparationInfo {
 
 namespace detail {
 
+using gaussian_surface::marginal::ScoreTransform;
+using gaussian_surface::marginal::statistics;
+
 inline void require(bool valid, const char* message) {
     if (!valid) throw std::invalid_argument(message);
 }
@@ -92,7 +125,15 @@ inline void require(bool valid, const char* message) {
 inline Grid validate_grid(Grid grid, const Options& options) {
     require(options.fft_threads > 0 && options.max_embedding_nodes > 0,
             "GRFS FFT thread count and embedding limit must be positive");
+    gaussian_surface::marginal::validate(options);
     require(!options.mean || std::isfinite(*options.mean), "GRFS invalid mean");
+    require(options.kriging == Kriging::simple || options.kriging == Kriging::ordinary,
+            "GRFS invalid kriging type");
+    require(options.search_mode == SearchMode::global || options.search_mode == SearchMode::local,
+            "GRFS invalid search mode");
+    require(options.max_neighbors > 0, "GRFS max_neighbors must be positive");
+    require(std::isfinite(options.simulation_extent_factor) && options.simulation_extent_factor >= 0,
+            "GRFS simulation_extent_factor must be finite and nonnegative");
     auto check_axis = [](std::size_t n, double first, double step) {
         require(n > 0 && n < static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)()) / 4 &&
                 static_cast<double>(n - 1) < 0x1p52, "GRFS invalid grid dimensions");
@@ -199,7 +240,7 @@ public:
 
 struct SupportNode { std::size_t x, y, index; double weight; };
 struct Constraint {
-    double target;
+    double target, x, y;
     std::array<SupportNode, 4> nodes{};
     std::size_t count = 0;
     double evaluate(const std::vector<double>& field) const {
@@ -238,7 +279,7 @@ inline std::vector<Constraint> prepare_points(const Grid& g, const std::vector<P
     for (const auto& p : unique) {
         const auto x = locate(p.first.first, g.x0, g.dx, g.nx);
         const auto y = locate(p.first.second, g.y0, g.dy, g.ny);
-        Constraint c{p.second};
+        Constraint c{p.second, p.first.first, p.first.second};
         auto add = [&](std::size_t i, std::size_t j, double weight) {
             if (weight > 0) c.nodes[c.count++] = {i,j,i + j*g.nx,weight};
         };
@@ -251,12 +292,27 @@ inline std::vector<Constraint> prepare_points(const Grid& g, const std::vector<P
     return result;
 }
 
+// The input distribution is fitted once, on unique XY locations. With a
+// trend, both the statistics and the bounds refer to residuals in Z units.
+inline std::vector<double> quantities(const std::vector<Constraint>& points,
+                                      const std::vector<double>& trend) {
+    std::vector<double> data;
+    data.reserve(points.size());
+    for (const auto& p : points) {
+        const double z = trend.empty() ? p.target : p.target - p.evaluate(trend);
+        require(std::isfinite(z), "GRFS nonfinite trend residual");
+        data.push_back(z);
+    }
+    return data;
+}
+
 // Iterative radix-2 FFT. Both directions are unscaled; callers choose the
 // normalization for covariance convolution and spectral Gaussian draws.
 class SurfaceFftPlan {
     using Complex = std::complex<double>;
     std::vector<std::size_t> reverse_;
     std::vector<Complex> forward_roots_;
+    std::vector<Complex> chirp_, convolution_;
 
     template<bool Inverse>
     void apply(Complex* row) const {
@@ -286,7 +342,20 @@ class SurfaceFftPlan {
     }
 
 public:
-    void reset(std::size_t n) {
+    void reset(std::size_t length) {
+        chirp_.clear();
+        convolution_.clear();
+        std::size_t n = length;
+        // A periodic grid may have any length. Bluestein's convolution uses
+        // radix-2 scratch space without changing the physical period.
+        if (length & (length - 1)) {
+            n = 1;
+            while (n < 2 * length - 1) {
+                if (n > convolution_.max_size() / 2)
+                    throw std::length_error("GRFS FFT work buffer overflow");
+                n *= 2;
+            }
+        }
         reverse_.resize(n);
         reverse_[0] = 0;
         for (std::size_t i = 1; i < n; ++i)
@@ -297,10 +366,38 @@ public:
             const double phase = -tau * static_cast<double>(i) / static_cast<double>(n);
             forward_roots_[i] = {std::cos(phase), std::sin(phase)};
         }
+        if (n == length) return;
+        chirp_.resize(length);
+        convolution_.resize(n);
+        std::size_t square = 0;
+        for (std::size_t i = 0; i < length; ++i) {
+            const double phase = -0.5 * tau * static_cast<double>(square) / static_cast<double>(length);
+            chirp_[i] = {std::cos(phase), std::sin(phase)};
+            convolution_[i] = std::conj(chirp_[i]);
+            if (i) convolution_[n-i] = convolution_[i];
+            square = (square + 2*i + 1) % (2*length);
+        }
+        apply<false>(convolution_.data());
+        for (auto& v : convolution_) v /= static_cast<double>(n);
     }
-    void transform(Complex* row, bool inverse) const {
-        if (inverse) apply<true>(row);
-        else apply<false>(row);
+
+    std::size_t workspace() const { return convolution_.size(); }
+    void transform(Complex* row, bool inverse, std::vector<Complex>& scratch) const {
+        if (chirp_.empty()) {
+            if (inverse) apply<true>(row);
+            else apply<false>(row);
+            return;
+        }
+        std::fill(scratch.begin(), scratch.end(), Complex{});
+        for (std::size_t i = 0; i < chirp_.size(); ++i)
+            scratch[i] = chirp_[i] * (inverse ? std::conj(row[i]) : row[i]);
+        apply<false>(scratch.data());
+        for (std::size_t i = 0; i < scratch.size(); ++i) scratch[i] *= convolution_[i];
+        apply<true>(scratch.data());
+        for (std::size_t i = 0; i < chirp_.size(); ++i) {
+            const auto v = scratch[i] * chirp_[i];
+            row[i] = inverse ? std::conj(v) : v;
+        }
     }
 };
 
@@ -312,15 +409,18 @@ class Spectral {
     std::vector<double> amplitudes_; // square roots of the normalized eigenvalues
     std::vector<double> kernel_;     // lag table of the effective covariance
     bool clipped_ = false;
+    bool periodic_;
 
-    static std::size_t initial_length(std::size_t n, bool compact, std::size_t radius) {
+    static std::size_t initial_length(std::size_t n, bool compact, std::size_t radius, double factor) {
         if (n == 0) throw std::invalid_argument("GRFS empty grid dimension");
+        if (factor == 0 || n == 1) return n;
         // Full embedding: 2n-1. With finite support, the nearest periodic image
         // is beyond the support for every lag within the cropped grid if m>=n+r.
-        const std::size_t pad = compact ? (std::min)(n - 1, radius) : n - 1;
+        const auto base = compact ? (std::min)(n - 1, radius) : n - 1;
+        const double pad = std::ceil(factor * static_cast<double>(base));
         const auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
-        if (n > limit || pad > limit - n) throw std::length_error("GRFS embedding dimension overflow");
-        const auto required = n + pad;
+        if (!(pad < static_cast<double>(limit - n))) throw std::length_error("GRFS embedding dimension overflow");
+        const auto required = n + static_cast<std::size_t>(pad);
         std::size_t m = 1;
         while (m < required) {
             if (m > limit / 2) throw std::length_error("GRFS radix-2 dimension overflow");
@@ -333,16 +433,18 @@ class Spectral {
         return -static_cast<std::ptrdiff_t>(n - pos);
     }
     static std::size_t wrap(std::ptrdiff_t lag, std::size_t n) {
-        // Unsigned conversion followed by a mask is a modulo operation for
-        // these power-of-two dimensions, including negative signed lags.
-        return static_cast<std::size_t>(lag) & (n - 1);
+        // Both support nodes lie inside the grid, so |lag| < n.
+        return lag < 0 ? n - static_cast<std::size_t>(-lag) : static_cast<std::size_t>(lag);
     }
 
+    std::size_t batch_count(std::size_t count) const {
+        return mx_ * my_ < 32768 ? 1 : (std::min)(workers_, count);
+    }
     template<class Function>
     void batches(std::size_t count, const Function& fn) const {
-        const std::size_t nt = (std::min)(workers_, count);
-        if (nt <= 1 || mx_ * my_ < 32768) {
-            fn(0, count);
+        const std::size_t nt = batch_count(count);
+        if (nt <= 1) {
+            fn(0, count, 0);
             return;
         }
         std::vector<std::thread> threads;
@@ -353,8 +455,8 @@ class Spectral {
         const auto start = [&](std::size_t t) { return t * base + (std::min)(t, extra); };
         try {
             for (std::size_t t = 1; t < nt; ++t)
-                threads.emplace_back([&, t] { fn(start(t), start(t + 1)); });
-            fn(0, start(1));
+                threads.emplace_back([&, t] { fn(start(t), start(t + 1), t); });
+            fn(0, start(1), 0);
         } catch (...) {
             for (auto& thread : threads) thread.join();
             throw;
@@ -364,15 +466,17 @@ class Spectral {
 
     void rows(Buffer& data, std::size_t width, std::size_t height,
               const SurfaceFftPlan& plan, bool inverse) const {
-        batches(height, [&](std::size_t begin, std::size_t end) {
+        std::vector<Buffer> scratch(batch_count(height));
+        for (auto& buffer : scratch) buffer.resize(plan.workspace());
+        batches(height, [&](std::size_t begin, std::size_t end, std::size_t worker) {
             for (std::size_t row = begin; row < end; ++row)
-                plan.transform(data.data() + row * width, inverse);
+                plan.transform(data.data() + row * width, inverse, scratch[worker]);
         });
     }
     void transpose(const Buffer& src, Buffer& dst, std::size_t width, std::size_t height) const {
         constexpr std::size_t tile = 32;
         const std::size_t strips = 1 + (width - 1) / tile;
-        batches(strips, [&](std::size_t begin, std::size_t end) {
+        batches(strips, [&](std::size_t begin, std::size_t end, std::size_t) {
             for (std::size_t strip = begin; strip < end; ++strip) {
                 const auto x0 = strip * tile;
                 const auto x1 = (std::min)(x0 + tile, width);
@@ -386,8 +490,8 @@ class Spectral {
         });
     }
     void transform(Buffer& data, bool inverse) const {
-        if (my_ == 1) { fft_x_.transform(data.data(), inverse); return; }
-        if (mx_ == 1) { fft_y_.transform(data.data(), inverse); return; }
+        if (my_ == 1) { rows(data, mx_, 1, fft_x_, inverse); return; }
+        if (mx_ == 1) { rows(data, my_, 1, fft_y_, inverse); return; }
         rows(data, mx_, my_, fft_x_, inverse);
         Buffer scratch(data.size());
         transpose(data, scratch, mx_, my_);
@@ -395,7 +499,7 @@ class Spectral {
         transpose(scratch, data, my_, mx_);
     }
     std::size_t opposite(std::size_t x, std::size_t y) const {
-        return ((my_ - y) & (my_ - 1)) * mx_ + ((mx_ - x) & (mx_ - 1));
+        return (y ? my_ - y : 0) * mx_ + (x ? mx_ - x : 0);
     }
     bool build(const Model& model) {
         const std::size_t count = mx_ * my_;
@@ -410,7 +514,7 @@ class Spectral {
                 double c = model.correlation(hx, hy);
                 // A Nyquist lag is shared by two opposite directions. Their
                 // average restores central symmetry for rotated anisotropy.
-                if ((mx_ > 1 && x == mx_ / 2) || (my_ > 1 && y == my_ / 2))
+                if ((x && 2*x == mx_) || (y && 2*y == my_))
                     c = 0.5 * (c + model.correlation(-hx, hy));
                 freq[y * mx_ + x] = kernel_[y * mx_ + x] = c;
             }
@@ -426,7 +530,9 @@ class Spectral {
         }
         const double tolerance = 1e-12 * (std::max)(1.0, peak);
         if (imaginary > tolerance) throw std::runtime_error("GRFS covariance lost central symmetry");
-        if (smallest < -tolerance) return false;
+        // With padding disabled the period is fixed. Project the circulant
+        // covariance onto the nonnegative spectrum and use it for kriging too.
+        if (smallest < -tolerance && !periodic_) return false;
         amplitudes_.resize(count);
         long double sum = 0;
         bool clipped = false;
@@ -449,7 +555,7 @@ class Spectral {
         clipped_ = clipped;
         if (clipped) {
             // Use precisely the covariance of the numerical sampler when
-            // roundoff-negative eigenvalues have been removed.
+            // negative eigenvalues have been removed.
             transform(freq, true);
             const double scale = 1.0 / static_cast<double>(count);
             for (std::size_t i = 0; i < count; ++i) kernel_[i] = freq[i].real() * scale;
@@ -470,9 +576,9 @@ class Spectral {
 public:
     Spectral(const Grid& grid, const Model& model, const Options& opt)
         : grid_x_(grid.nx), grid_y_(grid.ny),
-          mx_(initial_length(grid.nx, model.compact(), model.radius_x())),
-          my_(initial_length(grid.ny, model.compact(), model.radius_y())),
-          workers_(opt.fft_threads) {
+          mx_(initial_length(grid.nx, model.compact(), model.radius_x(), opt.simulation_extent_factor)),
+          my_(initial_length(grid.ny, model.compact(), model.radius_y(), opt.simulation_extent_factor)),
+          workers_(opt.fft_threads), periodic_(opt.simulation_extent_factor == 0) {
         if (!workers_) throw std::invalid_argument("GRFS fft_threads must be positive");
         const auto hw = std::thread::hardware_concurrency();
         if (hw) workers_ = (std::min)(workers_, static_cast<std::size_t>(hw));
@@ -531,26 +637,27 @@ public:
     }
 };
 
-// Cholesky factor of H C H^T, using the same unit covariance as the sampler.
-// The upper triangle is unused. H has at most four nonzero entries per row.
-inline std::vector<double> factor_constraints(const std::vector<Constraint>& points,
-                                              const Spectral& spectral) {
-    const auto n = points.size();
-    if (n && n > std::vector<double>{}.max_size() / n)
+// C H^T at one grid node, with the same covariance as the FFT draw.
+inline double node_covariance(std::size_t x, std::size_t y, const Constraint& p, const Spectral& spectral) {
+    double value = 0;
+    for (std::size_t j = 0; j < p.count; ++j) {
+        const auto& v = p.nodes[j];
+        const auto hx = static_cast<std::ptrdiff_t>(x) - static_cast<std::ptrdiff_t>(v.x);
+        const auto hy = static_cast<std::ptrdiff_t>(y) - static_cast<std::ptrdiff_t>(v.y);
+        value += v.weight * spectral.correlation(hx, hy);
+    }
+    return value;
+}
+
+// Dense Cholesky, reused for kriging and small overlapping observation blocks.
+template<class Entry>
+inline void factor_constraints(std::vector<double>& lower, std::size_t n, Entry covariance) {
+    if (n && n > lower.max_size() / n)
         throw std::length_error("GRFS control matrix size overflow");
-    std::vector<double> lower(n*n);
+    lower.resize(n*n);
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = 0; j <= i; ++j) {
-            double entry = 0;
-            for (std::size_t a = 0; a < points[i].count; ++a) {
-                const auto& u = points[i].nodes[a];
-                for (std::size_t b = 0; b < points[j].count; ++b) {
-                    const auto& v = points[j].nodes[b];
-                    const auto hx = static_cast<std::ptrdiff_t>(u.x) - static_cast<std::ptrdiff_t>(v.x);
-                    const auto hy = static_cast<std::ptrdiff_t>(u.y) - static_cast<std::ptrdiff_t>(v.y);
-                    entry += u.weight * v.weight * spectral.correlation(hx, hy);
-                }
-            }
+            const double entry = covariance(i, j);
             double pivot = entry;
             for (std::size_t k = 0; k < j; ++k) pivot -= lower[i*n+k] * lower[j*n+k];
             if (j == i) {
@@ -562,7 +669,6 @@ inline std::vector<double> factor_constraints(const std::vector<Constraint>& poi
             }
         }
     }
-    return lower;
 }
 
 inline void solve_constraints(const std::vector<double>& lower, std::vector<double>& rhs) {
@@ -578,6 +684,257 @@ inline void solve_constraints(const std::vector<double>& lower, std::vector<doub
     }
 }
 
+// Dual kriging: A = H C H^T. Ordinary kriging estimates a constant
+// residual offset and enforces sum(coefficients) = 0. No indefinite solve.
+class KrigingSystem {
+    std::vector<double> lower_, inverse_ones_;
+    double denominator_ = 0;
+public:
+    template<class PointAt>
+    void prepare(std::size_t n, PointAt at, const Spectral& spectral, Kriging kriging) {
+        factor_constraints(lower_, n, [&](std::size_t i, std::size_t j) {
+            const auto& p = at(i);
+            const auto& q = at(j);
+            double entry = 0;
+            // Preserve the original H C H^T summation order for seeded draws.
+            for (std::size_t a = 0; a < p.count; ++a) {
+                const auto& u = p.nodes[a];
+                for (std::size_t b = 0; b < q.count; ++b) {
+                    const auto& v = q.nodes[b];
+                    const auto hx = static_cast<std::ptrdiff_t>(u.x) - static_cast<std::ptrdiff_t>(v.x);
+                    const auto hy = static_cast<std::ptrdiff_t>(u.y) - static_cast<std::ptrdiff_t>(v.y);
+                    entry += u.weight * v.weight * spectral.correlation(hx, hy);
+                }
+            }
+            return entry;
+        });
+        inverse_ones_.clear();
+        if (kriging == Kriging::ordinary) {
+            inverse_ones_.assign(n, 1.);
+            solve_constraints(lower_, inverse_ones_);
+            denominator_ = std::accumulate(inverse_ones_.begin(), inverse_ones_.end(), 0.);
+            require(std::isfinite(denominator_) && denominator_ > 0, "GRFS singular ordinary kriging");
+        }
+    }
+
+    double solve(std::vector<double>& rhs) const {
+        solve_constraints(lower_, rhs);
+        if (inverse_ones_.empty()) return 0.;
+        const double offset = std::accumulate(rhs.begin(), rhs.end(), 0.) / denominator_;
+        for (std::size_t i = 0; i < rhs.size(); ++i) rhs[i] -= offset * inverse_ones_[i];
+        return offset;
+    }
+};
+
+// Balanced 2-D k-d tree. Stable control IDs break equal-distance ties.
+// Approximate queries prune the far side if it cannot improve the worst
+// retained distance by a factor of 1.1. No random subsampling.
+class NeighborSearch {
+    struct Location { double x, y; std::size_t id; };
+    std::vector<Location> tree_;
+    std::size_t count_;
+    double tolerance_;
+
+    void split(std::size_t first, std::size_t end, bool by_x) {
+        if (end - first < 2) return;
+        const auto mid = first + (end - first)/2;
+        std::nth_element(tree_.begin()+first, tree_.begin()+mid, tree_.begin()+end,
+                         [by_x](const Location& a, const Location& b) {
+            return std::make_pair(by_x ? a.x : a.y, a.id) < std::make_pair(by_x ? b.x : b.y, b.id);
+        });
+        split(first, mid, !by_x);
+        split(mid+1, end, !by_x);
+    }
+
+    using Heap = std::vector<std::pair<double, std::size_t>>;
+    void visit(double x, double y, std::size_t first, std::size_t end, bool by_x, Heap& heap) const {
+        if (first == end) return;
+        const auto mid = first + (end - first)/2;
+        const auto& p = tree_[mid];
+        const auto candidate = std::make_pair(std::hypot(x-p.x, y-p.y), p.id);
+        if (heap.size() == count_ && candidate < heap.front()) {
+            std::pop_heap(heap.begin(), heap.end());
+            heap.pop_back();
+        }
+        if (heap.size() < count_) {
+            heap.push_back(candidate);
+            std::push_heap(heap.begin(), heap.end());
+        }
+        const double delta = by_x ? x-p.x : y-p.y;
+        const bool left = delta < 0;
+        visit(x, y, left ? first : mid+1, left ? mid : end, !by_x, heap);
+        if (heap.size() < count_ || std::abs(delta) * tolerance_ <= heap.front().first)
+            visit(x, y, left ? mid+1 : first, left ? end : mid, !by_x, heap);
+    }
+public:
+    NeighborSearch(const std::vector<Constraint>& points, const Options& opt)
+        : count_(opt.max_neighbors), tolerance_(opt.approximate_search ? 1.1 : 1.) {
+        tree_.reserve(points.size());
+        for (const auto& p : points) tree_.push_back({p.x, p.y, tree_.size()});
+        split(0, tree_.size(), true);
+    }
+
+    void nearest(double x, double y, Heap& heap, std::vector<std::size_t>& ids) const {
+        heap.clear();
+        visit(x, y, 0, tree_.size(), true, heap);
+        ids.clear();
+        for (const auto& item : heap) ids.push_back(item.second);
+        std::sort(ids.begin(), ids.end());
+    }
+};
+
+// Local neighborhoods can change across a cell. Nonlinear back-transforms
+// also change bilinear averages. Solve H H^T by connected support blocks
+// and reuse the factor for every draw, in score or physical coordinates.
+class Projection {
+    struct Block {
+        std::vector<std::size_t> ids;
+        std::vector<double> lower;
+    };
+    std::vector<Block> blocks_;
+
+    // One bilinear observation needs at most four passes. When a node hits
+    // a bound, redistribute the remaining error among the unsaturated nodes.
+    static void bind_one(const Constraint& p, double target, const ScoreTransform& bounds,
+                         std::vector<double>& field) {
+        for (std::size_t pass = 0; pass < p.count; ++pass) {
+            const double error = target - p.evaluate(field);
+            if (error == 0.) return;
+            const double limit = error > 0. ? bounds.upper : bounds.lower;
+            double norm = 0.;
+            for (std::size_t i = 0; i < p.count; ++i) {
+                const auto& node = p.nodes[i];
+                if (field[node.index] != limit) norm += node.weight * node.weight;
+            }
+            if (norm == 0.) return;
+            for (std::size_t i = 0; i < p.count; ++i) {
+                const auto& node = p.nodes[i];
+                auto& value = field[node.index];
+                if (value != limit)
+                    value = std::clamp(value + error * node.weight / norm, bounds.lower, bounds.upper);
+            }
+        }
+    }
+
+public:
+    void prepare(const std::vector<Constraint>& points) {
+        std::vector<std::size_t> parent(points.size());
+        std::iota(parent.begin(), parent.end(), std::size_t{0});
+        auto root = [&](std::size_t i) {
+            while (parent[i] != i) {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            return i;
+        };
+        std::map<std::size_t, std::size_t> owner;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            for (std::size_t j = 0; j < points[i].count; ++j) {
+                auto item = owner.emplace(points[i].nodes[j].index, i);
+                if (!item.second) parent[root(i)] = root(item.first->second);
+            }
+        }
+        std::map<std::size_t, Block> groups;
+        for (std::size_t i = 0; i < points.size(); ++i) groups[root(i)].ids.push_back(i);
+        for (auto& item : groups) {
+            auto& block = item.second;
+            if (block.ids.size() == 1 && points[block.ids.front()].count == 1) continue;
+            factor_constraints(block.lower, block.ids.size(), [&](std::size_t i, std::size_t j) {
+                const auto& a = points[block.ids[i]];
+                const auto& b = points[block.ids[j]];
+                double dot = 0;
+                for (std::size_t u = 0; u < a.count; ++u)
+                    for (std::size_t v = 0; v < b.count; ++v)
+                        if (a.nodes[u].index == b.nodes[v].index)
+                            dot += a.nodes[u].weight * b.nodes[v].weight;
+                return dot;
+            });
+            blocks_.push_back(std::move(block));
+        }
+    }
+
+    void apply(const std::vector<Constraint>& points, const std::vector<double>& targets,
+               std::vector<double>& field, const ScoreTransform* bounds = nullptr) const {
+        std::vector<double> rhs;
+        for (const auto& block : blocks_) {
+            if (bounds && block.ids.size() == 1) {
+                const auto id = block.ids.front();
+                bind_one(points[id], targets[id], *bounds, field);
+                continue;
+            }
+            for (int pass = 0; ; ++pass) {
+                rhs.clear();
+                bool done = true;
+                for (auto id : block.ids) {
+                    const double error = targets[id] - points[id].evaluate(field);
+                    rhs.push_back(error);
+                    if (std::abs(error) > 1.e-12 * (1. + std::abs(targets[id]))) done = false;
+                }
+                if (bounds && done) break;
+                if (pass == 10000)
+                    throw std::runtime_error("GRFS incompatible bounds and observations or projection failed to converge");
+                solve_constraints(block.lower, rhs);
+                for (std::size_t i = 0; i < block.ids.size(); ++i) {
+                    const auto& p = points[block.ids[i]];
+                    for (std::size_t j = 0; j < p.count; ++j)
+                        field[p.nodes[j].index] += p.nodes[j].weight * rhs[i];
+                }
+                if (!bounds) break;
+                // Alternate the affine projection with the box constraints.
+                // A convex average at a bound forces every contributing node.
+                for (auto id : block.ids) {
+                    const auto& p = points[id];
+                    const double target = targets[id];
+                    const bool fixed = p.count == 1 || target == bounds->lower || target == bounds->upper;
+                    for (std::size_t j = 0; j < p.count; ++j) {
+                        auto& value = field[p.nodes[j].index];
+                        value = fixed ? target : std::clamp(value, bounds->lower, bounds->upper);
+                    }
+                }
+            }
+        }
+    }
+};
+
+class LocalKriging {
+    NeighborSearch tree_;
+    Kriging kriging_;
+public:
+    LocalKriging(const std::vector<Constraint>& points, const Options& opt)
+        : tree_(points, opt), kriging_(opt.kriging) {}
+
+    void correct(const Grid& grid, const Spectral& spectral, const std::vector<Constraint>& points,
+                 const std::vector<double>& residuals,
+                 std::vector<double>& field) const {
+        // Per-draw scratch keeps concurrent generate() calls independent.
+        std::vector<std::pair<double, std::size_t>> heap;
+        std::vector<std::size_t> ids, previous;
+        std::vector<double> coefficients;
+        KrigingSystem system;
+        double offset = 0;
+        for (std::size_t j = 0; j < grid.ny; ++j) {
+            const double y = std::fma(static_cast<double>(j), grid.dy, grid.y0);
+            for (std::size_t i = 0; i < grid.nx; ++i) {
+                const double x = std::fma(static_cast<double>(i), grid.dx, grid.x0);
+                tree_.nearest(x, y, heap, ids);
+                if (ids != previous) {
+                    system.prepare(ids.size(), [&](std::size_t k) -> const Constraint& {
+                        return points[ids[k]];
+                    }, spectral, kriging_);
+                    coefficients.clear();
+                    for (auto id : ids) coefficients.push_back(residuals[id]);
+                    offset = system.solve(coefficients);
+                    previous = ids;
+                }
+                double correction = offset;
+                for (std::size_t k = 0; k < ids.size(); ++k)
+                    correction += coefficients[k] * node_covariance(i, j, points[ids[k]], spectral);
+                field[j*grid.nx+i] += correction;
+            }
+        }
+    }
+};
+
 inline std::vector<double> validate_trend(const Grid& grid, std::vector<double> trend) {
     require(trend.empty() || trend.size() == grid.nx * grid.ny, "GRFS trend size differs from grid size");
     for (double z : trend) require(std::isfinite(z), "GRFS nonfinite trend elevation");
@@ -586,19 +943,57 @@ inline std::vector<double> validate_trend(const Grid& grid, std::vector<double> 
 
 }  // namespace detail
 
+inline Statistics estimate_statistics(const Grid& grid, const std::vector<Point>& points,
+                                      const std::vector<double>& trend = {}, const Options& options = {}) {
+    detail::validate_grid(grid, options);
+    detail::require(trend.empty() || trend.size() == grid.nx * grid.ny, "GRFS invalid trend size");
+    const auto observations = detail::prepare_points(grid, points, options.max_control_points);
+    return detail::statistics(detail::quantities(observations, trend));
+}
+
 class Simulator {
     Grid grid_;
     std::vector<double> trend_;
     std::vector<detail::Constraint> points_;
+    std::vector<double> quantities_;
+    std::optional<detail::ScoreTransform> transform_;
     detail::Model model_;
     detail::Spectral spectral_;
-    std::vector<double> lower_, targets_;
+    detail::KrigingSystem global_;
+    std::optional<detail::LocalKriging> local_;
+    detail::Projection projection_;
+    std::vector<double> targets_;
     double scale_, mean_;
+    std::vector<double> secondary_offset_;
+    double innovation_scale_ = 1.;
     std::size_t rx_ = 0, ry_ = 0, width_ = 0;
     std::vector<double> stencil_;
 
+    // Assume the two standardized fields have the same spatial correlation
+    // and cross-correlation rho*C. Conditional on the secondary grid, generate
+    // rho*Y + sqrt(1-rho^2)*U and krige the remaining primary discrepancies.
+    void prepare_secondary(const Options& options, std::vector<double> secondary) {
+        detail::require(secondary.size() == grid_.nx * grid_.ny, "GRFS secondary grid size mismatch");
+        const auto stats = detail::statistics(secondary);
+        detail::require(stats.standard_deviation > 0., "GRFS constant secondary grid");
+        double rho = options.correlation_coefficient;
+        if (options.estimate_correlation) {
+            std::vector<double> paired;
+            paired.reserve(points_.size());
+            for (const auto& point : points_) paired.push_back(point.evaluate(secondary));
+            rho = gaussian_surface::marginal::correlation(targets_, paired);
+        }
+        detail::require(std::isfinite(rho) && std::abs(rho) <= 1., "GRFS correlation outside [-1,1]");
+        if (rho == 0.) return;
+        innovation_scale_ = std::sqrt(1. - rho*rho);
+        for (auto& value : secondary) value = rho * ((value - stats.mean) / stats.standard_deviation);
+        secondary_offset_ = std::move(secondary);
+    }
+
     void prepare_correction() {
-        if (points_.empty() || !model_.compact() || spectral_.clipped()) return;
+        if (points_.empty() || !model_.compact() || spectral_.clipped() ||
+            spectral_.nx() - grid_.nx < (std::min)(grid_.nx - 1, model_.radius_x()) ||
+            spectral_.ny() - grid_.ny < (std::min)(grid_.ny - 1, model_.radius_y())) return;
         rx_ = (std::min)(model_.radius_x(), grid_.nx - 1);
         ry_ = (std::min)(model_.radius_y(), grid_.ny - 1);
         width_ = 2*rx_ + 1;
@@ -654,12 +1049,21 @@ class Simulator {
 
 public:
     Simulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points = {},
-              std::vector<double> trend = {}, Options options = {})
+              std::vector<double> trend = {}, Options options = {},
+              std::vector<double> secondary = {})
         : grid_(detail::validate_grid(grid, options)), trend_(detail::validate_trend(grid_, std::move(trend))),
-          points_(detail::prepare_points(grid_, points, options.max_control_points)), model_(grid_, covariance),
-          spectral_(grid_, model_, options), lower_(detail::factor_constraints(points_, spectral_)),
+          points_(detail::prepare_points(grid_, points, options.max_control_points)),
+          quantities_(options.distribution == Distribution::gaussian ? std::vector<double>{}
+                                                                   : detail::quantities(points_, trend_)),
+          transform_(options.distribution == Distribution::gaussian ? std::nullopt
+                           : std::make_optional<detail::ScoreTransform>(options, quantities_)),
+          model_(grid_, covariance),
+          spectral_(grid_, model_, options),
           scale_(std::sqrt(model_.sill())), mean_(options.mean.value_or(0.)) {
-        if (trend_.empty() && !options.mean && !points_.empty()) {
+        // Ordinary weights sum to one. Center on the data to avoid cancellation
+        // from an arbitrary supplied constant even when that constant is huge.
+        if (!transform_ && trend_.empty() && !points_.empty() && (!options.mean || options.kriging == Kriging::ordinary)) {
+            mean_ = 0.;
             // Scale first, so an average of large finite observations remains finite.
             double largest = 0.;
             for (const auto& p : points_) largest = (std::max)(largest, std::abs(p.target));
@@ -670,13 +1074,26 @@ public:
             }
         }
         targets_.reserve(points_.size());
-        for (const auto& p : points_) {
-            const double local_mean = trend_.empty() ? mean_ : p.evaluate(trend_);
-            const double residual = (p.target - local_mean) / scale_;
+        for (std::size_t i = 0; i < points_.size(); ++i) {
+            const auto& p = points_[i];
+            const double residual = transform_ ? transform_->forward(quantities_[i])
+                : (p.target - (trend_.empty() ? mean_ : p.evaluate(trend_))) / scale_;
             if (!std::isfinite(residual)) throw std::overflow_error("GRFS standardized elevation overflow");
             targets_.push_back(residual);
         }
-        prepare_correction();
+        if (options.colocated_cokriging) prepare_secondary(options, std::move(secondary));
+        if (points_.empty()) return;
+        const bool local = options.search_mode == SearchMode::local && options.max_neighbors < points_.size();
+        if (local || transform_) projection_.prepare(points_);
+        if (local) {
+            local_.emplace(points_, options);
+        } else {
+            // With all neighbors the two modes must give identical draws.
+            global_.prepare(points_.size(), [&](std::size_t i) -> const detail::Constraint& {
+                return points_[i];
+            }, spectral_, options.kriging);
+            prepare_correction();
+        }
     }
 
     PreparationInfo info() const {
@@ -685,19 +1102,43 @@ public:
 
     std::vector<double> generate(std::uint64_t seed) const {
         auto field = spectral_.sample(seed);
+        if (!secondary_offset_.empty()) {
+            for (std::size_t i = 0; i < field.size(); ++i)
+                field[i] = secondary_offset_[i] + innovation_scale_ * field[i];
+        }
         if (!points_.empty()) {
             auto rhs = targets_;
             for (std::size_t i = 0; i < rhs.size(); ++i) rhs[i] -= points_[i].evaluate(field);
-            detail::solve_constraints(lower_, rhs);
-            correct(field, rhs);
+            if (local_) {
+                local_->correct(grid_, spectral_, points_, rhs, field);
+                projection_.apply(points_, targets_, field);
+            } else {
+                const double offset = global_.solve(rhs);
+                correct(field, rhs);
+                if (offset != 0.) {
+                    for (double& value : field) value += offset;
+                }
+            }
         }
-        for (std::size_t i = 0; i < field.size(); ++i) {
-            field[i] = field[i] * scale_ + (trend_.empty() ? mean_ : trend_[i]);
-            if (!std::isfinite(field[i])) throw std::overflow_error("GRFS elevation overflow");
+        if (transform_) {
+            for (auto& value : field) {
+                if (!std::isfinite(value)) throw std::overflow_error("GRFS score overflow");
+                value = transform_->inverse(value);
+            }
+            for (std::size_t i = 0; i < points_.size(); ++i)
+                if (points_[i].count == 1) field[points_[i].nodes[0].index] = quantities_[i];
+            projection_.apply(points_, quantities_, field, &*transform_);
+            if (!trend_.empty())
+                for (std::size_t i = 0; i < field.size(); ++i) field[i] += trend_[i];
+        } else {
+            for (std::size_t i = 0; i < field.size(); ++i)
+                field[i] = field[i] * scale_ + (trend_.empty() ? mean_ : trend_[i]);
         }
+        for (double value : field)
+            if (!std::isfinite(value)) throw std::overflow_error("GRFS elevation overflow");
         // Enforce a numerical contract even for nearly dependent constraints.
         for (const auto& p : points_) {
-            double magnitude = (std::max)({1., scale_, std::abs(p.target)});
+            double magnitude = (std::max)({1., transform_ ? 1. : scale_, std::abs(p.target)});
             for (std::size_t s = 0; s < p.count; ++s)
                 magnitude = (std::max)(magnitude, std::abs(field[p.nodes[s].index]));
             if (!(std::abs(p.evaluate(field) - p.target) <= 1e-9 * magnitude))

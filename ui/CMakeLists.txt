@@ -6,16 +6,25 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets)
 find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets)
+find_package(Threads REQUIRED)
 
 add_library(gaussian_surface_form STATIC
     ../include/gaussian_surface/ui/Form.h
     Form.cpp Form.ui FormValidation.h FormValidation.cpp
+    ../include/gaussian_surface/ui/OptionGaussForm.h
+    OptionGaussForm.cpp OptionGaussForm.ui
+    standalone/CalcSurface_OptionForm.h standalone/Simulation.cpp
 )
 add_library(gaussian_surface::form ALIAS gaussian_surface_form)
-set_target_properties(gaussian_surface_form PROPERTIES AUTOMOC ON AUTOUIC ON)
-target_include_directories(gaussian_surface_form PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+set_target_properties(gaussian_surface_form PROPERTIES AUTOMOC ON AUTOUIC ON
+    AUTOUIC_SEARCH_PATHS "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(gaussian_surface_form PUBLIC GAUSSIAN_SURFACE_STANDALONE)
+target_include_directories(gaussian_surface_form PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/standalone"
+    "${CMAKE_CURRENT_BINARY_DIR}/gaussian_surface_form_autogen/include$<$<BOOL:${CMAKE_CONFIGURATION_TYPES}>:_$<CONFIG>>")
 target_compile_features(gaussian_surface_form PUBLIC cxx_std_17)
-target_link_libraries(gaussian_surface_form PUBLIC Qt${QT_VERSION_MAJOR}::Widgets)
+target_link_libraries(gaussian_surface_form PUBLIC Qt${QT_VERSION_MAJOR}::Widgets Threads::Threads)
 if(MSVC)
     target_compile_options(gaussian_surface_form PRIVATE /utf-8 /permissive- /W4)
 endif()

@@ -208,6 +208,265 @@ void geometry_trend_and_seeds() {
           Simulator(grid,model,controls,{},offset).generate(13),"mean of distinct observations");
 }
 
+void kriging_and_neighborhoods() {
+    const Grid grid{9,3,0,0,1,1};
+    const Covariance white{1.,{}};
+    const std::vector<Point> picks{{0,0,3},{8,0,10},{8,2,17}};
+    auto o = zero_mean();
+    const auto raw = Simulator(grid,white,{}, {},o).generate(73);
+    const auto simple = Simulator(grid,white,picks,{},o).generate(73);
+    near(simple[2],raw[2],1.e-12,"simple kriging beyond range");
+    o.kriging = Kriging::ordinary;
+    const auto ordinary = Simulator(grid,white,picks,{},o).generate(73);
+    const double r0 = 3.-raw[0], r1 = 10.-raw[8], r2 = 17.-raw[26];
+    near(ordinary[2],raw[2]+(r0+r1+r2)/3.,1.e-12,"global ordinary mean correction");
+    o.search_mode = SearchMode::local;
+    check(Simulator(grid,white,picks,{},o).generate(73)==ordinary,"all neighbors must match global");
+    o.max_neighbors = 1;
+    const auto one = Simulator(grid,white,picks,{},o).generate(73);
+    near(one[2],raw[2]+r0,1.e-12,"nearest control");
+    near(one[4],raw[4]+r0,1.e-12,"deterministic tie");
+    near(one[25],raw[25]+r2,1.e-12,"other nearest control");
+    o.max_neighbors = 2;
+    const auto two = Simulator(grid,white,picks,{},o).generate(73);
+    near(two[2],raw[2]+(r0+r1)/2.,1.e-12,"local ordinary mean correction");
+    near(two[25],raw[25]+(r1+r2)/2.,1.e-12,"local limit");
+    o.mean = 1.e100;
+    near(Simulator(grid,white,picks,{},o).generate(73)[2], two[2],1.e-10,"ordinary shift invariance");
+
+    // With nonzero covariance, compare local simple kriging on a non-square grid
+    // with an independent one-point calculation for the closest XY location.
+    const Grid rect{7,4,0,0,1,5};
+    const Covariance model{0.25,{{Kernel::exponential,0.75,4,4}}};
+    o = zero_mean();
+    o.search_mode = SearchMode::local;
+    o.max_neighbors = 1;
+    const auto z = Simulator(rect,model,{}, {},o).generate(71);
+    const auto a = Simulator(rect,model,{{0,0,7},{3,5,12}}, {},o).generate(71);
+    near(a[3],z[3]+0.75*std::pow(0.05,3./4.)*(7.-z[0]),1.e-11,"physical XY neighbor selection");
+
+    // Intersecting interpolation stencils with different nearest neighbors.
+    const std::vector<Point> samples{{0,0,2},{0.5,0,6},{1.5,0,8},{4.5,1.5,1},{8,2,5}};
+    for (auto type : {Kriging::simple,Kriging::ordinary}) {
+        o.kriging = type;
+        for (bool approximate : {false,true}) {
+            o.approximate_search = approximate;
+            const Simulator sim(grid,model,samples,{},o);
+            const auto v = sim.generate(55);
+            check(v == sim.generate(55),"local repeatability");
+            near(v[0],2.,1.e-10,"hard corner");
+            near((v[0]+v[1])/2.,6.,1.e-10,"shared edge");
+            near((v[1]+v[2])/2.,8.,1.e-10,"second edge");
+            near((v[13]+v[14]+v[22]+v[23])/4.,1.,1.e-10,"local bilinear control");
+        }
+    }
+    must_throw([&]{ Simulator s(grid,white,{{0,0,1},{1,0,2},{0.5,0,1.5}}, {},o); },
+               "dependent local observations");
+}
+
+void neighbor_search_accuracy() {
+    const Grid g{91,77,0,0,1,1};
+    std::vector<Point> samples;
+    for (int i=0; i<80; ++i) samples.push_back({double(i*29%90),double(i*31%76),1.});
+    const auto points = detail::prepare_points(g,samples,100);
+    Options o;
+    o.max_neighbors = 4;
+    detail::NeighborSearch exact(points,o);
+    o.approximate_search = true;
+    detail::NeighborSearch approximate(points,o);
+    bool different = false;
+    for (int y=0; y<77; y+=3) for (int x=0; x<91; x+=2) {
+        std::vector<std::pair<double,std::size_t>> heap, reference;
+        std::vector<std::size_t> ids, approx;
+        for (std::size_t i=0; i<points.size(); ++i)
+            reference.emplace_back(std::hypot(x-points[i].x,y-points[i].y),i);
+        std::sort(reference.begin(),reference.end());
+        exact.nearest(x,y,heap,ids);
+        approximate.nearest(x,y,heap,approx);
+        check(ids.size()==4 && approx.size()==4,"neighbor limit");
+        for (int k=0; k<4; ++k)
+            check(std::binary_search(ids.begin(),ids.end(),reference[k].second),"exact k-d tree");
+        check(heap.front().first <= 1.1 * reference[3].first + 1.e-12,"approximation bound");
+        different |= ids != approx;
+    }
+    check(different,"approximate search never pruned a neighbor");
+}
+
+void simulation_extent() {
+    const Grid grid{7,5,0,0,1,1};
+    const Covariance model{0.1,{{Kernel::exponential,0.9,3,3}}};
+    auto o = zero_mean();
+    const auto standard = Simulator(grid,model,{}, {},o).info();
+    o.simulation_extent_factor = 2.;
+    const auto larger = Simulator(grid,model,{}, {},o).info();
+    check(standard.embedding_nx == 16 && standard.embedding_ny == 16 &&
+          larger.embedding_nx == 32 && larger.embedding_ny == 16,
+          "extra FFT padding");
+    o.simulation_extent_factor = 0;
+    o.max_embedding_nodes = 35;
+    for (const Grid shape : {grid,Grid{7,4,0,0,1,1},Grid{5,1,0,0,1,1},Grid{1,7,0,0,1,1}}) {
+        const Simulator low(shape,model,{{0,0,0}}, {},o), high(shape,model,{{0,0,1}}, {},o);
+        const auto info = low.info();
+        check(info.embedding_nx==shape.nx && info.embedding_ny==shape.ny,"unextended grid size");
+        const auto a = low.generate(44), b = high.generate(44);
+        for (std::size_t j=0; j<shape.ny; ++j) for (std::size_t i=0; i<shape.nx; ++i) {
+            double lag = std::hypot((std::min)(i,shape.nx-i),(std::min)(j,shape.ny-j));
+            near(b[j*shape.nx+i]-a[j*shape.nx+i],lag ? .9*std::pow(.05,lag/3.) : 1.,
+                 1.e-10,"periodic FFT correction");
+        }
+    }
+    // Check an odd, rotated FFT against a known unwrapped lag, and exercise
+    // both worker buffers on a larger non-power-of-two grid.
+    const Grid odd{7,5,0,0,1,1};
+    const Covariance rotated{.5,{{Kernel::spherical,.5,3.,1.,45.}}};
+    const auto lo = Simulator(odd,rotated,{{0,0,0}}, {},o).generate(21);
+    const auto hi = Simulator(odd,rotated,{{0,0,1}}, {},o).generate(21);
+    const double r = std::sqrt(2.)/3.;
+    near(hi[8]-lo[8],.5*(1.-r)*(1.-r)*(1.+.5*r),1.e-10,"odd rotated covariance");
+    near(hi[13]-lo[13],0.,1.e-10,"opposite periodic diagonal");
+    const Grid big{193,173,0,0,1,1};
+    Options serial = o;
+    serial.max_embedding_nodes = big.nx*big.ny;
+    Options parallel = serial;
+    parallel.fft_threads = 2;
+    check(Simulator(big,model,{}, {},serial).generate(45) ==
+          Simulator(big,model,{}, {},parallel).generate(45),"threaded Bluestein reproducibility");
+
+    // A long range cannot force extension when the requested factor is zero.
+    const Simulator periodic(grid,{0.,{{Kernel::gaussian,1.,100.,100.}}},{{1.5,0,4}}, {},o);
+    const auto z = periodic.generate(43);
+    near((z[1]+z[2])/2.,4.,1.e-10,"periodic long range hard data");
+    for (double bad : {-1.,std::numeric_limits<double>::quiet_NaN(),1.e100}) {
+        o.simulation_extent_factor = bad;
+        must_throw([&]{ Simulator sim(grid,model,{}, {},o); },"invalid padding");
+    }
+    o = zero_mean();
+    o.max_neighbors = 0;
+    must_throw([&]{ Simulator sim(grid,model,{}, {},o); },"empty search");
+    o = zero_mean();
+    o.kriging = static_cast<Kriging>(-1);
+    must_throw([&]{ Simulator sim(grid,model,{}, {},o); },"invalid kriging");
+    o = zero_mean();
+    o.search_mode = static_cast<SearchMode>(-1);
+    must_throw([&]{ Simulator sim(grid,model,{}, {},o); },"invalid search mode");
+}
+
+void distribution_modes() {
+    const Grid grid{9,3,0,0,1,1};
+    const Covariance white{9.,{}};
+    const std::vector<Point> picks{{0,0,10},{0,0,10},{2,0,10},{5,0,16}};
+    const auto stats = estimate_statistics(grid,picks);
+    near(stats.mean,12.,1.e-14,"mean of unique locations");
+    near(stats.standard_deviation,std::sqrt(8.),1.e-14,"population standard deviation");
+    check(stats.minimum == 10. && stats.maximum == 16., "observed extrema");
+    const auto raw = Simulator(grid,{1.,{}}, {}, {}, zero_mean()).generate(77);
+    Options o;
+    o.distribution = Distribution::normal;
+    o.mean = 17.;
+    o.standard_deviation = 4.;
+    const auto normal = Simulator(grid,white,{}, {},o).generate(77);
+    for (std::size_t i=0; i<raw.size(); ++i)
+        near(normal[i],17.+4.*raw[i],1.e-12,"normal SD independent of sill");
+    o.estimate_normal = true;
+    const auto fitted = Simulator(grid,white,picks,{},o).generate(77);
+    near(fitted[1],12.+std::sqrt(8.)*raw[1],1.e-12,"automatic mean and SD");
+    near(fitted[5],16.,1.e-12,"fitted hard data");
+    for (double v : Simulator(grid,white,{{3,1,15}}, {},o).generate(77))
+        near(v,15.,1.e-12,"constant normal");
+
+    o.distribution = Distribution::empirical;
+    const auto empirical = Simulator(grid,white,picks,{},o).generate(77);
+    const auto cdf = [](double x) { return 0.5*std::erfc(-x/std::sqrt(2.)); };
+    for (std::size_t i=0; i<raw.size(); ++i) {
+        if (i==0 || i==2 || i==5) continue;
+        // Tied ranks at 1/3, last sample at 5/6.
+        near(empirical[i],10.+6.*std::clamp(2.*(cdf(raw[i])-1./3.),0.,1.),
+             1.e-11,"empirical inverse ranks");
+    }
+    for (double v : Simulator(grid,white,{{3,1,15}}, {},o).generate(77))
+        near(v,15.,1.e-12,"constant empirical");
+    o.minimum = 50;
+    o.maximum = 25;
+    o.minimum_relative = o.maximum_relative = true;
+    const auto expanded = Simulator(grid,white,picks,{},o).generate(77);
+    for (std::size_t i=0; i<raw.size(); ++i) {
+        if (i==0 || i==2 || i==5) continue;
+        const double p = cdf(raw[i]);
+        if (p < 1./3.) near(expanded[i],7.+9.*p,1.e-11,"lower expansion");
+        if (p > 5./6.) near(expanded[i],16.+9.*(p-5./6.),1.e-11,"upper expansion");
+    }
+
+    o = zero_mean();
+    o.distribution = Distribution::normal;
+    o.minimum = -0.5;
+    o.maximum = 1.;
+    const auto bounded = Simulator(grid,white,{}, {},o).generate(77);
+    for (std::size_t i=0; i<raw.size(); ++i) {
+        near(cdf(bounded[i]),cdf(-.5)+cdf(raw[i])*(cdf(1.)-cdf(-.5)),1.e-12,"truncated CDF");
+        check(bounded[i]>-.5 && bounded[i]<1., "truncation produced clipped values");
+    }
+    o.minimum = 9.;
+    o.maximum.reset();
+    for (double z : Simulator(grid,white,{}, {},o).generate(42))
+        check(z >= 9. && std::isfinite(z), "one-sided normal tail");
+}
+
+void distribution_binding() {
+    const Grid grid{8,4,0,0,1,1};
+    const Covariance cov{.2,{{Kernel::exponential,.8,4,2,35}}};
+    const std::vector<Point> points{{0,0,1},{.5,0,2},{1.5,0,3},{4.25,1.5,4},{7,3,6}};
+    std::vector<double> trend;
+    for (int j=0; j<4; ++j) for (int i=0; i<8; ++i) trend.push_back(100.+i+j);
+    auto absolute = points;
+    for (auto& p : absolute) p.value += 100.+p.x+p.y;
+    near(estimate_statistics(grid,absolute,trend).mean,3.2,1.e-12,"trend statistics");
+    for (auto mode : {Distribution::empirical,Distribution::normal}) {
+        for (auto search : {SearchMode::global,SearchMode::local}) {
+            Options o;
+            o.distribution = mode;
+            o.search_mode = search;
+            o.kriging = Kriging::ordinary;
+            o.max_neighbors = 2;
+            o.estimate_normal = true;
+            o.minimum = 1.;
+            o.maximum = 6.;
+            const Simulator sim(grid,cov,points,{},o), shifted(grid,cov,absolute,trend,o);
+            for (std::uint64_t seed=0; seed<12; ++seed) {
+                const auto f = sim.generate(seed), g = shifted.generate(seed);
+                near(f[0],1.,1.e-10,"bounded lower endpoint");
+                near((f[0]+f[1])/2.,2.,1.e-10,"bounded shared support");
+                near((f[1]+f[2])/2.,3.,1.e-10,"bounded second edge");
+                near((3.*f[12]+f[13]+3.*f[20]+f[21])/8.,4.,1.e-10,"bounded bilinear observation");
+                for (std::size_t i=0; i<f.size(); ++i) {
+                    check(f[i]>=1. && f[i]<=6., "physical bounds violated");
+                    near(g[i]-trend[i],f[i],1.e-10,"back-transformed residuals");
+                }
+            }
+        }
+    }
+
+    Options o;
+    o.distribution = Distribution::empirical;
+    must_throw([&]{ Simulator s(grid,cov,{}, {},o); },"missing empirical observations");
+    must_throw([&]{ Simulator(grid,cov,{{.25,0,0},{.75,0,1}}, {},o).generate(0); },
+               "incompatible off-grid bounds");
+    o.distribution = Distribution::normal;
+    o.estimate_normal = true;
+    must_throw([&]{ Simulator s(grid,cov,{}, {},o); },"missing estimation observations");
+    o.estimate_normal = false;
+    o.standard_deviation = -1.;
+    must_throw([&]{ Simulator s(grid,cov,{}, {},o); },"negative normal SD");
+    o.standard_deviation = 0.;
+    must_throw([&]{ Simulator s(grid,cov,points, {},o); },"constant normal conflict");
+    o.standard_deviation = 1.;
+    o.minimum = 2.;
+    must_throw([&]{ Simulator s(grid,cov,points, {},o); },"excluded observation");
+    o.maximum = 1.;
+    must_throw([&]{ Simulator s(grid,cov,{}, {},o); },"inverted truncation");
+    o.minimum_relative = true;
+    must_throw([&]{ Simulator s(grid,cov,{}, {},o); },"relative bound requires observations");
+}
+
 void check_invalid() {
     const Grid grid{5,4,0,0,1,1};
     const Covariance model{1.,{}};
@@ -255,6 +514,41 @@ void projected_coordinates_and_long_ranges() {
     near(b[1] - a[1], 0.3/20. + 0.5*(1.+v)*std::exp(-v), 1.e-12,
          "nested Gaussian and Matern kriging response");
 }
+
+void colocated_secondary() {
+    const Grid grid{4,2,0,0,1,1};
+    const Covariance white{4.,{}};
+    const std::vector<double> secondary{-1,1,-1,1,-1,1,-1,1};
+    Options o = zero_mean();
+    const auto prior = Simulator(grid,white,{},{},o).generate(51);
+    o.colocated_cokriging = true;
+    o.correlation_coefficient = 0.;
+    const auto draw = [&]{ return Simulator(grid,white,{},{},o,secondary).generate(51); };
+    check(draw() == prior, "GRFS zero correlation changed simulation");
+    for (double rho : {-.6,.6,1.,-1.}) {
+        o.correlation_coefficient = rho;
+        const auto z = draw();
+        for (std::size_t i = 0; i < z.size(); ++i)
+            near(z[i], 2*rho*secondary[i]+std::sqrt(1-rho*rho)*prior[i],1.e-12,"GRFS secondary response");
+    }
+    o.correlation_coefficient = 2.;
+    must_throw(draw,"Invalid correlation");
+    o.correlation_coefficient = .5;
+    must_throw([&]{ Simulator(grid,white,{},{},o); }, "Missing secondary grid");
+    must_throw([&]{ Simulator(grid,white,{},{},o,std::vector<double>(8,1.)); }, "Constant secondary grid");
+    o.estimate_correlation = true;
+    must_throw(draw,"Missing paired data");
+    o.distribution = Distribution::normal;
+    o.mean = 12.;
+    o.standard_deviation = 3.;
+    const std::vector<Point> points{{.25,0,16.},{1,0,11.}};
+    const auto z = Simulator(grid,white,points,{},o,secondary).generate(51);
+    near(.75*z[0]+.25*z[1],16.,1.e-10,"GRFS off-grid control with secondary");
+    near(z[1],11.,1.e-10,"GRFS on-grid control with secondary");
+    near(z[2],15.,1.e-10,"Estimated negative GRFS correlation");
+    near(z[3],9.,1.e-10,"Estimated negative GRFS correlation");
+    must_throw([&]{ Simulator(grid,white,{{0,0,16.},{2,0,11.}},{},o,secondary); }, "Constant paired values");
+}
 } // namespace
 
 int main() {
@@ -263,6 +557,12 @@ int main() {
         rotated_exponential_joint_law();
         compact_rotated_field();
         geometry_trend_and_seeds();
+        kriging_and_neighborhoods();
+        neighbor_search_accuracy();
+        simulation_extent();
+        distribution_modes();
+        distribution_binding();
+        colocated_secondary();
         check_invalid();
         projected_coordinates_and_long_ranges();
         std::cout << "Surface GRFS checks passed\n";

@@ -28,82 +28,132 @@
    <item>
     <layout class="QHBoxLayout" name="panels" stretch="1,1">
      <item>
-      <widget class="QGroupBox" name="variogramBox">
-       <property name="title"><string>Вариограмма</string></property>
-       <layout class="QFormLayout" name="variogramLayout">
-        <property name="fieldGrowthPolicy"><enum>QFormLayout::AllNonFixedFieldsGrow</enum></property>
-        <property name="labelAlignment"><set>Qt::AlignLeft|Qt::AlignVCenter</set></property>
-        <property name="horizontalSpacing"><number>14</number></property>
-        <property name="verticalSpacing"><number>10</number></property>
-        <item row="0" column="0">
-         <widget class="QLabel" name="modelLabel">
-          <property name="text"><string>Модель</string></property>
-         </widget>
-        </item>
-        <item row="0" column="1">
-         <layout class="QHBoxLayout" name="kernelLayout">
-          <item>
-           <widget class="QComboBox" name="variogrammSelectCombo">
-            <property name="toolTip"><string>Форма затухания пространственной корреляции между узлами.</string></property>
+      <layout class="QVBoxLayout" name="modelLayout">
+       <item>
+        <widget class="QGroupBox" name="variogramBox">
+         <property name="title"><string>Вариограмма</string></property>
+         <layout class="QFormLayout" name="variogramLayout">
+          <property name="fieldGrowthPolicy"><enum>QFormLayout::AllNonFixedFieldsGrow</enum></property>
+          <property name="labelAlignment"><set>Qt::AlignLeft|Qt::AlignVCenter</set></property>
+          <property name="horizontalSpacing"><number>14</number></property>
+          <property name="verticalSpacing"><number>10</number></property>
+          <item row="0" column="0">
+           <widget class="QLabel" name="modelLabel">
+            <property name="text"><string>Модель</string></property>
            </widget>
           </item>
-          <item>
-           <widget class="QComboBox" name="grfsModelCombo">
-            <property name="toolTip"><string>Форма затухания пространственной корреляции между узлами.</string></property>
+          <item row="0" column="1">
+           <layout class="QHBoxLayout" name="kernelLayout">
+            <item>
+             <widget class="QComboBox" name="variogrammSelectCombo">
+              <property name="toolTip"><string>Форма затухания пространственной корреляции между узлами.</string></property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QComboBox" name="grfsModelCombo">
+              <property name="toolTip"><string>Форма затухания пространственной корреляции между узлами.</string></property>
+             </widget>
+            </item>
+           </layout>
+          </item>
+          <item row="1" column="0">
+           <widget class="QLabel" name="radiusInfluenceEditLabel">
+            <property name="text"><string>Радиус влияния</string></property>
+            <property name="buddy"><cstring>radiusInfluenceEdit</cstring></property>
+           </widget>
+          </item>
+          <item row="1" column="1">
+           <widget class="QDoubleSpinBox" name="radiusInfluenceEdit">
+            <property name="toolTip"><string>Дальность корреляции в единицах X и Y.</string></property>
+            <property name="accessibleName"><string>Радиус влияния</string></property>
+            <property name="decimals"><number>8</number></property>
+            <property name="minimum"><double>0</double></property>
+            <property name="maximum"><double>1000000000000000</double></property>
+            <property name="keyboardTracking"><bool>false</bool></property>
+           </widget>
+          </item>
+          <item row="2" column="0">
+           <widget class="QLabel" name="partialSillLabel">
+            <property name="text"><string>Частичная дисперсия</string></property>
+            <property name="buddy"><cstring>partialSillEdit</cstring></property>
+           </widget>
+          </item>
+          <item row="2" column="1">
+           <widget class="QDoubleSpinBox" name="partialSillEdit">
+            <property name="toolTip"><string>Вклад пространственной составляющей в квадрате единиц высоты.</string></property>
+            <property name="accessibleName"><string>Частичная дисперсия</string></property>
+            <property name="decimals"><number>8</number></property>
+            <property name="minimum"><double>0</double></property>
+            <property name="maximum"><double>1000000000000000</double></property>
+            <property name="keyboardTracking"><bool>false</bool></property>
+           </widget>
+          </item>
+          <item row="3" column="0">
+           <widget class="QLabel" name="nuggetEditLabel">
+            <property name="text"><string>Наггет</string></property>
+            <property name="buddy"><cstring>nuggetEdit</cstring></property>
+           </widget>
+          </item>
+          <item row="3" column="1">
+           <widget class="QDoubleSpinBox" name="nuggetEdit">
+            <property name="toolTip"><string>Независимая дисперсия в квадрате единиц высоты. Сумма с частичной дисперсией даёт полную дисперсию.</string></property>
+            <property name="accessibleName"><string>Наггет</string></property>
+            <property name="decimals"><number>8</number></property>
+            <property name="minimum"><double>0</double></property>
+            <property name="maximum"><double>1000000000000000</double></property>
+            <property name="keyboardTracking"><bool>false</bool></property>
            </widget>
           </item>
          </layout>
-        </item>
-        <item row="1" column="0">
-         <widget class="QLabel" name="radiusInfluenceEditLabel">
-          <property name="text"><string>Радиус влияния</string></property>
-          <property name="buddy"><cstring>radiusInfluenceEdit</cstring></property>
-         </widget>
-        </item>
-        <item row="1" column="1">
-         <widget class="QDoubleSpinBox" name="radiusInfluenceEdit">
-          <property name="toolTip"><string>Дальность корреляции в единицах X и Y.</string></property>
-          <property name="accessibleName"><string>Радиус влияния</string></property>
-          <property name="decimals"><number>8</number></property>
-          <property name="minimum"><double>0</double></property>
-          <property name="maximum"><double>1000000000000000</double></property>
-          <property name="keyboardTracking"><bool>false</bool></property>
-         </widget>
-        </item>
-        <item row="2" column="0">
-         <widget class="QLabel" name="partialSillLabel">
-          <property name="text"><string>Частичная дисперсия</string></property>
-          <property name="buddy"><cstring>partialSillEdit</cstring></property>
-         </widget>
-        </item>
-        <item row="2" column="1">
-         <widget class="QDoubleSpinBox" name="partialSillEdit">
-          <property name="toolTip"><string>Вклад пространственной составляющей в квадрате единиц высоты.</string></property>
-          <property name="accessibleName"><string>Частичная дисперсия</string></property>
-          <property name="decimals"><number>8</number></property>
-          <property name="minimum"><double>0</double></property>
-          <property name="maximum"><double>1000000000000000</double></property>
-          <property name="keyboardTracking"><bool>false</bool></property>
-         </widget>
-        </item>
-        <item row="3" column="0">
-         <widget class="QLabel" name="nuggetEditLabel">
-          <property name="text"><string>Наггет</string></property>
-          <property name="buddy"><cstring>nuggetEdit</cstring></property>
-         </widget>
-        </item>
-        <item row="3" column="1">
-         <widget class="QDoubleSpinBox" name="nuggetEdit">
-          <property name="toolTip"><string>Независимая дисперсия в квадрате единиц высоты. Сумма с частичной дисперсией даёт полную дисперсию.</string></property>
-          <property name="accessibleName"><string>Наггет</string></property>
-          <property name="decimals"><number>8</number></property>
-          <property name="minimum"><double>0</double></property>
-          <property name="maximum"><double>1000000000000000</double></property>
-          <property name="keyboardTracking"><bool>false</bool></property>
-         </widget>
-        </item>
-       </layout>
-      </widget>
+        </widget>
+       </item>
+       <item>
+        <widget class="QGroupBox" name="resourcesBox">
+         <property name="title"><string>Ресурсы GRFS</string></property>
+         <layout class="QFormLayout" name="resourcesLayout">
+          <property name="fieldGrowthPolicy"><enum>QFormLayout::AllNonFixedFieldsGrow</enum></property>
+          <property name="horizontalSpacing"><number>14</number></property>
+          <property name="verticalSpacing"><number>10</number></property>
+          <item row="0" column="0">
+           <widget class="QLabel" name="fftThreadsLabel">
+            <property name="text"><string>Потоки FFT</string></property>
+            <property name="buddy"><cstring>fftThreadsEdit</cstring></property>
+           </widget>
+          </item>
+          <item row="0" column="1">
+           <widget class="QLineEdit" name="fftThreadsEdit">
+            <property name="toolTip"><string>Число потоков для преобразования Фурье.</string></property>
+            <property name="accessibleName"><string>Потоки FFT</string></property>
+           </widget>
+          </item>
+          <item row="1" column="0">
+           <widget class="QLabel" name="maxEmbeddingNodesLabel">
+            <property name="text"><string>Лимит узлов FFT</string></property>
+            <property name="buddy"><cstring>maxEmbeddingNodesEdit</cstring></property>
+           </widget>
+          </item>
+          <item row="1" column="1">
+           <widget class="QLineEdit" name="maxEmbeddingNodesEdit">
+            <property name="toolTip"><string>Максимальное число узлов вспомогательной сетки.</string></property>
+            <property name="accessibleName"><string>Лимит узлов FFT</string></property>
+           </widget>
+          </item>
+          <item row="2" column="0">
+           <widget class="QLabel" name="maxControlPointsLabel">
+            <property name="text"><string>Всего точек, макс.</string></property>
+            <property name="buddy"><cstring>maxControlPointsEdit</cstring></property>
+           </widget>
+          </item>
+          <item row="2" column="1">
+           <widget class="QLineEdit" name="maxControlPointsEdit">
+            <property name="toolTip"><string>Общий лимит уникальных точек. При превышении расчёт останавливается.</string></property>
+            <property name="accessibleName"><string>Всего точек, макс.</string></property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+      </layout>
      </item>
      <item>
       <widget class="QStackedWidget" name="pages">
@@ -171,19 +221,75 @@
         </layout>
        </widget>
        <widget class="QGroupBox" name="grfsBox">
-        <property name="title"><string>Среднее и расчёт FFT</string></property>
+        <property name="title"><string>Кригинг и моделирование</string></property>
         <layout class="QFormLayout" name="grfsLayout">
          <property name="fieldGrowthPolicy"><enum>QFormLayout::AllNonFixedFieldsGrow</enum></property>
          <property name="labelAlignment"><set>Qt::AlignLeft|Qt::AlignVCenter</set></property>
          <property name="horizontalSpacing"><number>14</number></property>
          <property name="verticalSpacing"><number>10</number></property>
          <item row="0" column="0">
-          <widget class="QCheckBox" name="meanCheckBox">
-           <property name="text"><string>Задать среднее</string></property>
-           <property name="toolTip"><string>При наличии базовой карты используется её тренд.</string></property>
+          <widget class="QLabel" name="grfsKrigingLabel">
+           <property name="text"><string>Тип кригинга</string></property>
+           <property name="buddy"><cstring>grfsKrigingCombo</cstring></property>
           </widget>
          </item>
          <item row="0" column="1">
+          <widget class="QComboBox" name="grfsKrigingCombo">
+           <property name="toolTip"><string>Простой использует заданный тренд или среднее. Обыкновенный дополнительно оценивает постоянное смещение по выбранным точкам.</string></property>
+          </widget>
+         </item>
+         <item row="1" column="0">
+          <widget class="QLabel" name="searchModeLabel">
+           <property name="text"><string>Поиск точек</string></property>
+           <property name="buddy"><cstring>searchModeCombo</cstring></property>
+          </widget>
+         </item>
+         <item row="1" column="1">
+          <widget class="QComboBox" name="searchModeCombo">
+           <property name="toolTip"><string>Глобальный кригинг использует все точки. Локальный ограничивает число соседей для каждого узла.</string></property>
+          </widget>
+         </item>
+         <item row="2" column="0">
+          <widget class="QLabel" name="grfsMaxNeighborsLabel">
+           <property name="text"><string>Максимум соседей</string></property>
+           <property name="buddy"><cstring>grfsMaxNeighborsEdit</cstring></property>
+          </widget>
+         </item>
+         <item row="2" column="1">
+          <widget class="QLineEdit" name="grfsMaxNeighborsEdit">
+           <property name="toolTip"><string>Лимит ближайших контрольных точек для одного узла (ndmax). По умолчанию 12.</string></property>
+           <property name="accessibleName"><string>Максимум соседей GRFS</string></property>
+          </widget>
+         </item>
+         <item row="3" column="0" colspan="2">
+          <widget class="QCheckBox" name="approximateSearchCheckBox">
+           <property name="text"><string>Приближённый поиск</string></property>
+           <property name="toolTip"><string>Ускоряет отбор соседей. Расстояние до самого дальнего из выбранных соседей может увеличиться до 10 %.</string></property>
+          </widget>
+         </item>
+         <item row="4" column="0">
+          <widget class="QLabel" name="simulationExtentFactorLabel">
+           <property name="text"><string>Расширение FFT</string></property>
+           <property name="buddy"><cstring>simulationExtentFactorEdit</cstring></property>
+          </widget>
+         </item>
+         <item row="4" column="1">
+          <widget class="QDoubleSpinBox" name="simulationExtentFactorEdit">
+           <property name="toolTip"><string>0 — без расширения, края периодически связаны. 1 — автоматическое расширение. 2 — удвоенный начальный запас, может потребоваться больше памяти.</string></property>
+           <property name="accessibleName"><string>Коэффициент расширения FFT</string></property>
+           <property name="decimals"><number>4</number></property>
+           <property name="maximum"><double>1000000000000000</double></property>
+           <property name="singleStep"><double>0.5</double></property>
+           <property name="keyboardTracking"><bool>false</bool></property>
+          </widget>
+         </item>
+         <item row="5" column="0">
+          <widget class="QCheckBox" name="meanCheckBox">
+           <property name="text"><string>Задать среднее</string></property>
+           <property name="toolTip"><string>Базовая карта имеет приоритет. При обыкновенном кригинге с точками постоянное смещение оценивается по данным.</string></property>
+          </widget>
+         </item>
+         <item row="5" column="1">
           <widget class="QDoubleSpinBox" name="meanEdit">
            <property name="toolTip"><string>Абсолютная отметка при расчёте без базовой карты.</string></property>
            <property name="accessibleName"><string>Средняя отметка</string></property>
@@ -193,46 +299,9 @@
            <property name="keyboardTracking"><bool>false</bool></property>
           </widget>
          </item>
-         <item row="1" column="0">
-          <widget class="QLabel" name="fftThreadsLabel">
-           <property name="text"><string>Потоки FFT</string></property>
-           <property name="buddy"><cstring>fftThreadsEdit</cstring></property>
-          </widget>
-         </item>
-         <item row="1" column="1">
-          <widget class="QLineEdit" name="fftThreadsEdit">
-           <property name="toolTip"><string>Число потоков для преобразования Фурье.</string></property>
-           <property name="accessibleName"><string>Потоки FFT</string></property>
-          </widget>
-         </item>
-         <item row="2" column="0">
-          <widget class="QLabel" name="maxEmbeddingNodesLabel">
-           <property name="text"><string>Лимит узлов FFT</string></property>
-           <property name="buddy"><cstring>maxEmbeddingNodesEdit</cstring></property>
-          </widget>
-         </item>
-         <item row="2" column="1">
-          <widget class="QLineEdit" name="maxEmbeddingNodesEdit">
-           <property name="toolTip"><string>Максимальное число узлов вспомогательной сетки.</string></property>
-           <property name="accessibleName"><string>Лимит узлов FFT</string></property>
-          </widget>
-         </item>
-         <item row="3" column="0">
-          <widget class="QLabel" name="maxControlPointsLabel">
-           <property name="text"><string>Лимит точек</string></property>
-           <property name="buddy"><cstring>maxControlPointsEdit</cstring></property>
-          </widget>
-         </item>
-         <item row="3" column="1">
-          <widget class="QLineEdit" name="maxControlPointsEdit">
-           <property name="toolTip"><string>Максимальное число уникальных контрольных точек.</string></property>
-           <property name="accessibleName"><string>Лимит точек</string></property>
-          </widget>
-         </item>
-         <item row="4" column="0" colspan="2">
-          <widget class="QLabel" name="meanHint">
+         <item row="6" column="0" colspan="2">
+          <widget class="QLabel" name="searchHint">
            <property name="wordWrap"><bool>true</bool></property>
-           <property name="text"><string>Базовая карта задаёт тренд. Без карты используется заданное среднее или среднее по контрольным точкам.</string></property>
           </widget>
          </item>
         </layout>
@@ -240,6 +309,192 @@
       </widget>
      </item>
     </layout>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="distributionBox">
+     <property name="title"><string>Распределение</string></property>
+     <layout class="QVBoxLayout" name="distributionLayout">
+      <item>
+       <widget class="QWidget" name="distributionTypePanel" native="true">
+        <layout class="QHBoxLayout" name="distributionTypeLayout">
+         <property name="leftMargin"><number>0</number></property>
+         <property name="topMargin"><number>0</number></property>
+         <property name="rightMargin"><number>0</number></property>
+         <property name="bottomMargin"><number>0</number></property>
+         <item>
+          <widget class="QComboBox" name="distributionCombo">
+           <property name="accessibleName"><string>Распределение</string></property>
+           <property name="toolTip"><string>Выберите источник распределения высот или отклонений от базовой карты.</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QCheckBox" name="estimateNormalCheckBox">
+           <property name="text"><string>Оценивать по точкам</string></property>
+           <property name="toolTip"><string>При каждом расчёте определять среднее и стандартное отклонение по занятым ячейкам SGS или уникальным точкам GRFS.</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="estimateButton">
+           <property name="text"><string>Оценить среднее и разброс</string></property>
+           <property name="toolTip"><string>Подставить оценку из текущих данных и перейти к ручной настройке.</string></property>
+          </widget>
+         </item>
+        </layout>
+       </widget>
+      </item>
+      <item>
+       <widget class="QWidget" name="normalPanel" native="true">
+        <layout class="QHBoxLayout" name="normalLayout">
+         <property name="leftMargin"><number>0</number></property>
+         <property name="topMargin"><number>0</number></property>
+         <property name="rightMargin"><number>0</number></property>
+         <property name="bottomMargin"><number>0</number></property>
+         <item>
+          <widget class="QLabel" name="normalMeanLabel">
+           <property name="text"><string>Среднее</string></property>
+           <property name="buddy"><cstring>normalMeanEdit</cstring></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QDoubleSpinBox" name="normalMeanEdit">
+           <property name="accessibleName"><string>Среднее</string></property>
+           <property name="toolTip"><string>Среднее до усечения.</string></property>
+           <property name="decimals"><number>8</number></property>
+           <property name="minimum"><double>-1000000000000000</double></property>
+           <property name="maximum"><double>1000000000000000</double></property>
+           <property name="keyboardTracking"><bool>false</bool></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="standardDeviationLabel">
+           <property name="text"><string>Станд. отклонение</string></property>
+           <property name="buddy"><cstring>standardDeviationEdit</cstring></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QDoubleSpinBox" name="standardDeviationEdit">
+           <property name="accessibleName"><string>Стандартное отклонение</string></property>
+           <property name="toolTip"><string>Разброс до усечения. Ноль задаёт постоянное значение.</string></property>
+           <property name="decimals"><number>8</number></property>
+           <property name="minimum"><double>0</double></property>
+           <property name="maximum"><double>1000000000000000</double></property>
+           <property name="keyboardTracking"><bool>false</bool></property>
+          </widget>
+         </item>
+        </layout>
+       </widget>
+      </item>
+      <item>
+       <widget class="QWidget" name="boundsPanel" native="true">
+        <layout class="QHBoxLayout" name="boundsLayout">
+         <property name="leftMargin"><number>0</number></property>
+         <property name="topMargin"><number>0</number></property>
+         <property name="rightMargin"><number>0</number></property>
+         <property name="bottomMargin"><number>0</number></property>
+         <item>
+          <widget class="QLabel" name="distributionMinimumLabel">
+           <property name="text"><string>Мин.</string></property>
+           <property name="buddy"><cstring>distributionMinimumEdit</cstring></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QComboBox" name="minimumModeCombo">
+           <property name="accessibleName"><string>Мин. Способ задания границы</string></property>
+           <property name="toolTip"><string>Запас в процентах расширяет наблюдаемый диапазон на заданную долю его ширины.</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QDoubleSpinBox" name="distributionMinimumEdit">
+           <property name="accessibleName"><string>Мин.</string></property>
+           <property name="toolTip"><string>Абсолютная граница или процент расширения диапазона.</string></property>
+           <property name="decimals"><number>8</number></property>
+           <property name="minimum"><double>-1000000000000000</double></property>
+           <property name="maximum"><double>1000000000000000</double></property>
+           <property name="keyboardTracking"><bool>false</bool></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="distributionMaximumLabel">
+           <property name="text"><string>Макс.</string></property>
+           <property name="buddy"><cstring>distributionMaximumEdit</cstring></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QComboBox" name="maximumModeCombo">
+           <property name="accessibleName"><string>Макс. Способ задания границы</string></property>
+           <property name="toolTip"><string>Запас в процентах расширяет наблюдаемый диапазон на заданную долю его ширины.</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QDoubleSpinBox" name="distributionMaximumEdit">
+           <property name="accessibleName"><string>Макс.</string></property>
+           <property name="toolTip"><string>Абсолютная граница или процент расширения диапазона.</string></property>
+           <property name="decimals"><number>8</number></property>
+           <property name="minimum"><double>-1000000000000000</double></property>
+           <property name="maximum"><double>1000000000000000</double></property>
+           <property name="keyboardTracking"><bool>false</bool></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="estimateBoundsButton">
+           <property name="text"><string>Из данных</string></property>
+           <property name="toolTip"><string>Подставить минимум и максимум наблюдений. При наличии базовой карты используются отклонения.</string></property>
+          </widget>
+         </item>
+        </layout>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="distributionHint">
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="cokrigingBox">
+     <property name="title"><string>Совместный кригинг со второй картой</string></property>
+     <property name="checkable"><bool>true</bool></property>
+     <property name="checked"><bool>false</bool></property>
+     <layout class="QHBoxLayout" name="cokrigingLayout" stretch="0,1,0,0,0">
+      <item>
+       <widget class="QLabel" name="secondaryVariableLabel">
+        <property name="text"><string>Карта</string></property>
+        <property name="buddy"><cstring>secondaryVariableCombo</cstring></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QComboBox" name="secondaryVariableCombo">
+        <property name="toolTip"><string>Значения второй переменной на той же сетке, что и результат.</string></property>
+        <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property>
+        <property name="minimumContentsLength"><number>13</number></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="correlationLabel">
+        <property name="text"><string>Корреляция</string></property>
+        <property name="buddy"><cstring>correlationEdit</cstring></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QDoubleSpinBox" name="correlationEdit">
+        <property name="toolTip"><string>Коэффициент от −1 до 1. При нуле вторая карта не влияет на результат.</string></property>
+        <property name="decimals"><number>6</number></property>
+        <property name="minimum"><double>-1</double></property>
+        <property name="maximum"><double>1</double></property>
+        <property name="singleStep"><double>0.1</double></property>
+        <property name="keyboardTracking"><bool>false</bool></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="estimateCorrelationCheckBox">
+        <property name="text"><string>Оценивать по точкам</string></property>
+        <property name="toolTip"><string>При расчёте оценить корреляцию Пирсона по парам значений в контрольных точках. Нужны минимум две пары с разбросом по обеим переменным.</string></property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
    </item>
    <item>
     <widget class="QGroupBox" name="generationBox">

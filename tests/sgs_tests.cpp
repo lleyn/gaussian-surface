@@ -305,6 +305,118 @@ void check_directional_variograms() {
     }
 }
 
+
+void check_surface_distribution() {
+    using namespace sgs;
+    const SurfaceCellGrid g{6,1,0,6,0,1};
+    const std::vector<double> base{10,11,20,13,14,15};
+    const std::vector<SurfacePoint> points{{.1,.5,10,1},{.2,.5,14,3},{2.5,.5,27,1},{5.5,.5,-500,0}};
+    const auto stats = estimate_statistics(g, base, points);
+    check(stats.minimum == 3 && stats.maximum == 7 && stats.mean == 5 && stats.standard_deviation == 2,
+          "Distribution must use one weighted residual per cell");
+    const Covariance cov{1, {{Kernel::exponential, 3, {{5,5,1}}}}};
+    Options o;
+    o.distribution = Distribution::normal;
+    o.estimate_normal = true;
+    o.seed = 23;
+    const auto automatic = simulate_surface_cells(g, base, points, cov, o);
+    o.estimate_normal = false;
+    o.mean = 5;
+    o.standard_deviation = 2;
+    check(automatic == simulate_surface_cells(g, base, points, cov, o), "Automatic normal estimate");
+    const Grid grid{6,1,1,{.5,.5,0},{1,1,1}};
+    Options raw;
+    raw.seed = o.seed;
+    const auto expected = simulate(grid, {.25, {{Kernel::exponential, .75, {{5,5,1}}}}}, raw, {{0,-1},{2,1}});
+    for (std::size_t i = 0; i < base.size(); ++i)
+        close(automatic[i], base[i]+5+2*expected[i], 1.e-12, "SGS must condition on scores along entire path");
+    check(automatic[0] == 13 && automatic[2] == 27, "Hard elevations changed");
+
+    o.minimum = 1.;
+    o.maximum = 8.;
+    const auto bounded = simulate_surface_cells(g, base, {}, cov, o);
+    for (std::size_t i = 0; i < base.size(); ++i)
+        check(bounded[i] >= base[i]+1 && bounded[i] <= base[i]+8, "Truncated normal without data");
+    o.minimum = 25.;
+    o.minimum_relative = true;
+    o.distribution = Distribution::empirical;
+    const auto empirical = simulate_surface_cells(g, base, points, cov, o, {0,0,0,0,0,-1});
+    check(empirical[0] == 13 && empirical[2] == 27 && std::isnan(empirical[5]), "Empirical constraints or mask");
+    for (std::size_t i = 0; i < 5; ++i)
+        check(empirical[i] >= base[i]+2 && empirical[i] <= base[i]+8, "Relative or absolute residual bound");
+    expect_error([&]{ simulate_surface_cells(g, base, {}, cov, o); }, "Empirical distribution without points");
+    o.maximum = 6;
+    expect_error([&]{ simulate_surface_cells(g, base, points, cov, o); }, "Excluded control accepted");
+    o.maximum.reset();
+    o.minimum.reset();
+    const auto constant = simulate_surface_cells(g, base, {{.1,.5,13},{2.5,.5,23}}, cov, o);
+    for (std::size_t i = 0; i < base.size(); ++i)
+        check(constant[i] == base[i]+3, "Constant empirical residual");
+    const auto table = NormalScores::fit({10,20});
+    expect_error([&]{ simulate(grid, cov, o, {{0,10}}, {}, &table); }, "Two score transforms accepted");
+    o.distribution = Distribution::normal;
+    o.estimate_normal = true;
+    expect_error([&]{ simulate(grid, cov, o); }, "Estimate without points");
+    o.estimate_normal = false;
+    o.standard_deviation = -1.;
+    expect_error([&]{ simulate(grid, cov, o); }, "Invalid standard deviation");
+}
+
+void check_colocated() {
+    using namespace sgs;
+    const SurfaceCellGrid g{4,1,0,4,0,1};
+    const std::vector<double> base(4,10), secondary{-1,1,-1,1};
+    const Covariance white{4,{}};
+    Options o;
+    o.mean = 2.;
+    const auto prior = simulate_surface_cells(g, base, {}, white, o);
+    o.colocated_cokriging = true;
+    o.correlation_coefficient = 0.;
+    const auto draw = [&] { return simulate_surface_cells(g, base, {}, white, o, {}, secondary); };
+    check(draw() == prior, "Zero correlation changed SGS draw");
+    for (double rho : {-.6, .6, 1., -1.}) {
+        o.correlation_coefficient = rho;
+        const auto z = draw();
+        for (std::size_t i = 0; i < z.size(); ++i)
+            close(z[i], 12+rho*2*secondary[i]+std::sqrt(1-rho*rho)*(prior[i]-12), 1.e-12, "SGS secondary response");
+    }
+    // A single unknown cell and one correlated neighbor have a closed-form
+    // posterior. Compare using the same random innovation in both draws.
+    const Grid pair{2,1,1,{}, {1,1,1}};
+    const Covariance correlated{0., {{Kernel::spherical, 1., {{2.,2.,1.}}}}};
+    const double c = correlated.value({1.,0.,0.});
+    const double r = .6;
+    const double observed = .7;
+    const double initial = simulate(pair, correlated, {}, {{0,observed}})[1];
+    Options paired;
+    paired.colocated_cokriging = true;
+    paired.correlation_coefficient = r;
+    const auto conditioned = simulate(pair, correlated, paired, {{0,observed}}, {}, nullptr, {-1.,1.});
+    const double denom = 1.-r*r*c*c;
+    const double posterior = (c*(1.-r*r)*observed + r*(1.-c*c)) / denom;
+    close(conditioned[1], posterior + (initial-c*observed)*std::sqrt((1.-r*r)/denom), 1.e-12,
+          "Colocated SGS must condition on the primary neighbor and secondary value together");
+
+    o.correlation_coefficient = 1.1;
+    expect_error(draw, "SGS invalid correlation");
+    o.correlation_coefficient = .5;
+    expect_error([&]{ simulate_surface_cells(g, base, {}, white, o); }, "Missing secondary grid");
+    expect_error([&]{ simulate_surface_cells(g, base, {}, white, o, {}, base); }, "Constant secondary grid");
+    o.estimate_correlation = true;
+    expect_error(draw, "Estimate correlation without paired data");
+    o.distribution = Distribution::normal;
+    o.standard_deviation = 3;
+    const auto z = simulate_surface_cells(g, base, {{.2,.5,16},{1.2,.5,11}}, white, o, {}, secondary);
+    check(z[0] == 16 && z[1] == 11, "Estimated correlation changed controls");
+    close(z[2], 15, 1.e-12, "Negative correlation in score space");
+    close(z[3], 9, 1.e-12, "Negative correlation in score space");
+    expect_error([&]{ simulate_surface_cells(g, base, {{.2,.5,16},{2.2,.5,11}}, white, o, {}, secondary); },
+                 "Zero paired variance accepted");
+    const auto masked = simulate_surface_cells(g, base, {{.2,.5,16},{1.2,.5,11}}, white, o,
+                                               {0,0,0,-1}, {-1,1,-1,std::nan("")});
+    check(std::isfinite(masked[2]) && std::isnan(masked[3]), "Inactive secondary cell was used");
+}
+
 } // namespace
 
 int main() {
@@ -313,6 +425,8 @@ int main() {
         check_grid_and_domains();
         check_surface_grid();
         check_surface_cells();
+        check_surface_distribution();
+        check_colocated();
         check_covariance_and_search();
         check_transform();
         check_directional_variograms();
