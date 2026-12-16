@@ -6,7 +6,7 @@
 
 ## Пример
 
-Скопируйте заголовок вместе с `surface_distribution.hpp` или [соберите однофайловый вариант](../README.md). Для примера ниже компилятору нужен путь к каталогу `include`. В проекте CMake доступна цель `gaussian_surface::grfs`. Сам заголовок использует только стандартную библиотеку C++17, на Linux с GCC или Clang для потоков указывают `-pthread`.
+Для отдельного приложения достаточно скопировать [surface_grfs.hpp](../include/gaussian_surface/surface_grfs.hpp) и подключить его через `#include "surface_grfs.hpp"`. Для примера ниже компилятору нужен путь к каталогу `include`. В проекте CMake доступна цель `gaussian_surface::grfs`. Сам заголовок использует только стандартную библиотеку C++17, на Linux с GCC или Clang для потоков указывают `-pthread`.
 
 ```cpp
 #include "gaussian_surface/surface_grfs.hpp"
