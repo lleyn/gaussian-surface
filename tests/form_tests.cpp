@@ -1,6 +1,7 @@
 #include <gaussian_surface/ui/Form.h>
 #include <gaussian_surface/ui/OptionGaussForm.h>
 #include <gaussian_surface/simulator.h>
+#include "calcsurface/CalcSurface_MainForm.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -574,6 +575,84 @@ void sharedDistribution() {
     data->setMethod(Data::Method::SGS);
     check(fit->isVisible(), "SGS statistics lost on switch");
 }
+
+void externalCalcSurface() {
+    using namespace GeoOperations::CalcSurface;
+    using Data = OptionGaussData;
+    OptionGaussForm form;
+    auto* data = form.model();
+    data->setSeedEnable(true);
+    data->setSeed(0xfedcba9876543210ULL);
+    data->setRadiusInfluence(70);
+    data->setPartialSill(2.5);
+    data->setNugget(.25);
+    data->setSearchRadius(90);
+    data->setResidualMean(1.);
+    data->setMaxNeighbors(3);
+    data->setModelFunction(ModelFunction::EXPONENTIAL);
+
+    MathStructures::GeoSurface surf;
+    GeoCalc::Solvers::ProgresSender progress;
+    Anizotropy axes;
+    SourceTableModel source;
+    DataModel model{&source, &axes, data};
+    source.points = {{115, 200, 10, 1}, {125, 200, 14, 3}, {200, 220, 19, 1},
+                     {150, 210, 999, 0}, {99, 200, -999, 1}};
+    model.calculateGauss(surf, progress);
+    check(progress.last == 100 && surf.values[1] == 13 && surf.values[14] == 19,
+          "CalcSurface SGS origin, edge, weight or storage order");
+    auto settings = data->settings();
+    settings.minorRange = 35.;
+    settings.searchMinor = 45.;
+    settings.azimuth = settings.searchAzimuth = 30.;
+    check(surf.values == settings.generateSgs({5, 3, 87.5, 212.5, 195, 225}, std::vector<double>(15, 16.),
+                                             {{115, 200, 10, 1}, {125, 200, 14, 3}, {200, 220, 19, 1}}),
+          "CalcSurface did not propagate SGS settings or seed");
+
+    data->setMethod(Data::Method::GRFS);
+    data->setGrfsModel(Data::GrfsModel::MATERN32);
+    data->setGrfsKriging(Data::Kriging::ORDINARY);
+    data->setSearchMode(Data::SearchMode::LOCAL);
+    data->setGrfsMaxNeighbors(2);
+    data->setApproximateSearch(true);
+    data->setSimulationExtentFactor(2.);
+    source.points = {{112.5, 205, 10, 1}, {200, 220, 16, 1}, {175, 200, 12, 1}};
+    model.calculateGauss(surf, progress);
+    settings = data->settings();
+    settings.minorRange = 35.;
+    settings.azimuth = 30.;
+    check(surf.values == settings.generateGrfs({5, 3, 100, 200, 25, 10},
+                                              {{112.5, 205, 10}, {200, 220, 16}, {175, 200, 12}}),
+          "CalcSurface did not propagate GRFS model or neighborhood settings");
+    const auto& z = surf.values;
+    check(std::abs((z[0] + z[1] + z[5] + z[6]) / 4. - 10.) < 1.e-9, "Lost off-grid GRFS observation");
+
+    const auto saved = surf.values;
+    data->setMinMax_Min(0);
+    data->setMinMax_Max(9);
+    data->setMinMax(true);
+    bool rejected = false;
+    try { model.calculateGauss(surf, progress); } catch (const std::range_error&) { rejected = true; }
+    check(rejected && surf.values == saved && progress.last < 100, "CalcSurface clipped data or wrote on failure");
+    data->setMinMax(false);
+    source.points.clear();
+    data->setDistribution(Data::Distribution::NORMAL);
+    data->setNormalMean(50.);
+    data->setStandardDeviation(0.);
+    for (auto method : {Data::Method::SGS, Data::Method::GRFS}) {
+        data->setMethod(method);
+        progress.cancelAt = 95;
+        const auto before = surf.values;
+        bool aborted = false;
+        try { model.calculateGauss(surf, progress); } catch (const std::runtime_error& e) {
+            aborted = std::string(e.what()) == "aborted";
+        }
+        check(aborted && surf.values == before, "CalcSurface wrote on cancellation");
+        progress.cancelAt = -1;
+        model.calculateGauss(surf, progress);
+        check(surf.values == std::vector<double>(15, 50.), "Unconditional normal mean or deviation lost");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -587,6 +666,7 @@ int main(int argc, char** argv) {
         stochasticForm();
         grfsDistributionForm();
         sharedDistribution();
+        externalCalcSurface();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Form test failed: " << e.what() << '\n';

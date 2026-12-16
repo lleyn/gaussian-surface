@@ -1,0 +1,48 @@
+#pragma once
+
+// Minimal host contracts for compiling the external calculateGauss example in form_tests.
+#include <vector>
+
+namespace MathStructures {
+struct GeoSurface {
+    int countX() const { return 5; }
+    int countY() const { return 3; }
+    double xMin() const { return 100.; }
+    double yMin() const { return 200.; }
+    double stepX() const { return 25.; }
+    double stepY() const { return 10.; }
+    std::vector<double> values = std::vector<double>(15, -999.);
+    double* buffer() { return values.data(); }
+};
+}
+
+namespace GeoCalc::Solvers {
+struct ProgresSender {
+    int last = -1;
+    int cancelAt = -1;
+    void progress(bool& abort, int percent) {
+        last = percent;
+        abort = percent == cancelAt;
+    }
+};
+}
+
+namespace GeoOperations::CalcSurface {
+class OptionGaussData;
+struct SourceTableModel {
+    struct P2DVW { double x, y, value, weight; };
+    std::vector<P2DVW> points;
+    const auto& extractDotValues() const { return points; }
+};
+struct Anizotropy {
+    double getRatio() const { return .5; }
+    double getAngle() const { return 30.; }
+};
+struct DataModel {
+    SourceTableModel* m_source;
+    Anizotropy* m_anizotropy;
+    OptionGaussData* data;
+    OptionGaussData* optionGauss() { return data; }
+    void calculateGauss(MathStructures::GeoSurface&, GeoCalc::Solvers::ProgresSender&);
+};
+}
