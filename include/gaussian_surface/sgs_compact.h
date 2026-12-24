@@ -557,44 +557,71 @@ private:
     }
 };
 
-struct Conditional {
+struct GaussianMoments {
     double mean, variance;
+
+    double sample(double epsilon) const {
+        const double value = mean + std::sqrt(variance) * epsilon;
+        if (!std::isfinite(value))
+            throw std::overflow_error("SGS: Переполнение при расчёте моделируемого значения");
+        return value;
+    }
 };
 
-class KrigingWorkspace {
+// Локальный кригинг. Матрицы растут только при увеличении числа найденных соседей.
+class LocalKriging {
+    using Block = Eigen::MatrixXd::BlockXpr;
+    enum Column { Target, Residual, Constant };
+
     const Grid& grid_;
-    const Model& model_;
+    GaussianMoments prior_;
+    bool ordinary_;
     CorrelationCache correlation_;
     std::vector<Index3> locations_;
-    Eigen::MatrixXd matrix_, rhs_;
+    Eigen::MatrixXd R_, rhs_;
 
 public:
-    KrigingWorkspace(const Grid& grid, const Model& model)
-        : grid_(grid), model_(model), correlation_(grid, model) {}
+    LocalKriging(const Grid& grid, const Model& model, GaussianMoments prior, Kriging kind)
+        : grid_(grid), prior_(prior), ordinary_(kind == Kriging::ordinary), correlation_(grid, model) {}
 
-    Conditional condition(const Options& opt, std::size_t cell, const std::vector<std::size_t>& neighbors,
-                          const std::vector<double>& known) {
-        if (neighbors.empty()) return {opt.mean, model_.sill};
-        const bool ordinary = opt.kriging == Kriging::ordinary;
-        const double center = ordinary ? known[neighbors.front()] : opt.mean;
+    GaussianMoments condition(std::size_t cell, const std::vector<std::size_t>& neighbors,
+                              const std::vector<double>& known) {
+        if (neighbors.empty()) return prior_;
+        // В обычном кригинге можно вычесть любое общее смещение. Берём ближайшее значение.
+        const double center = ordinary_ ? known[neighbors.front()] : prior_.mean;
         ensure_capacity(neighbors.size());
         const auto n = static_cast<Eigen::Index>(neighbors.size());
-        auto matrix = matrix_.topLeftCorner(n, n);
-        auto rhs = rhs_.topLeftCorner(n, ordinary ? 3 : 2);
-        const auto goal = coordinates(grid_, cell);
+        auto R = R_.topLeftCorner(n, n);
+        auto rhs = rhs_.topLeftCorner(n, ordinary_ ? 3 : 2);
+        assemble(R, rhs, coordinates(grid_, cell), neighbors, known, center);
+        whiten(R, rhs);
+        return moments(rhs, center);
+    }
+
+private:
+    // R — корреляции между соседями, r — с целью, d — отклонения соседей от центра.
+    void assemble(Block R, Block rhs, const Index3& target, const std::vector<std::size_t>& neighbors,
+                  const std::vector<double>& known, double center) {
+        const auto n = R.rows();
         for (Eigen::Index j = 0; j < n; ++j)
             locations_[j] = coordinates(grid_, neighbors[j]);
 
-        // Для разложения Холецкого достаточно нижней половины матрицы.
+        // Для разложения Холецкого достаточно нижнего треугольника R.
+        auto r = rhs.col(Target);
+        auto d = rhs.col(Residual);
         for (Eigen::Index j = 0; j < n; ++j) {
-            matrix(j, j) = 1.;
+            R(j, j) = 1.;
             for (Eigen::Index i = j + 1; i < n; ++i)
-                matrix(i, j) = correlation_(locations_[i] - locations_[j]);
-            rhs(j, 0) = correlation_(locations_[j] - goal);
-            rhs(j, 1) = known[neighbors[j]] - center;
+                R(i, j) = correlation_(locations_[i] - locations_[j]);
+            r[j] = correlation_(locations_[j] - target);
+            d[j] = known[neighbors[j]] - center;
         }
-        if (ordinary) rhs.col(2).setOnes();
-        Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> chol(matrix);
+        if (ordinary_) rhs.col(Constant).setOnes();
+    }
+
+    // R = L Lᵀ. Решаем L u = r, L v = d и только для обычного кригинга L w = 1.
+    static void whiten(Block R, Block rhs) {
+        Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> chol(R);
         if (chol.info() != Eigen::Success)
             throw std::runtime_error(
                 "SGS: С учётом точности вычислений матрица ковариации не является положительно определённой");
@@ -602,32 +629,43 @@ public:
             auto column = rhs.col(j);
             chol.matrixL().solveInPlace(column);
         }
+    }
 
-        const auto target = rhs.col(0);
-        const auto residual = rhs.col(1);
-        const double squared = target.squaredNorm();
-        Conditional result{center + target.dot(residual), 1. - squared};
-        if (ordinary) {
-            // При неизвестном среднем учитываем его оценку по соседям.
-            const auto ones = rhs.col(2);
-            const double delta = 1. - target.dot(ones);
-            const double norm = ones.squaredNorm();
-            if (!(norm > 0 && std::isfinite(norm)))
-                throw std::runtime_error("SGS: Расчёт обычного кригинга численно неустойчив");
-            result.mean += (delta / norm) * ones.dot(residual);
-            result.variance += (delta / norm) * delta;
-        }
-        const double tolerance = 64 * std::numeric_limits<double>::epsilon() * double(n) * (1 + squared);
-        if (!std::isfinite(result.variance) || result.variance < -tolerance)
-            throw std::runtime_error(
-                "SGS: Недопустимая условная дисперсия. Проверьте обусловленность матрицы ковариации");
-        result.variance = (std::max)(0., result.variance) * model_.sill;
+    GaussianMoments moments(const Block& rhs, double center) const {
+        const auto u = rhs.col(Target);
+        const auto v = rhs.col(Residual);
+        const double explained = u.squaredNorm();
+        GaussianMoments result{center + u.dot(v), 1. - explained};
+        if (ordinary_) correct_for_unknown_mean(rhs, result);
+        result.variance = scale_variance(result.variance, explained, rhs.rows());
         if (!std::isfinite(result.mean) || !std::isfinite(result.variance))
             throw std::overflow_error("SGS: Переполнение при расчёте условного среднего или дисперсии");
         return result;
     }
 
-private:
+    // Поправка обеспечивает единичную сумму весов и учитывает неопределённость среднего.
+    static void correct_for_unknown_mean(const Block& rhs, GaussianMoments& result) {
+        const auto u = rhs.col(Target);
+        const auto v = rhs.col(Residual);
+        const auto w = rhs.col(Constant);
+        const double delta = 1. - u.dot(w);
+        const double norm2 = w.squaredNorm();
+        if (!(norm2 > 0 && std::isfinite(norm2)))
+            throw std::runtime_error("SGS: Расчёт обычного кригинга численно неустойчив");
+        const double beta = delta / norm2;
+        result.mean += beta * w.dot(v);
+        result.variance += beta * delta;
+    }
+
+    // До этого шага дисперсия выражена в долях исходной дисперсии поля.
+    double scale_variance(double relative, double explained, Eigen::Index n) const {
+        const double tolerance = 64 * std::numeric_limits<double>::epsilon() * double(n) * (1 + explained);
+        if (!std::isfinite(relative) || relative < -tolerance)
+            throw std::runtime_error(
+                "SGS: Недопустимая условная дисперсия. Проверьте обусловленность матрицы ковариации");
+        return (std::max)(0., relative) * prior_.variance;
+    }
+
     void ensure_capacity(std::size_t count) {
         if (count <= locations_.size()) return;
         constexpr auto max_entries = (std::min)(std::size_t((std::numeric_limits<Eigen::Index>::max)()),
@@ -635,7 +673,7 @@ private:
         if (count > max_entries / count)
             throw std::length_error("SGS: Матрица кригинга слишком велика");
         const auto capacity = static_cast<Eigen::Index>(count);
-        matrix_.resize(capacity, capacity);
+        R_.resize(capacity, capacity);
         rhs_.resize(capacity, 3);
         locations_.resize(count);
     }
@@ -647,9 +685,9 @@ class Colocated {
     double rho_, mean_, scale_;
 
 public:
-    Colocated(const Options& options, double sill, const std::vector<double>& secondary,
+    Colocated(const Options& options, GaussianMoments prior, const std::vector<double>& secondary,
               const std::vector<double>& known, const std::vector<int>& regions)
-        : rho_(options.correlation_coefficient), mean_(options.mean), scale_(std::sqrt(sill)) {
+        : rho_(options.correlation_coefficient), mean_(prior.mean), scale_(std::sqrt(prior.variance)) {
         require(secondary.size() == known.size(),
                 "SGS: Размер дополнительной сетки не совпадает с размером основной");
         std::vector<double> active, primary_pairs, secondary_pairs;
@@ -671,7 +709,7 @@ public:
             require(std::abs(rho_) <= 1., "SGS: Коэффициент корреляции должен быть в диапазоне от −1 до 1");
     }
 
-    Conditional condition(Conditional prior, double secondary) const {
+    GaussianMoments condition(GaussianMoments prior, double secondary) const {
         if (rho_ == 0.) return prior;
         const double y = (secondary - secondary_.mean) / secondary_.standard_deviation;
         const double noise = 1. - rho_ * rho_;
@@ -688,7 +726,7 @@ public:
 // 8. Последовательное моделирование. После каждого шага у поиска появляется новый сосед.
 class Simulation {
     const Grid& grid_;
-    Options options_;
+    const Options& options_;
     const std::vector<int>& regions_;
     const NormalScores* transform_;
     const std::vector<double>* base_;
@@ -715,34 +753,35 @@ public:
     template<class Search>
     std::vector<double> run(const Covariance& covariance, const std::vector<CellData>& hard,
                             const std::vector<double>& secondary) && {
-        Model model(covariance);
-        place_controls(hard);
-        prepare_path(model, hard.size());
-
-        Neighborhood<Search> search(grid_, options_.search, regions_, values_);
-        std::optional<Colocated> colocated;
-        if (options_.colocated_cokriging)
-            colocated.emplace(options_, model.sill, secondary, values_, regions_);
-
-        std::mt19937_64 rng(options_.seed);
-        std::normal_distribution<double> normal;
-        std::shuffle(path_.begin(), path_.end(), rng);
-        KrigingWorkspace solver(grid_, model);
-        std::vector<std::size_t> neighbors;
-        for (const auto cell : path_) {
-            search.nearest(cell, options_.max_neighbors, values_, neighbors);
-            auto moments = solver.condition(options_, cell, neighbors, values_);
-            if (colocated) moments = colocated->condition(moments, secondary[cell]);
-            values_[cell] = moments.mean + std::sqrt(moments.variance) * normal(rng);
-            if (!std::isfinite(values_[cell]))
-                throw std::overflow_error("SGS: Переполнение при расчёте моделируемого значения");
-            search.mark(cell);
-        }
+        const Model model(covariance);
+        const auto prior = prepare_field(hard, model.sill);
+        simulate_path<Search>(model, prior, secondary);
         restore_values(hard);
         return std::move(values_);
     }
 
 private:
+    template<class Search>
+    void simulate_path(const Model& model, GaussianMoments prior, const std::vector<double>& secondary) {
+        Neighborhood<Search> search(grid_, options_.search, regions_, values_);
+        std::optional<Colocated> colocated;
+        if (options_.colocated_cokriging)
+            colocated.emplace(options_, prior, secondary, values_, regions_);
+
+        std::mt19937_64 rng(options_.seed);
+        std::normal_distribution<double> normal;
+        std::shuffle(path_.begin(), path_.end(), rng);
+        LocalKriging kriging(grid_, model, prior, options_.kriging);
+        std::vector<std::size_t> neighbors;
+        for (const auto cell : path_) {
+            search.nearest(cell, options_.max_neighbors, values_, neighbors);
+            auto moments = kriging.condition(cell, neighbors, values_);
+            if (colocated) moments = colocated->condition(moments, secondary[cell]);
+            values_[cell] = moments.sample(normal(rng));
+            search.mark(cell);
+        }
+    }
+
     void place_controls(const std::vector<CellData>& hard) {
         values_.assign(grid_.size(), std::numeric_limits<double>::quiet_NaN());
         for (const auto& datum : hard) {
@@ -756,11 +795,12 @@ private:
         }
     }
 
-    // Для статистики каждая контрольная ячейка учитывается один раз.
-    void prepare_path(Model& model, std::size_t control_count) {
+    // Свободные ячейки образуют путь. Каждая контрольная ячейка даёт одно отклонение от базы.
+    GaussianMoments prepare_field(const std::vector<CellData>& hard, double sill) {
+        place_controls(hard);
         const bool fit_scores = options_.distribution != Distribution::gaussian;
         std::vector<double> samples;
-        if (fit_scores) samples.reserve(control_count);
+        if (fit_scores) samples.reserve(hard.size());
         for (std::size_t cell = 0; cell < values_.size(); ++cell) {
             if (region_of(regions_, cell) < 0) continue;
             const double base = base_ ? (*base_)[cell] : 0.;
@@ -781,15 +821,16 @@ private:
             if (fit_scores) samples.push_back(value);
             else if (transform_) value = transform_->forward(value);
         }
-        if (!fit_scores) return;
+        if (!fit_scores) return {options_.mean, sill};
+
+        // Для заданного распределения и контрольные, и новые значения храним в шкале N(0, 1).
         scores_.emplace(options_, std::move(samples));
         for (double& value : values_) {
             if (std::isnan(value)) continue;
             value = scores_->forward(value);
             require(std::isfinite(value), "SGS: Переполнение при преобразовании к нормальному распределению");
         }
-        model.sill = 1.;
-        options_.mean = 0.;
+        return {0., 1.};
     }
 
     void restore_values(const std::vector<CellData>& hard) {
