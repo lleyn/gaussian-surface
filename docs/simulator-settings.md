@@ -183,7 +183,7 @@ form->setDistributionStatistics(stats.mean, stats.standard_deviation, stats.mini
 В файле `.ui` оставьте имя класса `OptionGaussForm`, чтобы UIC создал
 `Ui::OptionGaussForm`. После переименования обновите включения и перезапустите UIC и MOC.
 
-Поместите рядом с `sgs.h` и `surface_grfs.h` файлы `sgs_clean_struct.h`, `grfs_clean_struct.h`, `neighbor_search.h` и `surface_statistics.h`. В пути поиска добавьте каталоги с `Eigen/Core`, `Eigen/Cholesky` и `pocketfft_hdronly.h`.
+Поместите рядом с `sgs.h` и `surface_grfs.h` файлы `sgs_clean_struct.h`, `grfs_clean_struct.h`, [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. В пути поиска добавьте каталоги с `Eigen/Core`, `Eigen/Cholesky` и `pocketfft_hdronly.h`.
 
 #### Отдельное преобразование настроек
 

@@ -275,12 +275,12 @@ void neighbor_search_accuracy() {
     tree.build();
     bool different = false;
     for (int y=0; y<77; y+=3) for (int x=0; x<91; x+=2) {
-        gaussian_surface::spatial::Candidates exact, approximate, reference;
+        neighbor_search::Candidates exact, approximate, reference;
         for (std::size_t i=0; i<points.size(); ++i)
             reference.emplace_back(std::hypot(x-points[i].x,y-points[i].y),i);
         std::sort(reference.begin(),reference.end());
         reference.resize(4);
-        const gaussian_surface::spatial::Position<2> target{double(x), double(y)};
+        const neighbor_search::Position<2> target{double(x), double(y)};
         tree.nearest(target, {4}, exact);
         tree.nearest(target, {4, std::numeric_limits<double>::infinity(), true}, approximate);
         std::sort(exact.begin(), exact.end());

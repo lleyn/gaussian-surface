@@ -38,7 +38,7 @@
 
 namespace sgs {
 
-using DefaultSearch = gaussian_surface::spatial::KdTree<3>;
+using DefaultSearch = neighbor_search::KdTree<3>;
 
 // ────────────────────────────────────────────────────────────────────────
 // 2. Геометрия сетки. Переход от координат к номеру узла
@@ -465,8 +465,6 @@ namespace detail {
 // 6. Радиус поиска и порядок соседей
 // ────────────────────────────────────────────────────────────────────────
 
-namespace spatial = gaussian_surface::spatial;
-
 // В координатах эллипсоида граница поиска имеет радиус 1.
 // Небольшой запас учитывает округление при повороте осей.
 inline constexpr double search_radius = 1. + 8. * std::numeric_limits<double>::epsilon();
@@ -474,7 +472,7 @@ inline constexpr double search_limit = search_radius * search_radius;
 
 // При равных расстояниях сначала берём меньший индекс. Это сохраняет порядок
 // уравнений кригинга при смене способа поиска.
-inline void select_nearest(spatial::Candidates& candidates, std::size_t cap,
+inline void select_nearest(neighbor_search::Candidates& candidates, std::size_t cap,
                            std::vector<std::size_t>& out) {
     std::sort(candidates.begin(), candidates.end());
     out.resize((std::min)(cap, candidates.size()));
@@ -534,7 +532,7 @@ public:
     }
 
     void nearest(const Grid& grid, std::size_t cell, std::size_t cap,
-                 const std::vector<double>& known, spatial::Candidates& candidates) const {
+                 const std::vector<double>& known, neighbor_search::Candidates& candidates) const {
         const Index3 origin = coordinates(grid, cell);
         double cutoff = search_limit + slack_;
         for (const auto& offset : offsets_) {
@@ -595,7 +593,7 @@ class Neighborhood {
     const std::vector<int>& regions_;
     Frame frame_;
     std::map<int, Search> trees_;
-    spatial::Candidates candidates_;
+    neighbor_search::Candidates candidates_;
     OffsetSearch offsets_;
     bool use_offsets_ = false;
 
@@ -642,7 +640,7 @@ public:
     }
 
 private:
-    spatial::Position<3> target_{};  // Координаты текущей ячейки для последующего mark().
+    neighbor_search::Position<3> target_{};  // Координаты текущей ячейки для последующего mark().
 
     Vector position(std::size_t cell) const {
         const Vector lag = coordinates(grid_, cell).cast<double>().cwiseProduct(to_eigen(grid_.spacing));

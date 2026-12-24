@@ -1,15 +1,13 @@
 #pragma once
 
-#include <gaussian_surface/neighbor_search.h>
+#include "neighbor_search.h"
 
 // Пример внешнего поиска без дерева. Полный перебор удобен для проверки на малых сетках.
 namespace example {
 
-namespace spatial = gaussian_surface::spatial;
-
 template<std::size_t D>
 class LinearSearch {
-    using Position = spatial::Position<D>;
+    using Position = neighbor_search::Position<D>;
     struct Point {
         Position position;
         std::size_t id;
@@ -35,12 +33,12 @@ public:
     }
 
     // Точный ответ допустим и при включённом приближённом поиске.
-    void nearest(const Position& target, spatial::Query query, spatial::Candidates& result) const {
+    void nearest(const Position& target, neighbor_search::Query query, neighbor_search::Candidates& result) const {
         result.clear();
         for (const auto& point : points_) {
             if (!point.active) continue;
-            const double key = spatial::distance_key(target, point.position);
-            if (key <= spatial::length_key<D>(query.radius)) result.emplace_back(key, point.id);
+            const double key = neighbor_search::distance_key(target, point.position);
+            if (key <= neighbor_search::length_key<D>(query.radius)) result.emplace_back(key, point.id);
         }
         if (result.size() > query.count) {
             std::nth_element(result.begin(), result.begin() + query.count, result.end());

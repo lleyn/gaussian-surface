@@ -6,7 +6,7 @@
 
 ## Пример
 
-Для CMake подключите `gaussian_surface::grfs`. При ручном переносе возьмите `surface_grfs.h`, `grfs_clean_struct.h`, `neighbor_search.h` и `surface_statistics.h` из одного каталога. Нужны C++17, Eigen 3.4, `pocketfft_hdronly.h` и поддержка потоков (в Linux с GCC или Clang укажите `-pthread`). Для примера ниже добавьте в пути поиска заголовков каталог `include`.
+Для CMake подключите `gaussian_surface::grfs`. При ручном переносе положите в один каталог `surface_grfs.h`, `grfs_clean_struct.h`, `surface_statistics.h` и [neighbor_search.h](../include/neighbor_search.h) из корня `include`. Нужны C++17, Eigen 3.4, `pocketfft_hdronly.h` и поддержка потоков (в Linux с GCC или Clang укажите `-pthread`). Для примера ниже добавьте в пути поиска заголовков каталог `include`.
 
 ```cpp
 #include "gaussian_surface/surface_grfs.h"

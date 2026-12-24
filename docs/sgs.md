@@ -45,7 +45,7 @@ SGS (Sequential Gaussian Simulation) строит возможные прост�
 ## Подключение C++17
 
 [sgs.h](../include/gaussian_surface/sgs.h) подключает [sgs_clean_struct.h](../include/gaussian_surface/sgs_clean_struct.h).
-При ручном переносе положите рядом также `neighbor_search.h` и `surface_statistics.h`.
+При ручном переносе положите рядом также [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`.
 Добавьте в пути поиска заголовков каталог Eigen 3.4 с `Eigen/Core` и `Eigen/Cholesky`.
 Цель CMake `gaussian_surface::sgs` передаёт нужные пути автоматически.
 [Пример внешнего поиска](neighbor-search.md) показывает, как заменить встроенное дерево.

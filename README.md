@@ -20,6 +20,9 @@ Petrel приведены в [руководстве по новым настр�
 [Руководство по SGS и Petrel](docs/sgs.md) содержит разбор алгоритма, источники SLB,
 полевые примеры, описание API и проверку статистики.
 
+[KD-дерево](include/neighbor_search.h) можно использовать отдельно. Для `neighbor_search::KdTree<D>`
+достаточно одного заголовка и стандартной библиотеки C++17.
+
 SGS и GRFS используют [общий поиск соседей](docs/neighbor-search.md) и
 [общую статистику](include/gaussian_surface/surface_statistics.h). Основные реализации
 находятся в [sgs_clean_struct.h](include/gaussian_surface/sgs_clean_struct.h) и

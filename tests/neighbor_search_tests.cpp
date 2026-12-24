@@ -1,13 +1,17 @@
+#include <neighbor_search.h>
+#include <gaussian_surface/neighbor_search.h>
 #include "linear_search.h"
 #include <gaussian_surface/grfs_clean_struct.h>
 #include <gaussian_surface/sgs_clean_struct.h>
 
 #include <iostream>
 #include <random>
+#include <type_traits>
 
 namespace {
-namespace spatial = gaussian_surface::spatial;
 namespace grfs = surface_grfs;
+
+static_assert(std::is_same_v<gaussian_surface::spatial::KdTree<2>, neighbor_search::KdTree<2>>);
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -15,10 +19,10 @@ void check(bool ok, const char* message) {
 
 template<std::size_t D>
 void compare_with_scan() {
-    spatial::KdTree<D> tree;
+    neighbor_search::KdTree<D> tree;
     example::LinearSearch<D> scan;
     std::mt19937 rng(89);
-    std::vector<spatial::Position<D>> points(131);
+    std::vector<neighbor_search::Position<D>> points(131);
     for (std::size_t i = 0; i < points.size(); ++i) {
         for (auto& x : points[i]) x = double(rng() % 101) / 17.;
         tree.add(points[i], i, false);
@@ -26,16 +30,15 @@ void compare_with_scan() {
     }
     tree.build();
     scan.build();
-    spatial::Candidates got, expected;
+    neighbor_search::Candidates got, expected;
     for (std::size_t i = 0; i < points.size(); ++i) {
-        spatial::Query query{i % 9, i % 2 ? 1.5 : 20.};
+        neighbor_search::Query query{i % 9, i % 2 ? 1.5 : 20.};
         tree.nearest(points[i], query, got);
         scan.nearest(points[i], query, expected);
         check(got.size() == expected.size(), "Неверное число активных соседей");
         std::sort(got.begin(), got.end());
         std::sort(expected.begin(), expected.end());
-        for (std::size_t k = 0; k < got.size(); ++k)
-            check(got[k].second == expected[k].second, "Поиск расходится с полным перебором");
+        check(got == expected, "Поиск расходится с полным перебором");
         tree.activate(points[i], i);
         tree.activate(points[i], i);
         scan.activate(points[i], i);
@@ -43,8 +46,8 @@ void compare_with_scan() {
 }
 
 void boundary_and_ties() {
-    spatial::KdTree<3> tree;
-    spatial::Candidates found;
+    neighbor_search::KdTree<3> tree;
+    neighbor_search::Candidates found;
     tree.nearest({}, {2}, found);
     check(found.empty(), "Пустое дерево вернуло точки");
     tree.add({1, 0, 0}, 11);
@@ -54,16 +57,17 @@ void boundary_and_ties() {
     tree.build();
     tree.nearest({}, {2, 1.}, found);
     std::sort(found.begin(), found.end());
-    check(found == spatial::Candidates{{1, 3}, {1, 7}}, "При равенстве расстояний важен индекс");
+    check(found == neighbor_search::Candidates{{1, 3}, {1, 7}}, "При равенстве расстояний важен индекс");
     tree.activate({}, 20);
     tree.nearest({}, {4, 0.}, found);
-    check(found == spatial::Candidates{{0, 20}}, "Поиск с нулевым радиусом");
+    check(found == neighbor_search::Candidates{{0, 20}}, "Поиск с нулевым радиусом");
 }
 
 template<std::size_t D>
 struct External : example::LinearSearch<D> {
     static inline std::size_t calls = 0;
-    void nearest(const spatial::Position<D>& p, spatial::Query q, spatial::Candidates& out) const {
+    void nearest(const neighbor_search::Position<D>& p, neighbor_search::Query q,
+                 neighbor_search::Candidates& out) const {
         ++calls;
         example::LinearSearch<D>::nearest(p, q, out);
         std::reverse(out.begin(), out.end());
@@ -120,8 +124,11 @@ void external_sgs() {
 
 int main() {
     try {
+        compare_with_scan<1>();
         compare_with_scan<2>();
         compare_with_scan<3>();
+        compare_with_scan<4>();
+        compare_with_scan<10>();
         boundary_and_ties();
         external_grfs();
         external_sgs();

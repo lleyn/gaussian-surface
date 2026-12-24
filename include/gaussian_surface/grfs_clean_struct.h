@@ -41,7 +41,7 @@
 
 namespace surface_grfs {
 
-using DefaultSearch = gaussian_surface::spatial::KdTree<2>;
+using DefaultSearch = neighbor_search::KdTree<2>;
 
 // ────────────────────────────────────────────────────────────────────────
 // 2. Входные данные, настройки и сведения о подготовленной сетке
@@ -110,7 +110,6 @@ struct PreparationInfo {
 
 namespace detail {
 
-namespace spatial = gaussian_surface::spatial;
 using gaussian_surface::marginal::ScoreTransform;
 using gaussian_surface::marginal::statistics;
 using gaussian_surface::marginal::require;
@@ -769,12 +768,12 @@ private:
 template<class Search>
 class LocalKriging {
     Search tree_;
-    spatial::Query query_;
+    neighbor_search::Query query_;
     Kriging kriging_;
 
     // Рабочие массивы принадлежат одной реализации. У соседних узлов набор точек часто совпадает.
     struct Neighborhood {
-        spatial::Candidates candidates;
+        neighbor_search::Candidates candidates;
         std::vector<std::size_t> ids, prepared_ids, previous;
         std::vector<double> coefficients, covariance, next_covariance;
         KrigingSystem system;
@@ -803,7 +802,7 @@ class LocalKriging {
         }
 
         // Даже если поиск меняет порядок обхода, уравнения идут по индексу точки.
-        void select(const Search& tree, spatial::Position<2> target, spatial::Query query,
+        void select(const Search& tree, neighbor_search::Position<2> target, neighbor_search::Query query,
                     std::size_t point_count) {
             candidates.clear();
             tree.nearest(target, query, candidates);
