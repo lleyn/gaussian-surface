@@ -21,6 +21,8 @@ namespace gaussian_surface::marginal {
 // 1. Тип распределения и проверка настроек
 // ────────────────────────────────────────────────────────────────────────
 
+// gaussian — масштаб задаётся ковариацией, normal — средним и стандартным отклонением.
+// При наличии тренда распределение и границы относятся к отклонениям от него.
 enum class Distribution { gaussian, empirical, normal };
 
 struct Statistics {
@@ -96,8 +98,8 @@ inline double correlation(const std::vector<double>& x, const std::vector<double
 class ScoreTransform {
     std::vector<double> values_, ranks_;
     double mean_ = 0., sd_ = 1.;
-    double cdf_start_ = 0., mass_ = 1.;
-    bool reflected_ = false, truncated_ = false;
+    double a_ = 0., b_ = 0., left_ = 0., right_ = 0., mass_ = 1., log_mass_ = 0.;
+    bool truncated_ = false;
 
 public:
     double lower = -std::numeric_limits<double>::infinity();
@@ -116,35 +118,88 @@ public:
         else prepare_normal(opt, stats, data);
     }
 
+    std::optional<double> constant() const {
+        if (values_.size() == 1) return values_.front();
+        if (sd_ == 0.) return mean_;
+        return std::nullopt;
+    }
+
     double forward(double value) const {
         if (!values_.empty()) return empirical_score(value);
         if (sd_ == 0.) return 0.;
-        const double score = (value - mean_) / sd_;
-        if (!truncated_) return score;
+        const double z = (value - mean_) / sd_;
+        if (!truncated_) return z;
 
-        const double p = (cdf(reflected_ ? -score : score) - cdf_start_) / mass_;
-        const double q = quantile(std::clamp(p, 1.e-15, 1. - 1.e-15));
-        return reflected_ ? -q : q;
+        // Ограничиваем баллы со стороны конечных границ. Это сохраняет порядок
+        // значений, даже когда наблюдение и граница неразличимы по вероятности.
+        const double low_score = (std::min)(-8., a_ - 1.);
+        const double high_score = (std::max)(8., b_ + 1.);
+        if (value == lower || z <= a_) return low_score;
+        if (value == upper || z >= b_) return high_score;
+
+        // Берём меньшую из двух вероятностей, не вычитая близкие к единице числа.
+        const double left = probability(a_, z), right = probability(z, b_);
+        double result;
+        if ((std::min)(left, right) > 1.e-290) {
+            const double q = quantile((std::min)(left, right) / mass_);
+            result = left < right ? q : -q;
+        } else {
+            const double l = log_probability(a_, z), r = log_probability(z, b_);
+            if (l == -std::numeric_limits<double>::infinity()) return low_score;
+            if (r == -std::numeric_limits<double>::infinity()) return high_score;
+            const double q = log_quantile((std::min)(l, r) - log_mass_);
+            result = l < r ? q : -q;
+        }
+        return std::clamp(result, low_score, high_score);
     }
 
     double inverse(double score) const {
         if (!values_.empty()) return empirical_value(score);
         if (!truncated_) return mean_ + sd_ * score;
 
-        const double p = cdf_start_ + mass_ * cdf(reflected_ ? -score : score);
-        const double q = quantile(p);
-        return std::clamp(mean_ + sd_ * (reflected_ ? -q : q), lower, upper);
+        // У правой границы работаем с вероятностью превышения, у левой — с обычной.
+        const bool right = a_ >= 0. || (b_ > 0. && score > 0.);
+        const double u = right ? -score : score;
+        const double p = (right ? right_ : left_) + mass_ * cdf(u);
+        const double q = p > 1.e-290 ? quantile(p)
+            : log_quantile(log_sum(log_cdf(right ? -b_ : a_), log_mass_ + log_cdf(u)));
+        return std::clamp(mean_ + sd_ * (right ? -q : q), lower, upper);
     }
 
 private:
-    // Вероятность получить значение не выше z и обратный поиск по вероятности.
     static double cdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.)); }
+    static double quantile(double p) { return Eigen::numext::ndtri(p); }
 
-    static double quantile(double p) {
-        // При округлении хвоста до 0 или 1 сохраняем конечное значение прежнего алгоритма.
-        if (p <= 0.) return -39.;
-        if (p >= 1.) return 39.;
-        return Eigen::numext::ndtri(p);
+    static double probability(double lo, double hi) {
+        return lo >= 0. ? cdf(-lo) - cdf(-hi) : cdf(hi) - cdf(lo);
+    }
+
+    // За пределами double храним логарифм вероятности. Для z < -35 используем
+    // асимптотическое разложение интеграла нормальной плотности.
+    static double log_cdf(double z) {
+        if (z >= -35.) return std::log(cdf(z));
+        const double t = 1. / (z * z);
+        const double correction = t * (-1. + t * (3. + t * (-15. + t * (105. - 945. * t))));
+        return -.5 * z * z - std::log(-z) - 0.9189385332046727 + std::log1p(correction);
+    }
+
+    static double log_probability(double lo, double hi) {
+        if (lo >= 0.) return log_probability(-hi, -lo);
+        const double high = log_cdf(hi);
+        return high + std::log(-std::expm1(log_cdf(lo) - high));
+    }
+
+    static double log_sum(double x, double y) {
+        if (x < y) std::swap(x, y);
+        return std::isinf(x) ? x : x + std::log1p(std::exp(y - x));
+    }
+
+    static double log_quantile(double log_p) {
+        if (log_p > -680.) return quantile(std::exp(log_p));
+        double z = -std::sqrt(-2. * log_p);
+        for (int i = 0; i < 4; ++i)
+            z -= (log_cdf(z) - log_p) / (-z - 1. / z);
+        return z;
     }
 
     // Относительная граница расширяет весь исходный диапазон на заданный процент.
@@ -219,16 +274,16 @@ private:
                     "При нулевом стандартном отклонении значения контрольных точек должны совпадать со средним");
     }
 
-    // Для далёкого правого хвоста считаем зеркальный левый, чтобы не вычитать два числа около 1.
     void prepare_truncation() {
         truncated_ = true;
         require(lower < upper, "Для усечённого нормального распределения нижняя граница должна быть меньше верхней");
-        reflected_ = lower > mean_;
-        const double a = (lower - mean_) / sd_;
-        const double b = (upper - mean_) / sd_;
-        cdf_start_ = cdf(reflected_ ? -b : a);
-        mass_ = cdf(reflected_ ? -a : b) - cdf_start_;
-        require(mass_ > 0.,
+        a_ = (lower - mean_) / sd_;
+        b_ = (upper - mean_) / sd_;
+        left_ = cdf(a_);
+        right_ = cdf(-b_);
+        mass_ = probability(a_, b_);
+        log_mass_ = mass_ > 1.e-290 ? std::log(mass_) : log_probability(a_, b_);
+        require(std::isfinite(log_mass_),
                 "Не хватает точности для расчёта вероятности в заданном интервале нормального распределения");
     }
 };

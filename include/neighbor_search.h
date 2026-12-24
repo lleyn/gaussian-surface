@@ -84,6 +84,25 @@ public:
                        length_key<D>(factor), out);
     }
 
+    // Для запроса без радиуса можно сравнивать квадраты. Если выбор на границе
+    // зависит от округления, повторяем весь запрос с исходной метрикой hypot.
+    void nearest_indices(const Point& target, Query query, Candidates& scratch,
+                         std::vector<std::size_t>& ids) const {
+        scratch.clear();
+        bool complete = false;
+        if constexpr (D == 2) {
+            if (query.count && query.radius == std::numeric_limits<double>::infinity()) {
+                double rejected = query.radius;
+                complete = search_subtree<true>(0, nodes_.size(), target, query.count, query.radius,
+                                                query.approximate ? 1.1 * 1.1 : 1., scratch, &rejected);
+                if (complete && !scratch.empty() && ambiguous(rejected, scratch.front().first)) complete = false;
+            }
+        }
+        if (!complete) nearest(target, query, scratch);
+        ids.resize(scratch.size());
+        for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = scratch[i].second;
+    }
+
 private:
     // В двух измерениях чередуем оси. В остальных выбираем ось
     // с наибольшим разбросом координат в текущем поддереве.
@@ -149,28 +168,47 @@ private:
         std::push_heap(heap.begin(), heap.end());
     }
 
-    void search_subtree(std::size_t first, std::size_t end, const Point& target, std::size_t count,
-                        double radius_key, double pruning_factor, Candidates& heap) const {
-        if (first == end) return;
+    template<bool Squared = false>
+    bool search_subtree(std::size_t first, std::size_t end, const Point& target, std::size_t count,
+                        double radius_key, double pruning_factor, Candidates& heap, double* rejected = nullptr) const {
+        if (first == end) return true;
         const auto mid = first + (end - first) / 2;
         const auto& node = nodes_[mid];
-        if (!node.active_count) return;
+        if (!node.active_count) return true;
         if (node.active) {
-            const double key = distance_key(target, node.position);
+            double key;
+            if constexpr (Squared) {
+                const double dx = target[0] - node.position[0], dy = target[1] - node.position[1];
+                key = dx * dx + dy * dy;
+                if (!(key >= 1.e-290 && key <= 1.e290) && (dx != 0. || dy != 0.)) return false;
+                if (heap.size() == count)
+                    *rejected = (std::min)(*rejected, (std::max)(key, heap.front().first));
+            } else key = distance_key(target, node.position);
             if (key <= radius_key) keep_nearest({key, node.id}, count, heap);
         }
         const double delta = target[node.axis] - node.position[node.axis];
         const bool go_left = delta < 0;
-        search_subtree(go_left ? first : mid + 1, go_left ? mid : end,
-                       target, count, radius_key, pruning_factor, heap);
+        if (!search_subtree<Squared>(go_left ? first : mid + 1, go_left ? mid : end,
+                       target, count, radius_key, pruning_factor, heap, rejected)) return false;
         // Пока соседей мало, приближённый поиск тоже проверяет весь заданный радиус.
-        const double plane_key = length_key<D>(delta);
-        const bool visit_other = heap.size() == count
-            ? plane_key * pruning_factor <= heap.front().first
-            : plane_key <= radius_key;
-        if (visit_other)
-            search_subtree(go_left ? mid + 1 : first, go_left ? end : mid,
-                           target, count, radius_key, pruning_factor, heap);
+        const double plane_key = Squared ? delta * delta : length_key<D>(delta);
+        bool visit_other = plane_key <= radius_key;
+        if (heap.size() == count) {
+            const double limit = heap.front().first, plane = plane_key * pruning_factor;
+            visit_other = plane <= limit;
+            if constexpr (Squared) {
+                if (ambiguous(plane, limit)) {
+                    if (pruning_factor != 1.) return false;
+                    visit_other = true;
+                }
+            }
+        }
+        return !visit_other || search_subtree<Squared>(go_left ? mid + 1 : first, go_left ? end : mid,
+                           target, count, radius_key, pruning_factor, heap, rejected);
+    }
+
+    static bool ambiguous(double key, double cutoff) {
+        return std::abs(key - cutoff) <= 16. * std::numeric_limits<double>::epsilon() * cutoff;
     }
 };
 
