@@ -222,6 +222,10 @@ void kriging_and_neighborhoods() {
     const auto simple = Simulator(grid,white,picks,{},o).generate(73);
     near(simple[2],raw[2],1.e-12,"simple kriging beyond range");
     o.kriging = Kriging::ordinary;
+    auto shifted = o;
+    shifted.mean = 17.;
+    const auto unconditional = Simulator(grid,white,{}, {},shifted).generate(73);
+    near(unconditional[2],raw[2]+17.,1.e-12,"unconditional mean without observations");
     const auto ordinary = Simulator(grid,white,picks,{},o).generate(73);
     const double r0 = 3.-raw[0], r1 = 10.-raw[8], r2 = 17.-raw[26];
     near(ordinary[2],raw[2]+(r0+r1+r2)/3.,1.e-12,"global ordinary mean correction");
@@ -296,6 +300,26 @@ void neighbor_search_accuracy() {
         different |= exact != approximate;
     }
     check(different,"approximate search never pruned a neighbor");
+}
+
+// Симметрия ядра действует при смене знаков обеих координат одновременно.
+// Проверяем и нечётный период, и чётный с общей серединой противоположных смещений.
+void rotated_periodic_kernel() {
+    const Covariance model{.8, {{Kernel::exponential, .2, 2., 1., 45.}}};
+    auto opt = zero_mean();
+    opt.simulation_extent_factor = 0;
+    for (const Grid grid : {Grid{7,5,0,0,1,1}, Grid{6,4,0,0,1,1}}) {
+        const Simulator low(grid,model,{{0,0,0}}, {},opt), high(grid,model,{{0,0,1}}, {},opt);
+        const auto a = low.generate(8), b = high.generate(8);
+        const auto response = [&](std::size_t x, std::size_t y) {
+            const auto i = y * grid.nx + x;
+            return b[i] - a[i];
+        };
+        near(response(grid.nx-1,grid.ny-1), .2*std::pow(.05,std::sqrt(.5)), 1.e-11, "major diagonal");
+        near(response(1,grid.ny-1), .2*std::pow(.05,std::sqrt(2.)), 1.e-11, "minor diagonal");
+        if (grid.ny % 2 == 0)
+            near(response(1,grid.ny/2), response(grid.nx-1,grid.ny/2), 1.e-11, "shared middle row");
+    }
 }
 
 void simulation_extent() {
@@ -484,6 +508,12 @@ void check_invalid() {
     must_throw([&]{ Simulator s(grid,model,{{2,0,3},{2,0,4}}, {},o); },"conflicting points");
     must_throw([&]{ Simulator s(grid,model,{{2,0,nan}}, {},o); },"nonfinite height");
     must_throw([&]{ Simulator s(grid,model,{}, {3},o); },"short trend grid");
+    std::vector<double> trend(grid.nx * grid.ny, 1.);
+    trend.back() = nan;
+    must_throw([&]{ Simulator s(grid,model,{{0,0,3}},trend,o); }, "invalid trend outside observations");
+#ifdef GRFS_TEST_COMPACT
+    must_throw([&]{ estimate_statistics(grid,{{0,0,3}},trend,o); }, "statistics accepted an invalid trend");
+#endif
     must_throw([&]{ Simulator s(grid,{-1.,{}},{}, {},o); },"negative nugget");
     Options limited = o;
     limited.max_control_points = 1;
@@ -531,6 +561,7 @@ int main() {
         geometry_trend_and_seeds();
         kriging_and_neighborhoods();
         neighbor_search_accuracy();
+        rotated_periodic_kernel();
         simulation_extent();
         distribution_modes();
         distribution_binding();
