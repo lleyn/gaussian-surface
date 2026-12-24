@@ -2,6 +2,7 @@
 
 // Общая математика обеих версий GRFS. В автономной поставке входит в grfs_compact.h.
 #include <Eigen/Cholesky>
+#include <Eigen/SparseCholesky>
 #include <pocketfft.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -125,6 +127,16 @@ using gaussian_surface::marginal::ScoreTransform;
 using gaussian_surface::marginal::require;
 using Values = std::vector<double>;
 using Indices = std::vector<std::size_t>;
+using Vector = Eigen::VectorXd;
+using Raster = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
+// Представления буферов без копирования. В строке поверхности быстрее меняется X.
+inline Eigen::Map<Vector> as_vector(Values& data) { return {data.data(), Eigen::Index(data.size())}; }
+inline Eigen::Map<const Vector> as_vector(const Values& data) { return {data.data(), Eigen::Index(data.size())}; }
+
+inline Eigen::Map<Raster> as_grid(Values& data, std::size_t nx, std::size_t ny) {
+    return {data.data(), Eigen::Index(ny), Eigen::Index(nx)};
+}
 
 // 2. Одинаковые требования к входным данным для статистики и моделирования.
 inline Grid validate_grid(Grid grid, const Options& options, const Values& trend) {
@@ -162,16 +174,33 @@ inline Grid validate_grid(Grid grid, const Options& options, const Values& trend
 }
 
 // 3. Ковариация. Угол и дальности задают направление и масштаб связи между узлами.
-class Model {
+class Anisotropy {
+    Eigen::Matrix2d axes_;
+    Eigen::Vector2d ranges_;
+
 public:
+    explicit Anisotropy(const Structure& s) : ranges_(s.major_range, s.minor_range) {
+        const double angle = std::remainder(s.azimuth_deg, 360.) * 0.01745329251994329577;
+        const double sine = std::sin(angle), cosine = std::cos(angle);
+        axes_ << sine, cosine, cosine, -sine;
+    }
+
+    Eigen::Vector2d normalized(double x, double y) const {
+        // Делим после поворота. Обратная величина малой дальности может переполниться.
+        return (axes_ * Eigen::Vector2d(x, y)).cwiseQuotient(ranges_);
+    }
+
+    double extent(int axis) const {
+        return std::hypot(axes_(0, axis) * ranges_[0], axes_(1, axis) * ranges_[1]);
+    }
+};
+
+class Model {
     struct Term {
-        Structure spec;
-        double sine, cosine;
-        explicit Term(const Structure& s) : spec(s) {
-            const double angle = std::remainder(s.azimuth_deg, 360.) * 0.01745329251994329577;
-            sine = std::sin(angle);
-            cosine = std::cos(angle);
-        }
+        Anisotropy metric;
+        Kernel kernel;
+        double fraction;
+        explicit Term(const Structure& s) : metric(s), kernel(s.kernel), fraction(s.partial_sill) {}
     };
 
 private:
@@ -201,16 +230,13 @@ public:
                     s.kernel == Kernel::gaussian || s.kernel == Kernel::matern32, "GRFS: Неизвестный тип ядра ковариации");
             if (s.partial_sill == 0) continue;
             const auto& term = terms_.emplace_back(s);
-            const double sine = term.sine, cosine = term.cosine;
             sill += s.partial_sill;
-            const double rx = std::hypot(s.major_range * sine, s.minor_range * cosine);
-            const double ry = std::hypot(s.major_range * cosine, s.minor_range * sine);
-            radius_x = (std::max)(radius_x, support_steps(rx, dx_));
-            radius_y = (std::max)(radius_y, support_steps(ry, dy_));
+            radius_x = (std::max)(radius_x, support_steps(term.metric.extent(0), dx_));
+            radius_y = (std::max)(radius_y, support_steps(term.metric.extent(1), dy_));
             if (s.kernel != Kernel::spherical) compact = false;
         }
         require(std::isfinite(sill) && sill > 0, "GRFS: Суммарная дисперсия должна быть конечной и положительной");
-        for (auto& t : terms_) t.spec.partial_sill /= sill;
+        for (auto& t : terms_) t.fraction /= sill;
     }
 
     double correlation(std::ptrdiff_t hx, std::ptrdiff_t hy) const {
@@ -220,11 +246,9 @@ public:
             throw std::overflow_error("GRFS: Переполнение при расчёте смещения на расширенной сетке");
         double result = 0.;
         for (const auto& t : terms_) {
-            const double a = (t.sine * x + t.cosine * y) / t.spec.major_range;
-            const double b = (t.cosine * x - t.sine * y) / t.spec.minor_range;
-            const double r2 = a * a + b * b;
+            const double r2 = t.metric.normalized(x, y).squaredNorm();
             if (std::isnan(r2)) throw std::overflow_error("GRFS: Переполнение при повороте вектора смещения");
-            result += t.spec.partial_sill * kernel_value(t.spec.kernel, r2);
+            result += t.fraction * kernel_value(t.kernel, r2);
         }
         return result;
     }
@@ -575,7 +599,7 @@ public:
         return result;
     }
 
-    void add_correction(Values& field, const Observations& points, const Values& coefficients, Workspace& work) const {
+    void add_correction(Values& field, const Observations& points, const Vector& coefficients, Workspace& work) const {
         auto& impulses = work.rows;
         impulses.assign(mx_ * my_, 0.);
         for (std::size_t i = 0; i < points.size(); ++i)
@@ -583,17 +607,20 @@ public:
                 impulses[node.y * mx_ + node.x] += node.weight * coefficients[i];
         auto& freq = work.frequencies;
         forward(impulses, freq);
-        for (std::size_t i = 0; i < freq.size(); ++i)
-            freq[i] *= amplitudes_[i] * amplitudes_[i];
+        Eigen::Map<Eigen::ArrayXcd> spectrum(freq.data(), freq.size());
+        spectrum *= as_vector(amplitudes_).array().square();
         inverse(freq, impulses, grid_y_, 1. / static_cast<double>(mx_ * my_));
-        for (std::size_t y = 0; y < grid_y_; ++y)
-            for (std::size_t x = 0; x < grid_x_; ++x)
-                field[y * grid_x_ + x] += impulses[y * mx_ + x];
+        as_grid(field, grid_x_, grid_y_) += as_grid(impulses, mx_, grid_y_).leftCols(grid_x_);
     }
 
 };
 
 // 6. Кригинг и точная привязка используют общее разложение Холецкого.
+inline void check_pivots(bool valid) {
+    require(valid, "GRFS: Контрольные точки с точными значениями образуют зависимую или плохо обусловленную систему");
+}
+constexpr double pivot_tolerance = 64. * std::numeric_limits<double>::epsilon();
+
 class Cholesky {
     Eigen::MatrixXd lower_;
     Eigen::VectorXd diagonal_;
@@ -618,68 +645,105 @@ public:
         // Даже при успешном разложении очень малый остаток означает зависимые данные.
         diagonal_ = lower_.diagonal();
         Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> chol(lower_);
-        constexpr double tolerance = 64. * std::numeric_limits<double>::epsilon();
-        require(chol.info() == Eigen::Success &&
-                (lower_.diagonal().array().square() > tolerance * diagonal_.array()).all(),
-                "GRFS: Контрольные точки с точными значениями образуют зависимую или плохо обусловленную систему");
+        check_pivots(chol.info() == Eigen::Success &&
+                     (lower_.diagonal().array().square() > pivot_tolerance * diagonal_.array()).all());
     }
 
-    void solve(Values& rhs) const {
-        Eigen::Map<Eigen::VectorXd> x(rhs.data(), lower_.rows());
+    void solve(Vector& x) const {
         lower_.triangularView<Eigen::Lower>().solveInPlace(x);
         lower_.transpose().triangularView<Eigen::Upper>().solveInPlace(x);
     }
 };
 
 class KrigingSystem {
-    Cholesky matrix_;
-    Values inverse_ones_;
+    Cholesky covariance_;
+    Vector precision_ones_; // u = C⁻¹ 1, вычисляется решением системы C u = 1.
     double denominator_ = 0.;
 
 public:
     template<class Entry>
     void prepare(std::size_t n, Entry covariance, Kriging kriging) {
-        matrix_.factor(n, covariance);
-        inverse_ones_.clear();
-        if (kriging == Kriging::simple) return;
-        inverse_ones_.assign(n, 1.);
-        matrix_.solve(inverse_ones_);
-        denominator_ = std::accumulate(inverse_ones_.begin(), inverse_ones_.end(), 0.);
+        covariance_.factor(n, covariance);
+        if (kriging == Kriging::simple) {
+            precision_ones_.resize(0);
+            return;
+        }
+        precision_ones_.setOnes(n);
+        covariance_.solve(precision_ones_);
+        denominator_ = precision_ones_.sum();
         require(std::isfinite(denominator_) && denominator_ > 0, "GRFS: Матрица обычного кригинга вырождена");
     }
 
-    double solve_residuals(Values& residuals) const { return solve(residuals, 0.); }
-    void solve_weights(Values& weights) const { solve(weights, 1.); }
+    double solve_residuals(Vector& residuals) const { return solve(residuals, 0.); }
+    void solve_weights(Vector& weights) const { solve(weights, 1.); }
 
 private:
-    double solve(Values& rhs, double weight_sum) const {
-        matrix_.solve(rhs);
-        if (inverse_ones_.empty()) return 0.;
+    double solve(Vector& rhs, double weight_sum) const {
+        covariance_.solve(rhs);
+        if (precision_ones_.size() == 0) return 0.;
         // Для обыкновенного кригинга сумма весов узла равна 1, сумма коэффициентов невязки равна 0.
-        const double offset = (std::accumulate(rhs.begin(), rhs.end(), 0.) - weight_sum) / denominator_;
-        for (std::size_t i = 0; i < rhs.size(); ++i)
-            rhs[i] -= offset * inverse_ones_[i];
+        const double offset = (rhs.sum() - weight_sum) / denominator_;
+        rhs -= offset * precision_ones_;
         return offset;
     }
 };
 
 // 7. Точки с общими узлами привязываем вместе, сохраняя границы распределения.
+// H интерполирует поле в точки блока. При активных границах в H остаются
+// только свободные столбцы. Храним разложение G = H Hᵀ, не обратную матрицу.
+class GramSystem {
+    using Sparse = Eigen::SparseMatrix<double, Eigen::ColMajor, Eigen::Index>;
+    using Solver = Eigen::SimplicialLLT<Sparse>;
+    static constexpr std::size_t sparse_threshold = 64;
+    Cholesky dense_;
+    std::shared_ptr<const Solver> sparse_; // Неизменяемое разложение общее для копий симулятора.
+
+public:
+    void factor(const Observations& rows, std::size_t nodes, const std::vector<bool>& fixed = {}) {
+        const auto free_node = [&](const SupportNode& v) { return fixed.empty() || !fixed[v.index]; };
+        if (rows.size() < sparse_threshold) {
+            // Для малых групп достаточно скалярных произведений строк по 1–4 узла.
+            dense_.factor(rows.size(), [&](auto i, auto j) {
+                double dot = 0.;
+                for (const auto& u : rows[i]) if (free_node(u))
+                    for (const auto& v : rows[j]) if (u.index == v.index) dot += u.weight * v.weight;
+                return dot;
+            });
+            return;
+        }
+
+        std::vector<Eigen::Triplet<double, Eigen::Index>> weights;
+        weights.reserve(4 * rows.size());
+        for (std::size_t i = 0; i < rows.size(); ++i)
+            for (const auto& v : rows[i])
+                if (free_node(v)) weights.emplace_back(i, v.index, v.weight);
+        Sparse H(rows.size(), nodes);
+        H.setFromTriplets(weights.begin(), weights.end());
+        const Sparse gram = H * H.transpose();
+        auto solver = std::make_shared<Solver>(gram);
+        check_pivots(solver->info() == Eigen::Success);
+        // Порядок опор после перестановки AMD должен совпадать с диагональю G.
+        const Vector diagonal = solver->permutationP() * gram.diagonal();
+        const Vector pivots = solver->matrixL().nestedExpression().diagonal();
+        check_pivots((pivots.array().square() > pivot_tolerance * diagonal.array()).all());
+        sparse_ = std::move(solver);
+    }
+
+    void solve(Vector& rhs) const {
+        if (sparse_) rhs = sparse_->solve(rhs).eval();
+        else dense_.solve(rhs);
+    }
+};
+
 class Projection {
     struct Block {
         Indices ids;
-        Cholesky matrix;
+        GramSystem matrix;
         Indices nodes;
         Observations rows;
     };
+    Indices singles_;
     std::vector<Block> blocks_;
-
-    static double shared_weight(const Constraint& a, const Constraint& b) {
-        double dot = 0.;
-        for (const auto& u : a)
-            for (const auto& v : b)
-                if (u.index == v.index) dot += u.weight * v.weight;
-        return dot;
-    }
 
     // Индексы блока локальны. Каждый активный узел удерживается на одной границе.
     struct Active {
@@ -687,32 +751,24 @@ class Projection {
         double sign, multiplier;
     };
 
-    static void bind_shared(const Block& block, const Values& targets,
-                            const ScoreTransform& bounds, Values& field) {
-        Values x;
-        x.reserve(block.nodes.size());
-        for (auto node : block.nodes) x.push_back(field[node]);
-        project_block(block, targets, bounds, x);
-        for (std::size_t i = 0; i < x.size(); ++i)
-            field[block.nodes[i]] = x[i];
-    }
-
-    static void project_block(const Block& block, const Values& targets, const ScoreTransform& bounds, Values& x) {
+    // x ← x + Hᵀ λ, где (H Hᵀ) λ = z − H x.
+    static void project_block(const Block& block, const Values& targets, const ScoreTransform* bounds, Values& x) {
         const auto& rows = block.rows;
-        Values rhs(rows.size());
-        // Повторная поправка компенсирует округление при почти зависимых строках.
-        for (int pass = 0; pass < 2; ++pass) {
+        Vector rhs(rows.size());
+        // После обратного преобразования уточняем решение для почти зависимых строк.
+        for (int pass = 0; pass < (bounds ? 2 : 1); ++pass) {
             for (std::size_t i = 0; i < rows.size(); ++i)
                 rhs[i] = targets[block.ids[i]] - rows[i].evaluate(x);
             block.matrix.solve(rhs);
             for (std::size_t i = 0; i < rows.size(); ++i)
                 for (const auto& v : rows[i]) x[v.index] += v.weight * rhs[i];
         }
+        if (!bounds) return;
 
         // Сначала проекция на равенства, затем только на нарушенные границы.
-        if (std::isfinite(bounds.lower) || std::isfinite(bounds.upper)) {
-            enforce_bounds(block, bounds, x);
-            for (double& value : x) value = std::clamp(value, bounds.lower, bounds.upper);
+        if (std::isfinite(bounds->lower) || std::isfinite(bounds->upper)) {
+            enforce_bounds(block, *bounds, x);
+            for (double& value : x) value = std::clamp(value, bounds->lower, bounds->upper);
         }
         for (std::size_t i = 0; i < rows.size(); ++i) {
             const double target = targets[block.ids[i]];
@@ -726,22 +782,16 @@ class Projection {
 
     // Направление к границе, сохраняющее равенства и уже закреплённые узлы.
     // Компоненты на закреплённых узлах задают изменение их множителей.
-    static Values direction(const Block& block, const std::vector<Active>& active,
+    static Vector direction(const Block& block, const std::vector<Active>& active,
                             std::size_t node, double sign) {
         const auto& rows = block.rows;
-        Values step(block.nodes.size(), 0.), rhs(rows.size(), 0.);
+        Vector step = Vector::Zero(block.nodes.size());
+        Vector rhs(rows.size());
         step[node] = sign;
-        std::vector<bool> fixed(step.size());
+        std::vector<bool> fixed(block.nodes.size());
         for (const auto& a : active) fixed[a.node] = true;
-        Cholesky reduced;
-        if (!active.empty()) {
-            reduced.factor(rows.size(), [&](auto i, auto j) {
-                double sum = 0.;
-                for (const auto& u : rows[i]) if (!fixed[u.index])
-                    for (const auto& v : rows[j]) if (v.index == u.index) sum += u.weight * v.weight;
-                return sum;
-            });
-        }
+        GramSystem reduced;
+        if (!active.empty()) reduced.factor(rows, block.nodes.size(), fixed);
         const auto& matrix = active.empty() ? block.matrix : reduced;
         for (int pass = 0; pass < 2; ++pass) {
             for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -789,7 +839,7 @@ class Projection {
                     step[a.node] = 0.;
                 }
                 const bool full = active.size() + block.rows.size() == x.size();
-                const double norm2 = full ? 0. : std::inner_product(step.begin(), step.end(), step.begin(), 0.);
+                const double norm2 = full ? 0. : step.squaredNorm();
                 double length = norm2 > 1.e-24 ? violation / norm2 : std::numeric_limits<double>::infinity();
                 std::size_t release = active.size();
                 for (std::size_t i = 0; i < active.size(); ++i) {
@@ -801,8 +851,7 @@ class Projection {
                 // Вырожденная вершина. После округления к границам проверяем
                 // невязку всех исходных уравнений, а не только отдельного узла.
                 if (!std::isfinite(length)) return;
-                if (norm2 > 1.e-24)
-                    for (std::size_t i = 0; i < x.size(); ++i) x[i] += length * step[i];
+                if (norm2 > 1.e-24) as_vector(x) += length * step;
                 multiplier += length;
                 for (std::size_t i = 0; i < active.size(); ++i)
                     active[i].multiplier = (std::max)(0., active[i].multiplier - length * rates[i]);
@@ -818,25 +867,27 @@ class Projection {
     }
 
     // Для отдельной точки достаточно распределить ошибку по узлам, не достигшим границы.
-    static void bind_one(const Constraint& p, double target, const ScoreTransform& bounds, Values& field) {
-        for (std::size_t pass = 0; pass < p.count; ++pass) {
+    static void bind_one(const Constraint& p, double target, const ScoreTransform* bounds, Values& field) {
+        const double lower = bounds ? bounds->lower : -std::numeric_limits<double>::infinity();
+        const double upper = bounds ? bounds->upper : std::numeric_limits<double>::infinity();
+        for (std::size_t pass = 0; pass < (bounds ? p.count : 1); ++pass) {
             const double error = target - p.evaluate(field);
             if (error == 0.) return;
-            const double limit = error > 0. ? bounds.upper : bounds.lower;
+            const double limit = error > 0. ? upper : lower;
             double norm = 0.;
             for (const auto& node : p)
                 if (field[node.index] != limit) norm += node.weight * node.weight;
             if (norm == 0.) return;
             for (const auto& node : p) {
                 auto& value = field[node.index];
-                if (value != limit) value = std::clamp(value + error * node.weight / norm, bounds.lower, bounds.upper);
+                if (value != limit) value = std::clamp(value + error * node.weight / norm, lower, upper);
             }
         }
     }
 
 public:
     void prepare(const Grid& g, const Observations& points, const Values& targets,
-                 const std::optional<ScoreTransform>& bounds, bool local) {
+                 const std::optional<ScoreTransform>& bounds) {
         // Координаты уже уникальны. Для точных узлов общих опор быть не может.
         if (std::all_of(points.begin(), points.end(), [&](const auto& p) {
             const auto& node = p.nodes[0];
@@ -861,14 +912,14 @@ public:
         std::vector<Indices> groups(points.size());
         for (std::size_t i = 0; i < points.size(); ++i) groups[root(i)].push_back(i);
         for (auto& ids : groups) {
-            if (ids.empty() || (ids.size() == 1 && points[ids.front()].count == 1)) continue;
+            if (ids.empty()) continue;
+            if (ids.size() == 1) {
+                if (points[ids.front()].count > 1) singles_.push_back(ids.front());
+                continue;
+            }
             auto& block = blocks_.emplace_back();
             block.ids = std::move(ids);
-            if (block.ids.size() == 1 && !local) continue;
-            block.matrix.factor(block.ids.size(), [&](std::size_t i, std::size_t j) {
-                return shared_weight(points[block.ids[i]], points[block.ids[j]]);
-            });
-            if (!bounds || block.ids.size() == 1) continue;
+            block.rows.reserve(block.ids.size());
             std::map<std::size_t, std::size_t> local_index;
             for (auto id : block.ids) {
                 auto& row = block.rows.emplace_back(points[id]);
@@ -879,36 +930,31 @@ public:
                     index = it->second;
                 }
             }
+            block.matrix.factor(block.rows, block.nodes.size());
             // Проверяем выполнимость группы до первой генерации, независимо от seed.
-            if (std::isfinite(bounds->lower) || std::isfinite(bounds->upper)) {
+            if (bounds && (std::isfinite(bounds->lower) || std::isfinite(bounds->upper))) {
                 Values trial(block.nodes.size(), targets[block.ids.front()]);
-                project_block(block, targets, *bounds, trial);
+                project_block(block, targets, &*bounds, trial);
             }
         }
     }
 
     std::size_t largest_group() const {
-        std::size_t n = 0;
+        std::size_t n = singles_.empty() ? 0 : 1;
         for (const auto& block : blocks_) n = (std::max)(n, block.ids.size());
         return n;
     }
 
     void apply(const Observations& points, const Values& targets, Values& field,
                const ScoreTransform* bounds = nullptr) const {
-        Values rhs;
+        for (auto id : singles_) bind_one(points[id], targets[id], bounds, field);
+        Values x;
         for (const auto& block : blocks_) {
-            if (bounds) {
-                const auto id = block.ids.front();
-                if (block.ids.size() == 1) bind_one(points[id], targets[id], *bounds, field);
-                else bind_shared(block, targets, *bounds, field);
-                continue;
-            }
-            rhs.clear();
-            for (auto id : block.ids) rhs.push_back(targets[id] - points[id].evaluate(field));
-            block.matrix.solve(rhs);
-            for (std::size_t i = 0; i < block.ids.size(); ++i)
-                for (const auto& node : points[block.ids[i]])
-                    field[node.index] += node.weight * rhs[i];
+            x.clear();
+            x.reserve(block.nodes.size());
+            for (auto node : block.nodes) x.push_back(field[node]);
+            project_block(block, targets, bounds, x);
+            for (std::size_t i = 0; i < x.size(); ++i) field[block.nodes[i]] = x[i];
         }
     }
 };
@@ -920,7 +966,7 @@ class LocalKriging {
     neighbor_search::Query query_;
     Kriging kriging_;
     KernelTable table_;
-    std::optional<Model::Term> metric_;
+    std::optional<Anisotropy> metric_;
     double x0_, y0_;
     Indices wide_ids_;
     std::vector<std::uint16_t> short_ids_;
@@ -928,13 +974,9 @@ class LocalKriging {
 
     neighbor_search::Position<2> position(double x, double y) const {
         if (!metric_) return {x, y};
-        const auto& t = *metric_;
-        x -= x0_;
-        y -= y0_;
-        const double a = (t.sine * x + t.cosine * y) / t.spec.major_range;
-        const double b = (t.cosine * x - t.sine * y) / t.spec.minor_range;
-        require(std::isfinite(a) && std::isfinite(b), "GRFS: Переполнение координат поиска");
-        return {a, b};
+        const auto uv = metric_->normalized(x - x0_, y - y0_);
+        require(uv.allFinite(), "GRFS: Переполнение координат поиска");
+        return {uv.x(), uv.y()};
     }
 
     // Для каждой пары соседей храним одно значение ковариации в нижнем треугольнике.
@@ -1011,18 +1053,18 @@ class LocalKriging {
         const auto count = grid.nx * grid.ny, n = query_.count;
         cache.reserve(count * n);
         cached_weights_.reserve(count * n);
-        Values weights(n);
+        Vector weights(n);
         traverse(grid, table, points, [&](auto x, auto y, const Neighborhood& work, bool) {
             for (std::size_t k = 0; k < n; ++k)
                 weights[k] = table.covariance(x, y, points[work.factored_ids[k]]);
             work.system.solve_weights(weights);
             cache.insert(cache.end(), work.factored_ids.begin(), work.factored_ids.end());
-            cached_weights_.insert(cached_weights_.end(), weights.begin(), weights.end());
+            cached_weights_.insert(cached_weights_.end(), weights.data(), weights.data() + n);
         });
     }
 
     template<class Id>
-    void apply_cache(const std::vector<Id>& cache, const Values& residuals, Values& field) const {
+    void apply_cache(const std::vector<Id>& cache, const Vector& residuals, Values& field) const {
         std::size_t i = 0;
         for (auto& value : field) {
             double correction = 0.;
@@ -1046,12 +1088,12 @@ public:
         else cache_weights(grid, table, points, wide_ids_);
     }
 
-    void correct(const Grid& grid, const Observations& points, const Values& residuals, Values& field) const {
+    void correct(const Grid& grid, const Observations& points, const Vector& residuals, Values& field) const {
         if (!short_ids_.empty()) return apply_cache(short_ids_, residuals, field);
         if (!wide_ids_.empty()) return apply_cache(wide_ids_, residuals, field);
         const auto n = query_.count;
         const auto& table = table_;
-        Values coefficients(n);
+        Vector coefficients(n);
         double offset = 0.;
         traverse(grid, table, points, [&](auto x, auto y, const Neighborhood& work, bool changed) {
             if (changed) {
@@ -1098,14 +1140,13 @@ public:
     }
 
     void correct(const Grid& g, const Spectral& spectral, const Observations& points,
-                 Values& residuals, Values& field, Workspace& work) const {
+                 Vector& residuals, Values& field, Workspace& work) const {
         const double offset = system_.solve_residuals(residuals);
         if (direct()) {
             for (std::size_t i = 0; i < points.size(); ++i)
                 for (const auto& node : points[i]) add_node(g, node, residuals[i] * node.weight, field);
         } else spectral.add_correction(field, points, residuals, work);
-        if (offset != 0.)
-            for (double& value : field) value += offset;
+        if (offset != 0.) as_vector(field).array() += offset;
     }
 
 private:
@@ -1114,11 +1155,10 @@ private:
         const auto y0 = node.y > ry_ ? node.y - ry_ : 0;
         const auto x1 = (std::min)(node.x + rx_, g.nx - 1);
         const auto y1 = (std::min)(node.y + ry_, g.ny - 1);
-        for (std::size_t y = y0; y <= y1; ++y) {
-            const auto offset = (y + ry_ - node.y) * width_ + (x0 + rx_ - node.x);
-            for (std::size_t x = x0; x <= x1; ++x)
-                field[y * g.nx + x] += weight * stencil_[offset + (x - x0)];
-        }
+        const auto rows = y1 - y0 + 1, cols = x1 - x0 + 1;
+        const Eigen::Map<const Raster> kernel(stencil_.data(), 2 * ry_ + 1, width_);
+        as_grid(field, g.nx, g.ny).block(y0, x0, rows, cols) +=
+            weight * kernel.block(y0 + ry_ - node.y, x0 + rx_ - node.x, rows, cols);
     }
 };
 
@@ -1149,7 +1189,7 @@ public:
         if (diagnostics_.cache_bytes > options.max_cache_bytes)
             throw std::length_error("GRFS: Кэш кригинга превышает лимит max_cache_bytes, требуется байт: " +
                                     std::to_string(diagnostics_.cache_bytes));
-        if (local || transform) projection_.prepare(grid, points, detrended, transform, local);
+        if (local || transform) projection_.prepare(grid, points, detrended, transform);
         diagnostics_.largest_group = projection_.largest_group();
 
         KernelTable table;
@@ -1180,7 +1220,7 @@ public:
         if (constant_) return Values(grid.nx * grid.ny, *constant_);
         auto field = spectral_->sample(seed, work);
         if (points.empty()) return field;
-        auto residuals = targets;
+        Vector residuals = as_vector(targets);
         for (std::size_t i = 0; i < points.size(); ++i) residuals[i] -= points[i].evaluate(field);
         if (local_) {
             local_->correct(grid, points, residuals, field);
@@ -1200,7 +1240,7 @@ public:
 // Восстанавливаем абсолютные значения узлов после операций с большим масштабом.
 // Затем проверяем все уравнения, включая межузловые точки с общими опорами.
 inline void finalize(const Observations& points, Values& field) {
-    if (!std::all_of(field.begin(), field.end(), [](double v) { return std::isfinite(v); }))
+    if (!as_vector(field).allFinite())
         throw std::overflow_error("GRFS: Переполнение при расчёте отметки поверхности");
     for (const auto& p : points)
         if (p.count == 1) field[p.nodes[0].index] = p.target;
@@ -1281,8 +1321,9 @@ class BasicSimulator {
     void restore_values(Values& field) const {
         if (!transform_) {
             if (trend_.empty() && mean_ == 0. && plan_.scale() == 1.) return;
-            for (std::size_t i = 0; i < field.size(); ++i)
-                field[i] = field[i] * plan_.scale() + (trend_.empty() ? mean_ : trend_[i]);
+            auto values = detail::as_vector(field);
+            if (trend_.empty()) values.array() = plan_.scale() * values.array() + mean_;
+            else values = plan_.scale() * values + detail::as_vector(trend_);
             return;
         }
         for (double& value : field) {
@@ -1290,8 +1331,7 @@ class BasicSimulator {
             value = transform_->inverse(value);
         }
         plan_.restore_observations(points_, detrended_values_, field, *transform_);
-        if (!trend_.empty())
-            for (std::size_t i = 0; i < field.size(); ++i) field[i] += trend_[i];
+        if (!trend_.empty()) detail::as_vector(field) += detail::as_vector(trend_);
     }
 
 public:
@@ -1318,8 +1358,7 @@ public:
     Values generate(std::uint64_t seed, Workspace& work) const {
         auto field = plan_.generate(grid_, points_, score_targets_, seed, work);
         if (!plan_.constant()) restore_values(field);
-        else if (!trend_.empty())
-            for (std::size_t i = 0; i < field.size(); ++i) field[i] += trend_[i];
+        else if (!trend_.empty()) detail::as_vector(field) += detail::as_vector(trend_);
         detail::finalize(points_, field);
         return field;
     }
