@@ -819,6 +819,10 @@ void fft_and_local_controls() {
     o.standard_deviation = 0.;
     const Simulator flat(g,c,{},std::vector<double>(289, 3.),o);
     check(flat.generate(3) == std::vector<double>(289,3.) && !flat.info().embedding_nx, "Постоянные остатки");
+    const double limit = (std::numeric_limits<double>::max)();
+    o.mean = limit;
+    const Simulator with_trend({2, 1}, c, {}, {0., limit}, o);
+    must_throw([&] { with_trend.generate(3); }, "Переполнение при добавлении непостоянного тренда");
 }
 
 } // namespace

@@ -34,7 +34,7 @@ public:
         if (!plan_.constant()) restore_values(field);
         else if (!trend_.empty())
             for (std::size_t i = 0; i < field.size(); ++i) field[i] += trend_[i];
-        detail::finalize(points_, field);
+        detail::finalize(points_, field, plan_.constant() && trend_.empty());
         return field;
     }
 

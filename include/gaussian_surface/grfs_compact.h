@@ -89,7 +89,7 @@ public:
         auto field = plan_.generate(grid_, points_, score_targets_, seed, work);
         if (!plan_.constant()) restore_values(field);
         else if (!trend_.empty()) detail::as_vector(field) += detail::as_vector(trend_);
-        detail::finalize(points_, field);
+        detail::finalize(points_, field, plan_.constant() && trend_.empty());
         return field;
     }
 };

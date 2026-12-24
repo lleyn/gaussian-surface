@@ -1239,8 +1239,10 @@ public:
 
 // Восстанавливаем абсолютные значения узлов после операций с большим масштабом.
 // Затем проверяем все уравнения, включая межузловые точки с общими опорами.
-inline void finalize(const Observations& points, Values& field) {
-    if (!as_vector(field).allFinite())
+inline void finalize(const Observations& points, Values& field, bool uniform) {
+    // Без тренда при нулевом разбросе все узлы заполнены одним значением.
+    const bool finite = uniform ? std::isfinite(field.front()) : as_vector(field).allFinite();
+    if (!finite)
         throw std::overflow_error("GRFS: Переполнение при расчёте отметки поверхности");
     for (const auto& p : points)
         if (p.count == 1) field[p.nodes[0].index] = p.target;
