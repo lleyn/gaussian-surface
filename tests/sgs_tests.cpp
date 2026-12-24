@@ -1,4 +1,9 @@
-#include "gaussian_surface/sgs.h"
+// Один набор проверок для обеих реализаций независимо от выбора в приложении.
+#ifdef SGS_TEST_COMPACT
+#include "gaussian_surface/sgs_compact.h"
+#else
+#include "gaussian_surface/sgs_clean_struct.h"
+#endif
 
 #include <array>
 #include <cmath>

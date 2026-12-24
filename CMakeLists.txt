@@ -20,11 +20,16 @@ target_link_libraries(gaussian_surface
               gaussian_surface_eigen gaussian_surface_pocketfft
 )
 
+option(GAUSSIAN_SURFACE_USE_COMPACT_SGS "Use the compact SGS implementation" OFF)
 add_library(gaussian_surface_sgs INTERFACE)
 add_library(gaussian_surface::sgs ALIAS gaussian_surface_sgs)
 target_include_directories(gaussian_surface_sgs INTERFACE include)
 target_compile_features(gaussian_surface_sgs INTERFACE cxx_std_17)
 target_link_libraries(gaussian_surface_sgs INTERFACE gaussian_surface_eigen)
+
+if(GAUSSIAN_SURFACE_USE_COMPACT_SGS)
+    target_compile_definitions(gaussian_surface_sgs INTERFACE GAUSSIAN_SURFACE_USE_COMPACT_SGS)
+endif()
 
 option(GAUSSIAN_SURFACE_USE_COMPACT_GRFS "Use the compact GRFS implementation" OFF)
 add_library(gaussian_surface_grfs INTERFACE)
@@ -91,8 +96,11 @@ if(BUILD_TESTING)
     target_compile_definitions(grfs_compact_tests PRIVATE GRFS_TEST_COMPACT)
     add_executable(grfs_clean_tests tests/grfs_clean_tests.cpp)
     add_executable(sgs_tests tests/sgs_tests.cpp)
+    add_executable(sgs_compact_tests tests/sgs_tests.cpp)
+    target_compile_definitions(sgs_compact_tests PRIVATE SGS_TEST_COMPACT)
     add_executable(neighbor_search_tests tests/neighbor_search_tests.cpp)
-    foreach(target IN ITEMS surface_grfs_tests grfs_compact_tests grfs_clean_tests sgs_tests neighbor_search_tests)
+    foreach(target IN ITEMS surface_grfs_tests grfs_compact_tests grfs_clean_tests
+                            sgs_tests sgs_compact_tests neighbor_search_tests)
         if(MSVC)
             target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /fp:precise)
         else()
@@ -104,6 +112,7 @@ if(BUILD_TESTING)
     target_link_libraries(grfs_compact_tests PRIVATE gaussian_surface::grfs)
     target_link_libraries(grfs_clean_tests PRIVATE gaussian_surface::grfs_clean)
     target_link_libraries(sgs_tests PRIVATE gaussian_surface::sgs)
+    target_link_libraries(sgs_compact_tests PRIVATE gaussian_surface::sgs)
     target_link_libraries(neighbor_search_tests PRIVATE gaussian_surface::sgs gaussian_surface::grfs)
     target_include_directories(neighbor_search_tests PRIVATE examples)
 

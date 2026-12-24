@@ -44,7 +44,7 @@ SGS (Sequential Gaussian Simulation) строит возможные прост�
 
 ## Подключение C++17
 
-[sgs.h](../include/gaussian_surface/sgs.h) подключает [sgs_clean_struct.h](../include/gaussian_surface/sgs_clean_struct.h).
+По умолчанию [sgs.h](../include/gaussian_surface/sgs.h) подключает [sgs_clean_struct.h](../include/gaussian_surface/sgs_clean_struct.h).
 При ручном переносе положите рядом также [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`.
 Добавьте в пути поиска заголовков каталог Eigen 3.4 с `Eigen/Core` и `Eigen/Cholesky`.
 Цель CMake `gaussian_surface::sgs` передаёт нужные пути автоматически.
@@ -89,6 +89,36 @@ sgs_porosity.exe > porosity.csv
 Каждая строка содержит нулевые индексы `i,j,k`, координаты центра в метрах, флаг скважины и две пористости в долях. Изображён средний слой синтетического пласта. Попарное совпадение в скважинах и расхождение вдоль того же профиля между ними можно проверить в CSV. [Исходный код примера](../examples/sgs_porosity.cpp)
 
 ![Две реализации пористости на среднем слое одной сетки с одинаковыми скважинами](sgs-porosity.png)
+
+### Компактная версия SGS
+
+[sgs_compact.h](../include/gaussian_surface/sgs_compact.h) содержит отдельную реализацию.
+Для 3D используйте `sgs::simulate`, для поверхности по узлам — `sgs::simulate_surface`,
+для ячеек с точками `(x, y, value, weight)` — `sgs::simulate_surface_cells`.
+Параметры, порядок значений в результате и вызов `sgs::estimate_statistics` сохранены.
+При коротком радиусе поиска в одной области используются готовые смещения.
+В остальных случаях работает KD-дерево. Можно передать [свой поиск](neighbor-search.md)
+через параметр шаблона любой из трёх функций.
+
+Для прямого подключения положите рядом `sgs_compact.h`,
+[surface_statistics.h](../include/gaussian_surface/surface_statistics.h) и
+[neighbor_search.h](../include/neighbor_search.h) из корня `include`.
+Используйте `#include "sgs_compact.h"`. Достаточно C++17 и заголовков Eigen 3.4.
+
+В проекте на CMake оставьте `#include "gaussian_surface/sgs.h"` и подключите
+`gaussian_surface::sgs`. Флаг ниже переключает все файлы, использующие эту цель, включая форму Qt.
+Выбирайте одну реализацию SGS для всего приложения и пересобирайте его при смене версии.
+
+```sh
+cmake -S . -B build-sgs-compact -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGAUSSIAN_SURFACE_USE_COMPACT_SGS=ON \
+  -DGAUSSIAN_SURFACE_BUILD_FORM=ON -DBUILD_TESTING=ON
+cmake --build build-sgs-compact
+ctest --test-dir build-sgs-compact --output-on-failure
+```
+
+При любом значении флага `sgs_tests` проверяет основную реализацию, а `sgs_compact_tests`
+запускает тот же набор проверок для компактной. Тесты формы и внешнего поиска используют выбранную версию.
 
 ### Моделирование по готовой двумерной поверхности
 
@@ -227,7 +257,7 @@ const auto coupled = sgs::simulate_surface_cells(grid, base, points, cov, opt, {
 
 На одном шаге изменения вдоль X меньше, что соответствует большей дальности. На восьми шагах вариограммы обоих направлений близки к общему порогу. Числа относятся к этому набору параметров поиска и конкретному ансамблю.
 
-Для повторения соберите `tests/sgs_tests.cpp` тем же способом, что и пример. В общей сборке проверку можно вызвать через `ctest --test-dir build -C Release -R sgs_tests --output-on-failure`, указав свой каталог сборки. Тест охватывает также точность скважинных значений, маску и домены, поворот эллипсоида, вложенные структуры, отбор соседей, повторы, веса и хвосты normal-score таблицы.
+Для повторения соберите `tests/sgs_tests.cpp` тем же способом, что и пример. В общей сборке проверку можно вызвать через `ctest --test-dir build -C Release -R "^sgs.*_tests$" --output-on-failure`, указав свой каталог сборки. Тест охватывает также точность скважинных значений, маску и домены, поворот эллипсоида, вложенные структуры, отбор соседей, повторы, веса и хвосты normal-score таблицы.
 
 **Проверка проекта и сравнение с Petrel.** Следующий порядок позволяет локализовать расхождение даже при отсутствии исходного кода используемой сборки.
 

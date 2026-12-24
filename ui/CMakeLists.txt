@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 # May be configured on its own or added to a host Widgets application.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(gaussian_surface_form LANGUAGES CXX)
+    option(GAUSSIAN_SURFACE_USE_COMPACT_SGS "Use the compact SGS implementation" OFF)
     option(GAUSSIAN_SURFACE_USE_COMPACT_GRFS "Use the compact GRFS implementation" OFF)
 endif()
 find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets)
@@ -28,6 +29,9 @@ target_compile_features(gaussian_surface_form PUBLIC cxx_std_17)
 target_link_libraries(gaussian_surface_form PUBLIC Qt${QT_VERSION_MAJOR}::Widgets Threads::Threads)
 
 # CalcSurface_OptionForm.h открывает типы SGS и GRFS потребителям формы.
+if(GAUSSIAN_SURFACE_USE_COMPACT_SGS AND NOT TARGET gaussian_surface::sgs)
+    target_compile_definitions(gaussian_surface_form PUBLIC GAUSSIAN_SURFACE_USE_COMPACT_SGS)
+endif()
 if(TARGET gaussian_surface::sgs)
     target_link_libraries(gaussian_surface_form PUBLIC gaussian_surface::sgs)
 elseif(GAUSSIAN_SURFACE_EIGEN_DIR)

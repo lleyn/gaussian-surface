@@ -2,7 +2,9 @@
 #include <gaussian_surface/neighbor_search.h>
 #include "linear_search.h"
 #include <gaussian_surface/surface_grfs.h>
-#include <gaussian_surface/sgs_clean_struct.h>
+#include <gaussian_surface/sgs.h>
+#include <gaussian_surface/sgs_clean.h>
+#include <gaussian_surface/sgs_no_comments.h>
 
 #include <iostream>
 #include <random>
@@ -10,6 +12,10 @@
 
 namespace {
 namespace grfs = surface_grfs;
+
+#ifdef GAUSSIAN_SURFACE_USE_COMPACT_SGS
+static_assert(std::is_same_v<sgs::Grid, sgs::compact::Grid>);
+#endif
 
 static_assert(std::is_same_v<gaussian_surface::spatial::KdTree<2>, neighbor_search::KdTree<2>>);
 
