@@ -13,6 +13,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
+#include <QTabWidget>
 #include <QTemporaryDir>
 
 #include <cmath>
@@ -198,20 +199,37 @@ void stochasticForm() {
         box->setValue(value);
         box->editingFinished();
     };
+    auto* tabs = control<QTabWidget>(form, "settingsTabs");
+    auto* variogram = control<QWidget>(form, "variogramTab");
+    auto* settingsTab = control<QWidget>(form, "settingsTab");
+    auto* advanced = control<QWidget>(form, "advancedTab");
+    auto* resources = control<QWidget>(form, "resourcesBox");
     auto* algorithm = control<QComboBox>(form, "algorithmCombo");
     auto* sgsModel = control<QComboBox>(form, "variogrammSelectCombo");
     auto* grfsModel = control<QComboBox>(form, "grfsModelCombo");
     auto* seed = control<QLineEdit>(form, "seedSpinBox");
     auto* neighbors = control<QLineEdit>(form, "maxNeighborsEdit");
-    check(form.isValid() && sgsModel->isVisible() && sgsModel->count() == 3 &&
-          !grfsModel->isVisible() && !seed->isEnabled(), "Wrong initial SGS controls");
+    check(tabs->count() == 3 && tabs->currentWidget() == variogram &&
+          tabs->widget(1) == settingsTab && tabs->widget(2) == advanced &&
+          tabs->tabText(2) == QStringLiteral("Продвинутые настройки"), "Unexpected simulation tabs");
+    check(form.isValid() && algorithm->isVisible() && sgsModel->isVisible() && sgsModel->count() == 3 &&
+          !grfsModel->isVisible() && !seed->isVisible() && !neighbors->isVisible(), "Wrong initial SGS controls");
+    tabs->setCurrentWidget(settingsTab);
+    check(algorithm->isVisible() && seed->isVisible() && !seed->isEnabled() &&
+          !sgsModel->isVisible() && !neighbors->isVisible(), "Unexpected common settings");
     control<QCheckBox>(form, "seedCheckBox")->click();
     seed->setText("18446744073709551615");
     seed->editingFinished();
+    tabs->setCurrentWidget(variogram);
     select(sgsModel, int(GeoOperations::CalcSurface::ModelFunction::EXPONENTIAL));
     edit("radiusInfluenceEdit", 30);
     edit("nuggetEdit", 0.25);
     edit("partialSillEdit", 3.75);
+    tabs->setCurrentWidget(advanced);
+    check(algorithm->isVisible() && neighbors->isVisible() && !resources->isVisible() &&
+          control<QWidget>(form, "krigingCombo")->isVisible() &&
+          control<QWidget>(form, "searchRadiusEdit")->isVisible() &&
+          !seed->isVisible() && !sgsModel->isVisible(), "Wrong advanced SGS controls");
     edit("searchRadiusEdit", 40);
     neighbors->setText("3");
     neighbors->editingFinished();
@@ -234,10 +252,21 @@ void stochasticForm() {
     neighbors->setText("0");
     neighbors->editingFinished();
     check(!form.isValid() && settings.maxNeighbors == 3, "Invalid neighbor count committed");
+    tabs->setCurrentWidget(settingsTab);
+    check(!form.isValid() && control<QLabel>(form, "errorLabel")->isVisible(),
+          "Changing tabs hid an invalid input");
+    tabs->setCurrentWidget(advanced);
     select(algorithm, 1);
+    check(tabs->currentWidget() == advanced && resources->isVisible() && !neighbors->isVisible() &&
+          control<QWidget>(form, "fftThreadsEdit")->isVisible() &&
+          control<QWidget>(form, "grfsKrigingCombo")->isVisible() &&
+          control<QWidget>(form, "simulationExtentFactorEdit")->isVisible(),
+          "Switching methods lost the advanced GRFS page");
+    tabs->setCurrentWidget(variogram);
     check(form.isValid() && grfsModel->isVisible() && !neighbors->isVisible() &&
-          !sgsModel->isVisible(), "Inactive SGS controls blocked GRFS");
+          !sgsModel->isVisible() && !resources->isVisible(), "Inactive SGS controls blocked GRFS");
     select(grfsModel, int(ui::OptionGaussData::GrfsModel::MATERN32));
+    tabs->setCurrentWidget(advanced);
     control<QCheckBox>(form, "meanCheckBox")->click();
     edit("meanEdit", 102);
     const surface_grfs::Grid nodes{4, 3, 0, 0, 10, 10};
@@ -287,6 +316,9 @@ void stochasticForm() {
               surface_grfs::Simulator(nodes, grfsCov, localPicks, {}, grfsOptions).generate(options.seed),
           "GRFS fractional padding did not reach simulator");
 
+    tabs->setCurrentWidget(settingsTab);
+    check(!resources->isVisible() && !grfsKriging->isVisible() && !extent->isVisible() &&
+          seed->isVisible() && seed->text() == "18446744073709551615", "Advanced GRFS controls leaked into settings");
     form.setDataRange(-100, 100);
     control<QCheckBox>(form, "minmaxCheckBox")->click();
     control<QPushButton>(form, "minmaxButton")->click();
@@ -324,10 +356,11 @@ void stochasticForm() {
     check(!restored->restoreSettings(storage) && restored->getSimulationExtentFactor() == 2.5,
           "Invalid extent was restored");
     storage.setValue("grfs/simulation_extent_factor", 2.5);
+    tabs->setCurrentWidget(advanced);
     select(grfsKriging, 0);
     select(algorithm, 0);
     check(form.isValid() && neighbors->text() == "3" && restored->getKriging() == ui::OptionGaussData::Kriging::ORDINARY &&
-          !grfsKriging->isVisible() &&
+          neighbors->isVisible() && !grfsKriging->isVisible() && !resources->isVisible() &&
           sgsModel->currentData().toInt() == int(GeoOperations::CalcSurface::ModelFunction::EXPONENTIAL),
           "Restoring settings lost the inactive SGS configuration");
     check(restored->getRadiusInfluence() == 30 && restored->getSearchRadius() == 40,
@@ -381,6 +414,7 @@ void grfsDistributionForm() {
     using Data = ui::OptionGaussData;
     ui::OptionGaussForm form;
     form.show();
+    control<QTabWidget>(form, "settingsTabs")->setCurrentWidget(control<QWidget>(form, "settingsTab"));
     const auto select = [&](const char* name, auto value) {
         auto* combo = control<QComboBox>(form, name);
         const int index = combo->findData(int(value));
@@ -404,7 +438,7 @@ void grfsDistributionForm() {
           type->currentData().toInt()==int(Data::Distribution::GAUSSIAN), "Default distribution");
     select("distributionCombo",Data::Distribution::NORMAL);
     check(normal->isVisible() && deviation->isEnabled() && !manual->isVisible() &&
-          !control<QCheckBox>(form,"meanCheckBox")->isVisible(), "Normal controls");
+          control<QCheckBox>(form,"meanCheckBox")->isHidden(), "Normal controls");
     form.model()->setSeedEnable(true);
     form.model()->setSeed(22);
     edit("radiusInfluenceEdit",1.);
@@ -483,6 +517,7 @@ void sharedDistribution() {
     using Data = ui::OptionGaussData;
     ui::OptionGaussForm form;
     form.show();
+    control<QTabWidget>(form, "settingsTabs")->setCurrentWidget(control<QWidget>(form, "settingsTab"));
     auto* data = form.model();
     auto* fit = control<QPushButton>(form, "estimateButton");
     const sgs::SurfaceCellGrid grid{4,2,0,4,0,2};
@@ -495,7 +530,7 @@ void sharedDistribution() {
     data->setRadiusInfluence(1);
     data->setSearchRadius(8);
     data->setDistribution(Data::Distribution::NORMAL);
-    check(fit->isVisible() && !control<QWidget>(form,"residualMeanEdit")->isVisible(), "SGS normal mean controls");
+    check(fit->isVisible() && control<QWidget>(form,"residualMeanEdit")->isHidden(), "SGS normal mean controls");
     fit->click();
     check(data->getNormalMean()==5 && data->getStandardDeviation()==2, "SGS estimate button");
     control<QPushButton>(form,"estimateBoundsButton")->click();
