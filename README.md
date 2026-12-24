@@ -28,7 +28,7 @@ SGS и GRFS используют [общий поиск соседей](docs/nei
 находятся в [sgs_clean_struct.h](include/gaussian_surface/sgs_clean_struct.h) и
 [grfs_clean_struct.h](include/gaussian_surface/grfs_clean_struct.h). Имена `sgs.h`,
 `surface_grfs.h`, `*_clean.h` и `*_no_comments.h` сохранены для подключения этих же реализаций.
-Для C++17 нужны заголовки Eigen 3.4 с модулем `unsupported/Eigen/SpecialFunctions`, для GRFS также `pocketfft.h` и поддержка потоков.
+Для C++17 нужны заголовки Eigen 3.4 с модулем `unsupported/Eigen/SpecialFunctions`, для GRFS также модули `Eigen/Cholesky`, `Eigen/SparseCholesky`, заголовок `pocketfft.h` и поддержка потоков.
 Цели CMake `gaussian_surface::sgs` и `gaussian_surface::grfs` передают зависимости автоматически.
 
 В этой ветке обе версии GRFS подключают [grfs_core.h](include/gaussian_surface/grfs_core.h).
@@ -353,6 +353,6 @@ Qt GUI, Qt Concurrent, HDF5, GDAL, OpenMP и внешние BLAS/LAPACK не н�
 Первая версия моделирует одну непрерывную поверхность. В ней нет разломов,
 нескольких горизонтов, выклиниваний, soft-наблюдений и подбора вариограммы.
 
-PocketFFT: BSD-3-Clause. Используемые модули Eigen Core/Cholesky/QR: MPL-2.0.
+PocketFFT распространяется по лицензии BSD-3-Clause. Используемые модули Eigen Core, Cholesky, SparseCore, OrderingMethods, SparseCholesky и QR доступны по MPL-2.0.
 Условия Qt определяются используемой поставкой Qt. При распространении
 сохраняйте уведомления и лицензии соответствующих зависимостей из их исходников.

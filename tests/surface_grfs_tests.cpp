@@ -537,6 +537,74 @@ void rounded_boundaries() {
     near((v[0] + v[1]) / 2., 5., 1.e-12, "Привязка не должна поглощать половину шага");
 }
 
+// Контрольные точки образуют один блок. На пороге смены решателя проверяем
+// саму проекцию, включая составляющую поля, которую наблюдения не определяют.
+void projection_across_threshold() {
+    const Grid grid{12, 10};
+    for (std::size_t n : {63, 64, 65, 81}) {
+        std::vector<Point> samples;
+        for (std::size_t i = 0; i < n; ++i)
+            samples.push_back({double(i % 9) + 1.25, double(i / 9) + .35, 0.});
+        const auto rows = detail::prepare_points(grid, samples, n);
+        std::vector<double> expected(grid.nx * grid.ny);
+        for (std::size_t i = 0; i < expected.size(); ++i) expected[i] = std::sin(i * .37);
+        auto field = expected;
+        std::vector<double> targets;
+        // К допустимому полю прибавляем Hᵀ v. Проекция обязана убрать ровно эту поправку.
+        for (const auto& row : rows) {
+            targets.push_back(row.evaluate(expected));
+            for (const auto& node : row)
+                field[node.index] += node.weight * std::cos(row.x + 2. * row.y);
+        }
+        detail::Projection projection;
+        projection.prepare(grid, rows, targets, std::nullopt);
+        check(projection.largest_group() == n, "Размер связной группы");
+        projection.apply(rows, targets, field);
+        for (std::size_t i = 0; i < field.size(); ++i)
+            near(field[i], expected[i], 1.e-12, "Ортогональная проекция поля");
+    }
+}
+
+void sparse_constraints() {
+    const Grid grid{9, 9};
+    std::vector<Point> samples;
+    // Заведомо допустимая поверхность. В двух углах по четыре узла на нижней границе.
+    const auto value = [](int x, int y) {
+        return ((x < 2 && y < 2) || (x >= 7 && y >= 7)) ? 0. : .45;
+    };
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            const double z = (9.*value(x, y) + 3.*value(x+1, y) + 3.*value(x, y+1) + value(x+1, y+1)) / 16.;
+            samples.push_back({x + .25, y + .25, z});
+        }
+    Options options;
+    options.search_mode = SearchMode::local;
+    options.max_neighbors = 6;
+    options.kriging = Kriging::ordinary;
+    options.distribution = Distribution::normal;
+    options.mean = .5;
+    options.minimum = 0.;
+    options.maximum = 1.;
+    const Simulator sim(grid, {1., {}}, samples, {}, options);
+    check(sim.diagnostics().largest_group == 64, "Размер разреженной группы");
+    const auto copy = sim;
+    for (int seed = 0; seed < 4; ++seed) {
+        const auto f = sim.generate(seed);
+        check(f == copy.generate(seed), "Копия модели с разреженным разложением");
+        for (double z : f) check(z >= 0. && z <= 1., "Выход за границы");
+        for (const auto& p : samples) {
+            const auto i = std::size_t(p.x) + grid.nx * std::size_t(p.y);
+            near((9.*f[i] + 3.*f[i+1] + 3.*f[i+grid.nx] + f[i+grid.nx+1]) / 16.,
+                 p.value, 1.e-9, "Интерполяция после ограничения значений");
+        }
+    }
+
+    // Два почти совпадающих уравнения внутри большой группы.
+    samples.push_back({.25 + 1.e-9, .25, 0.});
+    must_throw([&] { Simulator bad(grid, {1., {}}, samples, {}, options); },
+               "Почти зависимые строки разреженной матрицы");
+}
+
 void shared_boundary_nodes() {
     const Grid g{4, 3, 0., 0., 100., 100.};
     const Covariance cov{.2, {{Kernel::spherical, .8, 200., 200.}}};
@@ -772,6 +840,8 @@ int main() {
         distribution_binding();
         rounded_boundaries();
         shared_boundary_nodes();
+        projection_across_threshold();
+        sparse_constraints();
         optimized_embedding_and_cache();
         check_invalid();
         projected_coordinates_and_long_ranges();

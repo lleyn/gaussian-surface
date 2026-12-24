@@ -51,8 +51,9 @@ class BasicSimulator {
     void restore_values(Values& field) const {
         if (!transform_) {
             if (trend_.empty() && mean_ == 0. && plan_.scale() == 1.) return;
-            for (std::size_t i = 0; i < field.size(); ++i)
-                field[i] = field[i] * plan_.scale() + (trend_.empty() ? mean_ : trend_[i]);
+            auto values = detail::as_vector(field);
+            if (trend_.empty()) values.array() = plan_.scale() * values.array() + mean_;
+            else values = plan_.scale() * values + detail::as_vector(trend_);
             return;
         }
         for (double& value : field) {
@@ -60,8 +61,7 @@ class BasicSimulator {
             value = transform_->inverse(value);
         }
         plan_.restore_observations(points_, detrended_values_, field, *transform_);
-        if (!trend_.empty())
-            for (std::size_t i = 0; i < field.size(); ++i) field[i] += trend_[i];
+        if (!trend_.empty()) detail::as_vector(field) += detail::as_vector(trend_);
     }
 
 public:
@@ -88,8 +88,7 @@ public:
     Values generate(std::uint64_t seed, Workspace& work) const {
         auto field = plan_.generate(grid_, points_, score_targets_, seed, work);
         if (!plan_.constant()) restore_values(field);
-        else if (!trend_.empty())
-            for (std::size_t i = 0; i < field.size(); ++i) field[i] += trend_[i];
+        else if (!trend_.empty()) detail::as_vector(field) += detail::as_vector(trend_);
         detail::finalize(points_, field);
         return field;
     }

@@ -11,6 +11,8 @@
 В [ветке compact](https://github.com/lleyn/gaussian-surface/tree/compact) ядро уже встроено в автономный заголовок.
 Для обновления отдельной рабочей копии этой ветки используйте `python3 scripts/export_compact.py /путь/к/compact`.
 Скрипт копирует только заголовки проекта. Существующие Eigen, PocketFFT и лицензии остаются на месте.
+При обновлении старого комплекта Eigen нужны также `SparseCore`, `OrderingMethods` и `SparseCholesky`
+с одноимёнными каталогами в `Eigen/src`. В актуальной ветке `compact` эти модули уже есть.
 Точка входа — `surface_grfs::Simulator`. Сохраняются `estimate_statistics`, `info()`,
 `generate(seed)` и [подключение своего поиска](neighbor-search.md) через `BasicSimulator<Search>`.
 Встроенный поиск использует `neighbor_search::KdTree<2>`. Разложение Холецкого выполняет Eigen.
@@ -49,9 +51,32 @@ ctest --test-dir build-compact --output-on-failure
 Выберите одну версию для всех файлов приложения и пересоберите их вместе.
 Типы двух реализаций имеют одинаковый интерфейс, но разные внутренние имена и состав полей.
 
+## Как читать формулы в коде
+
+Вектор `x` содержит значения узлов, `z` содержит наблюдения в той же шкале.
+Одна строка `H` описывает, как получить значение в точке по одному, двум или четырём узлам.
+Вызов `Constraint::evaluate` вычисляет одну компоненту `H x`.
+Для всей поверхности принят порядок `y * nx + x`. Представление `as_grid` имеет `ny` строк и `nx` столбцов.
+`Eigen::Map` даёт доступ к памяти исходного вектора без копирования.
+
+| Этап | Формула | Где искать |
+|---|---|---|
+| Расстояние | Поворот смещения в главные оси, деление каждой координаты на свою дальность, затем квадрат нормы | `Anisotropy::normalized`, `Model::correlation` |
+| Простой кригинг | Для ковариации узлов `C` система в точках имеет матрицу `K = H C Hᵀ`. Решаем `K α = z − H x` | `KrigingSystem::solve_residuals` |
+| Обыкновенный кригинг | Решаем `K u = 1`. Из ответа вычитаем `u`, умноженный на `(sum(α) − s) / sum(u)`. Для коэффициентов невязки `s = 0`, для весов узла `s = 1` | `KrigingSystem::solve` |
+| Поправка поля | В глобальном режиме `C Hᵀ α` вычисляется по окрестностям узлов или свёрткой через FFT. При обыкновенном кригинге добавляется оценка постоянного смещения | `GlobalKriging::correct`, `Spectral::add_correction` |
+| Точная привязка | Для каждой группы решаем `(H Hᵀ) λ = z − H x` и прибавляем `Hᵀ λ` к полю | `Projection::project_block`, `GramSystem` |
+
+Точная привязка нужна после локальной поправки и при возврате из нормальной шкалы.
+Для отдельной точки поправка вычисляется по её весам. Связанные группы до 63 точек используют плотное
+разложение `LLT`, начиная с 64 точек используется разреженное `SimplicialLLT`.
+Порог относится к одной группе с общими узлами. В глобальном кригинге матрица `K` остаётся плотной.
+При достижении границ `Projection::direction` строит систему только по свободным узлам.
+После решения алгоритм проверяет все исходные наблюдения.
+
 ## Пример
 
-Для CMake подключите `gaussian_surface::grfs`. При ручном переносе положите в один каталог `surface_grfs.h`, `grfs_clean_struct.h`, `grfs_core.h`, `surface_statistics.h` и [neighbor_search.h](../include/neighbor_search.h) из корня `include`. Нужны C++17, Eigen 3.4 с `unsupported/Eigen/SpecialFunctions`, [`pocketfft.h`](grfs-clean-pocketfft.md) и поддержка потоков (в Linux с GCC или Clang укажите `-pthread`). Для примера ниже добавьте в пути поиска заголовков каталог `include`.
+Для CMake подключите `gaussian_surface::grfs`. При ручном переносе положите в один каталог `surface_grfs.h`, `grfs_clean_struct.h`, `grfs_core.h`, `surface_statistics.h` и [neighbor_search.h](../include/neighbor_search.h) из корня `include`. Нужны C++17, Eigen 3.4 с `Eigen/Cholesky`, `Eigen/SparseCholesky` и `unsupported/Eigen/SpecialFunctions`, [`pocketfft.h`](grfs-clean-pocketfft.md) и поддержка потоков (в Linux с GCC или Clang укажите `-pthread`). Для примера ниже добавьте в пути поиска заголовков каталог `include`.
 
 ```cpp
 #include "gaussian_surface/surface_grfs.h"
