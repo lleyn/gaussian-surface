@@ -1,10 +1,38 @@
 #include <gaussian_surface/ui/OptionGaussForm.h>
 
+#include <QSignalBlocker>
+#include <QValidator>
+
 #include <cmath>
 #include <limits>
 
 using namespace GeoOperations;
 using namespace CalcSurface;
+
+namespace {
+constexpr double maxPercent = 1000;
+
+class SeedValidator final : public QValidator
+{
+public:
+    using QValidator::QValidator;
+
+    State validate(QString &text, int &) const override
+    {
+        if (text.isEmpty())
+            return Intermediate;
+        if (text.size() > 20)
+            return Invalid;
+        for (const auto digit : text)
+            if (digit < QLatin1Char('0') || digit > QLatin1Char('9'))
+                return Invalid;
+
+        bool ok = false;
+        text.toULongLong(&ok);
+        return ok ? Acceptable : Invalid;
+    }
+};
+}
 
 OptionGaussData::OptionGaussData(QObject *parent)
     : OptionData(parent),
@@ -265,6 +293,9 @@ OptionGaussForm::OptionGaussForm(QWidget *parent)
 {
     setupUi(this);
 
+    seedSpinBox->setValidator(new SeedValidator(seedSpinBox));
+    connect(seedSpinBox, &QLineEdit::textEdited, this, &OptionGaussForm::validateInput);
+
     algorithmCombo->addItem(tr("SGS — последовательное гауссово моделирование"), static_cast<int>(OptionGaussData::Method::SGS));
     algorithmCombo->addItem(tr("GRFS — моделирование гауссова поля через FFT"), static_cast<int>(OptionGaussData::Method::GRFS));
 
@@ -333,6 +364,19 @@ QSharedPointer<OptionGaussData> OptionGaussForm::createOption()
     return createOption(true).staticCast<OptionGaussData>();
 }
 
+// При загрузке формы округление в поле не должно менять исходное значение.
+template<class Editor, class Value>
+void OptionGaussForm::setNumber(Editor *edit, Value value)
+{
+    const QSignalBlocker blocker(edit);
+    const auto minimum = static_cast<Value>(edit->minimum());
+    const auto maximum = static_cast<Value>(edit->maximum());
+    if ((value < minimum || value > maximum) && m_range_error.isEmpty())
+        m_range_error = tr("Поле «%1» допускает значения от %2 до %3. Получено %4.")
+                            .arg(edit->accessibleName()).arg(minimum).arg(maximum).arg(value);
+    edit->setValue(static_cast<decltype(edit->value())>(qBound(minimum, value, maximum)));
+}
+
 void OptionGaussForm::updateWidget()
 {
     setEnabled(!m_options.isNull());
@@ -342,50 +386,63 @@ void OptionGaussForm::updateWidget()
         return;
     }
 
+    m_range_error.clear();
     algorithmCombo->setCurrentIndex(algorithmCombo->findData(static_cast<int>(m_options->getMethod())));
     variogrammSelectCombo->setCurrentIndex(variogrammSelectCombo->findData(static_cast<int>(m_options->getModelFunction())));
     grfsModelCombo->setCurrentIndex(grfsModelCombo->findData(static_cast<int>(m_options->getGrfsModel())));
-    radiusInfluenceEdit->setValue(m_options->getRadiusInfluence());
-    partialSillEdit->setValue(m_options->getPartialSill());
-    nuggetEdit->setValue(m_options->getNugget());
+    setNumber(radiusInfluenceEdit, m_options->getRadiusInfluence());
+    setNumber(partialSillEdit, m_options->getPartialSill());
+    setNumber(nuggetEdit, m_options->getNugget());
 
     minmaxCheckBox->setChecked(m_options->getMinMax());
-    minSpinBox->setValue(m_options->getMinMax_Min());
-    maxSpinBox->setValue(m_options->getMinMax_Max());
+    setNumber(minSpinBox, m_options->getMinMax_Min());
+    setNumber(maxSpinBox, m_options->getMinMax_Max());
 
     seedCheckBox->setChecked(m_options->getSeedEnable());
     seedSpinBox->setText(QString::number(m_options->getSeed()));
 
     krigingCombo->setCurrentIndex(krigingCombo->findData(static_cast<int>(m_options->getKriging())));
-    residualMeanEdit->setValue(m_options->getResidualMean());
-    searchRadiusEdit->setValue(m_options->getSearchRadius());
-    maxNeighborsEdit->setText(QString::number(m_options->getMaxNeighbors()));
+    setNumber(residualMeanEdit, m_options->getResidualMean());
+    setNumber(searchRadiusEdit, m_options->getSearchRadius());
+    setNumber(maxNeighborsEdit, m_options->getMaxNeighbors());
 
     grfsKrigingCombo->setCurrentIndex(grfsKrigingCombo->findData(static_cast<int>(m_options->getGrfsKriging())));
     searchModeCombo->setCurrentIndex(searchModeCombo->findData(static_cast<int>(m_options->getSearchMode())));
-    grfsMaxNeighborsEdit->setText(QString::number(m_options->getGrfsMaxNeighbors()));
+    setNumber(grfsMaxNeighborsEdit, m_options->getGrfsMaxNeighbors());
     approximateSearchCheckBox->setChecked(m_options->getApproximateSearch());
-    simulationExtentFactorEdit->setValue(m_options->getSimulationExtentFactor());
+    setNumber(simulationExtentFactorEdit, m_options->getSimulationExtentFactor());
 
     const bool local = m_options->getSearchMode() == OptionGaussData::SearchMode::LOCAL;
     grfsMaxNeighborsLabel->setEnabled(local);
     grfsMaxNeighborsEdit->setEnabled(local);
     approximateSearchCheckBox->setEnabled(local);
-    searchHint->setText(local ? tr("Для каждого узла выбираются ближайшие точки по расстоянию в XY.")
-                              : tr("Все контрольные точки участвуют в одной системе кригинга."));
 
     meanCheckBox->setChecked(m_options->getMeanEnable());
-    meanEdit->setValue(m_options->getMean());
-    fftThreadsEdit->setText(QString::number(m_options->getFftThreads()));
-    maxEmbeddingNodesEdit->setText(QString::number(m_options->getMaxEmbeddingNodes()));
-    maxControlPointsEdit->setText(QString::number(m_options->getMaxControlPoints()));
+    setNumber(meanEdit, m_options->getMean());
+    setNumber(fftThreadsEdit, m_options->getFftThreads());
+    setNumber(maxEmbeddingNodesEdit, m_options->getMaxEmbeddingNodes());
+    setNumber(maxControlPointsEdit, m_options->getMaxControlPoints());
 
     setMethodEnabled(m_options->getMethod());
     updateDistribution();
     setMinMaxEnabled(m_options->getMinMax());
     setSeedEnabled(m_options->getSeedEnable());
     meanEdit->setEnabled(m_options->getMeanEnable());
-    showError(m_options->validationError());
+    validateInput();
+}
+
+void OptionGaussForm::validateInput()
+{
+    if (m_options.isNull())
+        return;
+
+    if (m_options->getSeedEnable() && !seedSpinBox->hasAcceptableInput())
+    {
+        showError(tr("Зерно должно быть целым числом от 0 до 18446744073709551615."));
+        return;
+    }
+    const QString error = m_options->validationError();
+    showError(error.isEmpty() ? m_range_error : error);
 }
 
 void OptionGaussForm::setMethodEnabled(OptionGaussData::Method method)
@@ -417,8 +474,8 @@ void OptionGaussForm::updateDistribution()
     estimateButton->setVisible(normal && hasStatistics);
     normalMeanEdit->setEnabled(!estimate);
     standardDeviationEdit->setEnabled(!estimate);
-    normalMeanEdit->setValue(estimate && hasStatistics ? m_data_mean : m_options->getNormalMean());
-    standardDeviationEdit->setValue(estimate && hasStatistics ? m_data_deviation : m_options->getStandardDeviation());
+    setNumber(normalMeanEdit, estimate && hasStatistics ? m_data_mean : m_options->getNormalMean());
+    setNumber(standardDeviationEdit, estimate && hasStatistics ? m_data_deviation : m_options->getStandardDeviation());
     normalPanel->setVisible(normal && (!estimate || hasStatistics));
 
     boundsPanel->setVisible(!gaussian);
@@ -427,21 +484,19 @@ void OptionGaussForm::updateDistribution()
     maximumModeCombo->setCurrentIndex(maximumModeCombo->findData(static_cast<int>(m_options->getMaximumMode())));
     setBoundEdit(distributionMinimumEdit, m_options->getMinimumMode(), m_options->getDistributionMinimum());
     setBoundEdit(distributionMaximumEdit, m_options->getMaximumMode(), m_options->getDistributionMaximum());
-
-    if (gaussian)
-        distributionHint->setText(tr("Разброс задают наггет и частичная дисперсия."));
-    else if (normal)
-        distributionHint->setText(tr("Границы усекают распределение. С базовой картой они задаются для отклонений от неё."));
-    else
-        distributionHint->setText(tr("Авто — границы исходных значений. С базовой картой используются отклонения от неё."));
 }
 
 void OptionGaussForm::setBoundEdit(QDoubleSpinBox *edit, OptionGaussData::BoundMode mode, qreal value)
 {
     const bool automatic = mode == OptionGaussData::BoundMode::AUTOMATIC;
+    const bool relative = mode == OptionGaussData::BoundMode::RELATIVE;
+    const QSignalBlocker blocker(edit);
     edit->setEnabled(!automatic);
+    edit->setDecimals(relative ? 2 : minSpinBox->decimals());
+    edit->setRange(relative ? 0 : minSpinBox->minimum(), relative ? maxPercent : minSpinBox->maximum());
+    edit->setSuffix(relative ? tr(" %") : QString());
     edit->setSpecialValueText(automatic ? tr("—") : QString());
-    edit->setValue(automatic ? edit->minimum() : value);
+    setNumber(edit, automatic ? edit->minimum() : value);
 }
 
 void OptionGaussForm::setDistributionStatistics(qreal mean, qreal deviation)
@@ -461,7 +516,7 @@ void OptionGaussForm::setDistributionStatistics(qreal mean, qreal deviation, qre
     m_data_mean = mean;
     m_data_deviation = deviation;
     if (!m_options.isNull())
-        updateDistribution();
+        updateWidget();
 }
 
 void OptionGaussForm::setMinMaxEnabled(bool enable)
@@ -517,22 +572,22 @@ void OptionGaussForm::on_grfsModelCombo_activated(int index)
         m_options->setGrfsModel(static_cast<OptionGaussData::GrfsModel>(grfsModelCombo->itemData(index).toInt()));
 }
 
-void OptionGaussForm::on_radiusInfluenceEdit_editingFinished()
+void OptionGaussForm::on_radiusInfluenceEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setRadiusInfluence(radiusInfluenceEdit->value());
+        m_options->setRadiusInfluence(value);
 }
 
-void OptionGaussForm::on_partialSillEdit_editingFinished()
+void OptionGaussForm::on_partialSillEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setPartialSill(partialSillEdit->value());
+        m_options->setPartialSill(value);
 }
 
-void OptionGaussForm::on_nuggetEdit_editingFinished()
+void OptionGaussForm::on_nuggetEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setNugget(nuggetEdit->value());
+        m_options->setNugget(value);
 }
 
 // MinMax settings
@@ -543,16 +598,16 @@ void OptionGaussForm::on_minmaxCheckBox_clicked(bool check)
         m_options->setMinMax(check);
 }
 
-void OptionGaussForm::on_minSpinBox_editingFinished()
+void OptionGaussForm::on_minSpinBox_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setMinMax_Min(minSpinBox->value());
+        m_options->setMinMax_Min(value);
 }
 
-void OptionGaussForm::on_maxSpinBox_editingFinished()
+void OptionGaussForm::on_maxSpinBox_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setMinMax_Max(maxSpinBox->value());
+        m_options->setMinMax_Max(value);
 }
 
 void OptionGaussForm::on_minmaxButton_clicked()
@@ -574,17 +629,10 @@ void OptionGaussForm::on_seedCheckBox_clicked(bool check)
 
 void OptionGaussForm::on_seedSpinBox_editingFinished()
 {
-    if (m_options.isNull())
-        return;
-
-    bool ok = false;
-    const quint64 value = seedSpinBox->text().trimmed().toULongLong(&ok);
-    if (!ok)
-    {
-        showError(tr("Проверьте поле «%1».").arg(seedSpinBox->accessibleName()));
-        return;
-    }
-    m_options->setSeed(value);
+    if (!m_options.isNull() && seedSpinBox->hasAcceptableInput())
+        m_options->setSeed(seedSpinBox->text().toULongLong());
+    else
+        validateInput();
 }
 
 // SGS settings
@@ -595,31 +643,22 @@ void OptionGaussForm::on_krigingCombo_activated(int index)
         m_options->setKriging(static_cast<OptionGaussData::Kriging>(krigingCombo->itemData(index).toInt()));
 }
 
-void OptionGaussForm::on_residualMeanEdit_editingFinished()
+void OptionGaussForm::on_residualMeanEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setResidualMean(residualMeanEdit->value());
+        m_options->setResidualMean(value);
 }
 
-void OptionGaussForm::on_searchRadiusEdit_editingFinished()
+void OptionGaussForm::on_searchRadiusEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setSearchRadius(searchRadiusEdit->value());
+        m_options->setSearchRadius(value);
 }
 
-void OptionGaussForm::on_maxNeighborsEdit_editingFinished()
+void OptionGaussForm::on_maxNeighborsEdit_valueChanged(int value)
 {
-    if (m_options.isNull())
-        return;
-
-    bool ok = false;
-    const quint64 value = maxNeighborsEdit->text().trimmed().toULongLong(&ok);
-    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
-    {
-        showError(tr("Проверьте поле «%1».").arg(maxNeighborsEdit->accessibleName()));
-        return;
-    }
-    m_options->setMaxNeighbors(value);
+    if (!m_options.isNull())
+        m_options->setMaxNeighbors(value);
 }
 
 // GRFS settings
@@ -636,19 +675,10 @@ void OptionGaussForm::on_searchModeCombo_activated(int index)
         m_options->setSearchMode(static_cast<OptionGaussData::SearchMode>(searchModeCombo->itemData(index).toInt()));
 }
 
-void OptionGaussForm::on_grfsMaxNeighborsEdit_editingFinished()
+void OptionGaussForm::on_grfsMaxNeighborsEdit_valueChanged(int value)
 {
-    if (m_options.isNull())
-        return;
-
-    bool ok = false;
-    const quint64 value = grfsMaxNeighborsEdit->text().trimmed().toULongLong(&ok);
-    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
-    {
-        showError(tr("Укажите положительное количество соседей GRFS."));
-        return;
-    }
-    m_options->setGrfsMaxNeighbors(value);
+    if (!m_options.isNull())
+        m_options->setGrfsMaxNeighbors(value);
 }
 
 void OptionGaussForm::on_approximateSearchCheckBox_clicked(bool check)
@@ -657,10 +687,10 @@ void OptionGaussForm::on_approximateSearchCheckBox_clicked(bool check)
         m_options->setApproximateSearch(check);
 }
 
-void OptionGaussForm::on_simulationExtentFactorEdit_editingFinished()
+void OptionGaussForm::on_simulationExtentFactorEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setSimulationExtentFactor(simulationExtentFactorEdit->value());
+        m_options->setSimulationExtentFactor(value);
 }
 
 // Shared SGS and GRFS settings
@@ -677,40 +707,52 @@ void OptionGaussForm::on_estimateNormalCheckBox_clicked(bool check)
         m_options->setEstimateNormal(check);
 }
 
-void OptionGaussForm::on_normalMeanEdit_editingFinished()
+void OptionGaussForm::on_normalMeanEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setNormalMean(normalMeanEdit->value());
+        m_options->setNormalMean(value);
 }
 
-void OptionGaussForm::on_standardDeviationEdit_editingFinished()
+void OptionGaussForm::on_standardDeviationEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setStandardDeviation(standardDeviationEdit->value());
+        m_options->setStandardDeviation(value);
 }
 
 void OptionGaussForm::on_minimumModeCombo_activated(int index)
 {
-    if (!m_options.isNull() && index >= 0)
-        m_options->setMinimumMode(static_cast<OptionGaussData::BoundMode>(minimumModeCombo->itemData(index).toInt()));
+    if (m_options.isNull() || index < 0)
+        return;
+
+    const auto mode = static_cast<OptionGaussData::BoundMode>(minimumModeCombo->itemData(index).toInt());
+    const auto value = m_options->getDistributionMinimum();
+    if (mode == OptionGaussData::BoundMode::RELATIVE && (value < 0 || value > maxPercent))
+        m_options->setDistributionMinimum(0);
+    m_options->setMinimumMode(mode);
 }
 
 void OptionGaussForm::on_maximumModeCombo_activated(int index)
 {
-    if (!m_options.isNull() && index >= 0)
-        m_options->setMaximumMode(static_cast<OptionGaussData::BoundMode>(maximumModeCombo->itemData(index).toInt()));
+    if (m_options.isNull() || index < 0)
+        return;
+
+    const auto mode = static_cast<OptionGaussData::BoundMode>(maximumModeCombo->itemData(index).toInt());
+    const auto value = m_options->getDistributionMaximum();
+    if (mode == OptionGaussData::BoundMode::RELATIVE && (value < 0 || value > maxPercent))
+        m_options->setDistributionMaximum(0);
+    m_options->setMaximumMode(mode);
 }
 
-void OptionGaussForm::on_distributionMinimumEdit_editingFinished()
+void OptionGaussForm::on_distributionMinimumEdit_valueChanged(double value)
 {
     if (!m_options.isNull() && distributionMinimumEdit->isEnabled())
-        m_options->setDistributionMinimum(distributionMinimumEdit->value());
+        m_options->setDistributionMinimum(value);
 }
 
-void OptionGaussForm::on_distributionMaximumEdit_editingFinished()
+void OptionGaussForm::on_distributionMaximumEdit_valueChanged(double value)
 {
     if (!m_options.isNull() && distributionMaximumEdit->isEnabled())
-        m_options->setDistributionMaximum(distributionMaximumEdit->value());
+        m_options->setDistributionMaximum(value);
 }
 
 void OptionGaussForm::on_estimateButton_clicked()
@@ -740,53 +782,26 @@ void OptionGaussForm::on_meanCheckBox_clicked(bool check)
         m_options->setMeanEnable(check);
 }
 
-void OptionGaussForm::on_meanEdit_editingFinished()
+void OptionGaussForm::on_meanEdit_valueChanged(double value)
 {
     if (!m_options.isNull())
-        m_options->setMean(meanEdit->value());
+        m_options->setMean(value);
 }
 
-void OptionGaussForm::on_fftThreadsEdit_editingFinished()
+void OptionGaussForm::on_fftThreadsEdit_valueChanged(int value)
 {
-    if (m_options.isNull())
-        return;
-
-    bool ok = false;
-    const quint64 value = fftThreadsEdit->text().trimmed().toULongLong(&ok);
-    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
-    {
-        showError(tr("Проверьте поле «%1».").arg(fftThreadsEdit->accessibleName()));
-        return;
-    }
-    m_options->setFftThreads(value);
+    if (!m_options.isNull())
+        m_options->setFftThreads(value);
 }
 
-void OptionGaussForm::on_maxEmbeddingNodesEdit_editingFinished()
+void OptionGaussForm::on_maxEmbeddingNodesEdit_valueChanged(int value)
 {
-    if (m_options.isNull())
-        return;
-
-    bool ok = false;
-    const quint64 value = maxEmbeddingNodesEdit->text().trimmed().toULongLong(&ok);
-    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
-    {
-        showError(tr("Проверьте поле «%1».").arg(maxEmbeddingNodesEdit->accessibleName()));
-        return;
-    }
-    m_options->setMaxEmbeddingNodes(value);
+    if (!m_options.isNull())
+        m_options->setMaxEmbeddingNodes(value);
 }
 
-void OptionGaussForm::on_maxControlPointsEdit_editingFinished()
+void OptionGaussForm::on_maxControlPointsEdit_valueChanged(int value)
 {
-    if (m_options.isNull())
-        return;
-
-    bool ok = false;
-    const quint64 value = maxControlPointsEdit->text().trimmed().toULongLong(&ok);
-    if (!ok || !value || value > (std::numeric_limits<std::size_t>::max)())
-    {
-        showError(tr("Проверьте поле «%1».").arg(maxControlPointsEdit->accessibleName()));
-        return;
-    }
-    m_options->setMaxControlPoints(value);
+    if (!m_options.isNull())
+        m_options->setMaxControlPoints(value);
 }

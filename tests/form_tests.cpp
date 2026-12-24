@@ -185,6 +185,62 @@ void simulateFromDialog() {
     }
 }
 
+void stochasticEditors() {
+    ui::OptionGaussForm form;
+    auto* data = form.model();
+    for (auto* widget : form.findChildren<QWidget*>())
+        check(widget->toolTip().isEmpty() && !widget->objectName().endsWith("Hint"), "Unexpected hint");
+
+    const auto count = [&](const char* name, int maximum) {
+        auto* box = control<QSpinBox>(form, name);
+        check(box->minimum() == 1 && box->maximum() == maximum && !box->keyboardTracking(),
+              "Incorrect integer range");
+        return box;
+    };
+    count("maxNeighborsEdit", 256);
+    count("grfsMaxNeighborsEdit", 256);
+    count("fftThreadsEdit", 256)->setValue(4);
+    count("maxEmbeddingNodesEdit", 1 << 30)->setValue(1 << 28);
+    count("maxControlPointsEdit", 1000000)->setValue(5000);
+    check(data->settings().fftThreads == 4 && data->settings().maxEmbeddingNodes == (1 << 28) &&
+          data->settings().maxControlPoints == 5000, "GRFS limits did not reach settings");
+
+    for (const char* name : {"radiusInfluenceEdit", "searchRadiusEdit"}) {
+        auto* radius = control<QDoubleSpinBox>(form, name);
+        radius->setValue(0);
+        check(radius->value() == .001 && radius->maximum() == 10000000 && form.isValid(),
+              "Invalid radius accepted");
+    }
+    for (const char* name : {"nuggetEdit", "partialSillEdit", "standardDeviationEdit"})
+        check(control<QDoubleSpinBox>(form, name)->minimum() == 0, "Expected a non-negative parameter");
+    auto* factor = control<QDoubleSpinBox>(form, "simulationExtentFactorEdit");
+    check(factor->minimum() == 0 && factor->maximum() == 16 && factor->singleStep() == .25, "FFT factor");
+    data->setNormalMean(-1.23456789);
+    control<QDoubleSpinBox>(form, "normalMeanEdit")->editingFinished();
+    check(data->getNormalMean() == -1.23456789, "Displaying a rounded mean changed the model");
+
+    data->setSeedEnable(true);
+    auto* seed = control<QLineEdit>(form, "seedSpinBox");
+    const auto saved = data->getSeed();
+    seed->selectAll();
+    seed->insert("18446744073709551616");
+    check(seed->text() == QString::number(saved), "Seed overflow changed the input");
+    seed->selectAll();
+    seed->backspace();
+    check(!form.isValid(), "Empty seed did not block the form");
+    seed->insert("7");
+    check(form.isValid(), "Correcting the seed did not clear the error");
+    for (auto text : {"", "-1", "1.5", "1e2", "18446744073709551616", "100000000000000000000"}) {
+        seed->setText(text);
+        seed->editingFinished();
+        check(!seed->hasAcceptableInput() && !form.isValid() && data->getSeed() == saved,
+              "Invalid seed accepted");
+    }
+    seed->setText("0");
+    seed->editingFinished();
+    check(form.isValid() && data->getSeed() == 0, "Zero seed rejected");
+}
+
 void stochasticForm() {
     ui::OptionGaussForm form;
     form.show();
@@ -208,7 +264,7 @@ void stochasticForm() {
     auto* sgsModel = control<QComboBox>(form, "variogrammSelectCombo");
     auto* grfsModel = control<QComboBox>(form, "grfsModelCombo");
     auto* seed = control<QLineEdit>(form, "seedSpinBox");
-    auto* neighbors = control<QLineEdit>(form, "maxNeighborsEdit");
+    auto* neighbors = control<QSpinBox>(form, "maxNeighborsEdit");
     check(tabs->count() == 3 && tabs->currentWidget() == variogram &&
           tabs->widget(1) == settingsTab && tabs->widget(2) == advanced &&
           tabs->tabText(2) == QStringLiteral("Продвинутые настройки"), "Unexpected simulation tabs");
@@ -231,8 +287,7 @@ void stochasticForm() {
           control<QWidget>(form, "searchRadiusEdit")->isVisible() &&
           !seed->isVisible() && !sgsModel->isVisible(), "Wrong advanced SGS controls");
     edit("searchRadiusEdit", 40);
-    neighbors->setText("3");
-    neighbors->editingFinished();
+    neighbors->setValue(3);
     select(control<QComboBox>(form, "krigingCombo"), 1);
     check(form.isValid(), "Valid SGS settings rejected");
 
@@ -249,13 +304,19 @@ void stochasticForm() {
     check(settings.generateSgs(grid, base, points) ==
           sgs::simulate_surface_cells(grid, base, points, covariance, options),
           "SGS did not receive the selected parameters");
-    neighbors->setText("0");
-    neighbors->editingFinished();
-    check(!form.isValid() && settings.maxNeighbors == 3, "Invalid neighbor count committed");
+    neighbors->setValue(0);
+    check(neighbors->value() == 1 && settings.maxNeighbors == 1, "SGS allowed zero neighbors");
+    neighbors->setValue(3);
+    form.model()->setMaxNeighbors(std::numeric_limits<quint64>::max());
+    check(!form.isValid() && neighbors->value() == neighbors->maximum() &&
+          form.model()->getMaxNeighbors() == std::numeric_limits<quint64>::max(),
+          "Oversized external count was silently truncated");
     tabs->setCurrentWidget(settingsTab);
     check(!form.isValid() && control<QLabel>(form, "errorLabel")->isVisible(),
           "Changing tabs hid an invalid input");
     tabs->setCurrentWidget(advanced);
+    neighbors->setValue(3);
+    check(form.isValid() && settings.maxNeighbors == 3, "Correcting count did not clear the error");
     select(algorithm, 1);
     check(tabs->currentWidget() == advanced && resources->isVisible() && !neighbors->isVisible() &&
           control<QWidget>(form, "fftThreadsEdit")->isVisible() &&
@@ -280,20 +341,17 @@ void stochasticForm() {
 
     auto* grfsKriging = control<QComboBox>(form, "grfsKrigingCombo");
     auto* search = control<QComboBox>(form, "searchModeCombo");
-    auto* grfsNeighbors = control<QLineEdit>(form, "grfsMaxNeighborsEdit");
+    auto* grfsNeighbors = control<QSpinBox>(form, "grfsMaxNeighborsEdit");
     auto* approx = control<QCheckBox>(form, "approximateSearchCheckBox");
     auto* extent = control<QDoubleSpinBox>(form, "simulationExtentFactorEdit");
     check(grfsKriging->currentData().toInt() == 0 && search->currentData().toInt() == 0 &&
-          grfsNeighbors->text() == "12" && !grfsNeighbors->isEnabled() &&
+          grfsNeighbors->value() == 12 && !grfsNeighbors->isEnabled() &&
           !approx->isEnabled() && extent->value() == 1, "Invalid GRFS defaults");
     select(grfsKriging, 1);
     select(search, 1);
     check(grfsNeighbors->isEnabled() && approx->isEnabled(), "Local search options disabled");
-    grfsNeighbors->setText("0");
-    grfsNeighbors->editingFinished();
-    check(!form.isValid() && settings.grfsMaxNeighbors == 12, "Invalid local limit committed");
-    grfsNeighbors->setText("1");
-    grfsNeighbors->editingFinished();
+    grfsNeighbors->setValue(0);
+    check(grfsNeighbors->value() == 1 && settings.grfsMaxNeighbors == 1, "GRFS allowed zero neighbors");
     approx->click();
     edit("simulationExtentFactorEdit", 0);
     grfsOptions.kriging = surface_grfs::Kriging::ordinary;
@@ -309,7 +367,7 @@ void stochasticForm() {
     select(search, 0);
     check(!grfsNeighbors->isEnabled() && !approx->isEnabled(), "Global search controls");
     select(search, 1);
-    check(approx->isChecked() && grfsNeighbors->text() == "1", "Lost local settings");
+    check(approx->isChecked() && grfsNeighbors->value() == 1, "Lost local settings");
     edit("simulationExtentFactorEdit", 2.5);
     grfsOptions.simulation_extent_factor = 2.5;
     check(settings.generateGrfs(nodes, localPicks) ==
@@ -350,7 +408,7 @@ void stochasticForm() {
           seed->text() == "18446744073709551615" && seed->isEnabled(),
           "Restoring GRFS settings lost model or seed");
     check(grfsKriging->currentData().toInt() == 1 && search->currentData().toInt() == 1 &&
-          grfsNeighbors->text() == "1" && approx->isChecked() && extent->value() == 2.5,
+          grfsNeighbors->value() == 1 && approx->isChecked() && extent->value() == 2.5,
           "Restoring GRFS search and FFT settings");
     storage.setValue("grfs/simulation_extent_factor", -1.0);
     check(!restored->restoreSettings(storage) && restored->getSimulationExtentFactor() == 2.5,
@@ -359,7 +417,7 @@ void stochasticForm() {
     tabs->setCurrentWidget(advanced);
     select(grfsKriging, 0);
     select(algorithm, 0);
-    check(form.isValid() && neighbors->text() == "3" && restored->getKriging() == ui::OptionGaussData::Kriging::ORDINARY &&
+    check(form.isValid() && neighbors->value() == 3 && restored->getKriging() == ui::OptionGaussData::Kriging::ORDINARY &&
           neighbors->isVisible() && !grfsKriging->isVisible() && !resources->isVisible() &&
           sgsModel->currentData().toInt() == int(GeoOperations::CalcSurface::ModelFunction::EXPONENTIAL),
           "Restoring settings lost the inactive SGS configuration");
@@ -378,7 +436,7 @@ void stochasticForm() {
     external.searchAzimuth = 65;
     restored->setSettings(external);
     check(grfsKriging->currentData().toInt() == 1 && !approx->isChecked() &&
-          search->currentData().toInt() == 0 && grfsNeighbors->text() == "7" && extent->value() == 1.25,
+          search->currentData().toInt() == 0 && grfsNeighbors->value() == 7 && extent->value() == 1.25,
           "External GRFS settings did not populate controls");
     edit("radiusInfluenceEdit", 50);
     edit("searchRadiusEdit", 80);
@@ -445,6 +503,11 @@ void grfsDistributionForm() {
     edit("normalMeanEdit",100.);
     edit("standardDeviationEdit",5.);
     select("minimumModeCombo",Data::BoundMode::ABSOLUTE);
+    edit("distributionMinimumEdit",-3300.);
+    select("minimumModeCombo",Data::BoundMode::RELATIVE);
+    check(form.isValid() && form.model()->getDistributionMinimum() == 0,
+          "Negative elevation was used as a percentage");
+    select("minimumModeCombo",Data::BoundMode::ABSOLUTE);
     edit("distributionMinimumEdit",90.);
     select("maximumModeCombo",Data::BoundMode::ABSOLUTE);
     edit("distributionMaximumEdit",89.);
@@ -482,7 +545,11 @@ void grfsDistributionForm() {
     auto* upper = control<QDoubleSpinBox>(form, "distributionMaximumEdit");
     check(!upper->isEnabled() && upper->text() == QStringLiteral("—"), "Auto displayed manual value");
     select("maximumModeCombo",Data::BoundMode::RELATIVE);
-    check(upper->value()==25., "Lost saved relative bound");
+    check(upper->value() == 25. && upper->minimum() == 0 && upper->maximum() == 1000 &&
+          upper->suffix().contains('%'), "Lost saved relative bound or percent limits");
+    select("maximumModeCombo",Data::BoundMode::ABSOLUTE);
+    check(upper->minimum() < 0 && upper->suffix().isEmpty(), "Absolute bounds cannot be negative");
+    select("maximumModeCombo",Data::BoundMode::RELATIVE);
     o.distribution = Distribution::empirical;
     o.maximum = 25.;
     o.maximum_relative = true;
@@ -698,6 +765,7 @@ int main(int argc, char** argv) {
         cancelAndValidate();
         modes();
         simulateFromDialog();
+        stochasticEditors();
         stochasticForm();
         grfsDistributionForm();
         sharedDistribution();

@@ -211,46 +211,49 @@ namespace GeoOperations { namespace CalcSurface
         void on_algorithmCombo_activated(int index);
         void on_variogrammSelectCombo_activated(int index);
         void on_grfsModelCombo_activated(int index);
-        void on_radiusInfluenceEdit_editingFinished();
-        void on_partialSillEdit_editingFinished();
-        void on_nuggetEdit_editingFinished();
+        void on_radiusInfluenceEdit_valueChanged(double value);
+        void on_partialSillEdit_valueChanged(double value);
+        void on_nuggetEdit_valueChanged(double value);
 
         void on_minmaxCheckBox_clicked(bool check);
-        void on_minSpinBox_editingFinished();
-        void on_maxSpinBox_editingFinished();
+        void on_minSpinBox_valueChanged(double value);
+        void on_maxSpinBox_valueChanged(double value);
         void on_minmaxButton_clicked();
 
         void on_seedCheckBox_clicked(bool check);
         void on_seedSpinBox_editingFinished();
 
         void on_krigingCombo_activated(int index);
-        void on_residualMeanEdit_editingFinished();
-        void on_searchRadiusEdit_editingFinished();
-        void on_maxNeighborsEdit_editingFinished();
+        void on_residualMeanEdit_valueChanged(double value);
+        void on_searchRadiusEdit_valueChanged(double value);
+        void on_maxNeighborsEdit_valueChanged(int value);
 
         void on_grfsKrigingCombo_activated(int index);
         void on_searchModeCombo_activated(int index);
-        void on_grfsMaxNeighborsEdit_editingFinished();
+        void on_grfsMaxNeighborsEdit_valueChanged(int value);
         void on_approximateSearchCheckBox_clicked(bool check);
-        void on_simulationExtentFactorEdit_editingFinished();
+        void on_simulationExtentFactorEdit_valueChanged(double value);
 
         void on_distributionCombo_activated(int index);
         void on_estimateNormalCheckBox_clicked(bool check);
-        void on_normalMeanEdit_editingFinished();
-        void on_standardDeviationEdit_editingFinished();
+        void on_normalMeanEdit_valueChanged(double value);
+        void on_standardDeviationEdit_valueChanged(double value);
         void on_minimumModeCombo_activated(int index);
         void on_maximumModeCombo_activated(int index);
-        void on_distributionMinimumEdit_editingFinished();
-        void on_distributionMaximumEdit_editingFinished();
+        void on_distributionMinimumEdit_valueChanged(double value);
+        void on_distributionMaximumEdit_valueChanged(double value);
         void on_estimateButton_clicked();
         void on_estimateBoundsButton_clicked();
         void on_meanCheckBox_clicked(bool check);
-        void on_meanEdit_editingFinished();
-        void on_fftThreadsEdit_editingFinished();
-        void on_maxEmbeddingNodesEdit_editingFinished();
-        void on_maxControlPointsEdit_editingFinished();
+        void on_meanEdit_valueChanged(double value);
+        void on_fftThreadsEdit_valueChanged(int value);
+        void on_maxEmbeddingNodesEdit_valueChanged(int value);
+        void on_maxControlPointsEdit_valueChanged(int value);
 
     private:
+        template<class Editor, class Value>
+        void setNumber(Editor *edit, Value value);
+        QString m_range_error;
         void updateDistribution();
         void setBoundEdit(QDoubleSpinBox *edit, OptionGaussData::BoundMode mode, qreal value);
         OptionGaussData::Method m_statistics_method = OptionGaussData::Method::SGS;
@@ -264,6 +267,7 @@ namespace GeoOperations { namespace CalcSurface
         void setMinMaxEnabled(bool enable);
         void setSeedEnabled(bool enable);
         void setMethodEnabled(OptionGaussData::Method method);
+        void validateInput();
         void showError(const QString &message);
 
         bool m_valid = false;
