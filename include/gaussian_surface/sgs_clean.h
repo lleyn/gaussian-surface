@@ -36,13 +36,13 @@ template<class Options>
 inline void validate(const Options& options) {
     require(options.distribution == Distribution::gaussian ||
             options.distribution == Distribution::normal || options.distribution == Distribution::empirical,
-            "Distribution: invalid distribution");
+            "Неверно задан тип распределения");
     require(options.distribution != Distribution::gaussian || (!options.minimum && !options.maximum),
-            "Distribution: distribution bounds require normal or empirical mode");
+            "Границы можно задать только для нормального или эмпирического распределения");
 }
 
 inline Statistics statistics(const std::vector<double>& data) {
-    require(!data.empty(), "Distribution: estimating a distribution requires control points");
+    require(!data.empty(), "Для оценки распределения нужны контрольные точки");
     const auto ends = std::minmax_element(data.begin(), data.end());
     long double sum = 0;
     for (double z : data)
@@ -52,12 +52,12 @@ inline Statistics statistics(const std::vector<double>& data) {
     for (double z : data)
         norm = std::hypot(norm, z - mean);
     const double sd = static_cast<double>(norm / std::sqrt(static_cast<long double>(data.size())));
-    require(std::isfinite(mean) && std::isfinite(sd), "Distribution: statistics overflow");
+    require(std::isfinite(mean) && std::isfinite(sd), "Переполнение при расчёте среднего или стандартного отклонения");
     return {static_cast<double>(mean), sd, *ends.first, *ends.second};
 }
 
 inline double correlation(const std::vector<double>& x, const std::vector<double>& y) {
-    require(x.size() == y.size() && x.size() >= 2, "Correlation requires at least two paired observations");
+    require(x.size() == y.size() && x.size() >= 2, "Для расчёта корреляции нужны хотя бы две пары наблюдений");
     long double mx = 0., my = 0.;
     for (std::size_t i = 0; i < x.size(); ++i) {
         mx += static_cast<long double>(x[i]) - x.front();
@@ -73,9 +73,9 @@ inline double correlation(const std::vector<double>& x, const std::vector<double
         yy += dy*dy;
         xy += dx*dy;
     }
-    require(xx > 0. && yy > 0., "Correlation requires variation in both paired variables");
+    require(xx > 0. && yy > 0., "Для расчёта корреляции значения каждой из двух переменных должны различаться");
     const double rho = static_cast<double>(xy / (std::sqrt(xx) * std::sqrt(yy)));
-    require(std::isfinite(rho), "Correlation overflow");
+    require(std::isfinite(rho), "Переполнение при расчёте корреляции");
     return std::clamp(rho, -1., 1.);
 }
 
@@ -115,20 +115,20 @@ public:
         if (empirical || relative || opt.estimate_normal) stats = statistics(data);
         const auto bound = [&](double value, bool percent, bool low) {
             if (percent) {
-                require(value >= 0., "Distribution: relative expansion must be nonnegative");
+                require(value >= 0., "Процент расширения диапазона не может быть отрицательным");
                 const double margin = (stats.maximum - stats.minimum) * (value / 100.);
                 value = low ? stats.minimum - margin : stats.maximum + margin;
             }
-            require(std::isfinite(value), "Distribution: invalid distribution bound");
+            require(std::isfinite(value), "Неверно задана граница распределения");
             return value;
         };
         if (opt.minimum) lower = bound(*opt.minimum, opt.minimum_relative, true);
         else if (empirical) lower = stats.minimum;
         if (opt.maximum) upper = bound(*opt.maximum, opt.maximum_relative, false);
         else if (empirical) upper = stats.maximum;
-        require(lower <= upper, "Distribution: reversed distribution bounds");
+        require(lower <= upper, "Нижняя граница распределения выше верхней");
         for (double z : data)
-            require(z >= lower && z <= upper, "Distribution: observation outside distribution bounds");
+            require(z >= lower && z <= upper, "Значение наблюдения выходит за границы распределения");
 
         if (empirical) {
             std::sort(data.begin(), data.end());
@@ -144,27 +144,27 @@ public:
 
         mean_ = opt.estimate_normal ? stats.mean : std::optional<double>(opt.mean).value_or(0.);
         sd_ = opt.estimate_normal ? stats.standard_deviation : opt.standard_deviation;
-        require(std::isfinite(sd_) && sd_ >= 0., "Distribution: invalid standard deviation");
+        require(std::isfinite(sd_) && sd_ >= 0., "Неверно задано стандартное отклонение");
         if (sd_ == 0.) {
-            require(mean_ >= lower && mean_ <= upper, "Distribution: constant mean outside bounds");
+            require(mean_ >= lower && mean_ <= upper, "При нулевом разбросе среднее выходит за заданные границы");
             for (double z : data)
-                require(z == mean_, "Distribution: zero deviation conflicts with controls");
+                require(z == mean_, "При нулевом стандартном отклонении значения контрольных точек должны совпадать со средним");
             return;
         }
         truncated_ = opt.minimum || opt.maximum;
         if (!truncated_) return;
-        require(lower < upper, "Distribution: truncated normal requires a nonempty interval");
+        require(lower < upper, "Для усечённого нормального распределения нижняя граница должна быть меньше верхней");
         reflected_ = lower > mean_;
         const double a = (lower-mean_)/sd_, b = (upper-mean_)/sd_;
         cdf_start_ = cdf(reflected_ ? -b : a);
         mass_ = cdf(reflected_ ? -a : b) - cdf_start_;
-        require(mass_ > 0., "Distribution: unresolved truncated normal probability");
+        require(mass_ > 0., "Не хватает точности для расчёта вероятности в заданном интервале нормального распределения");
     }
 
     double forward(double z) const {
         if (!values_.empty()) {
             const auto it = std::lower_bound(values_.begin(), values_.end(), z);
-            require(it != values_.end() && *it == z, "Distribution: empirical score requires a sample value");
+            require(it != values_.end() && *it == z, "Для эмпирического преобразования нужно значение из выборки");
             return quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
         }
         if (sd_ == 0.) return 0.;
@@ -210,7 +210,7 @@ inline bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && 
 
 inline std::size_t product(std::size_t a, std::size_t b) {
     if (a && b > (std::numeric_limits<std::size_t>::max)() / a)
-        throw std::length_error("SGS size exceeds size_t");
+        throw std::length_error("SGS: Размер превышает предел типа size_t");
     return a * b;
 }
 }
@@ -221,7 +221,7 @@ struct Grid {
     Vec3 spacing{1, 1, 1};
 
     std::size_t size() const {
-        detail::require(nx && ny && nz, "SGS grid dimensions must be positive");
+        detail::require(nx && ny && nz, "SGS: Размеры сетки должны быть положительными");
         return detail::product(detail::product(nx, ny), nz);
     }
 
@@ -229,17 +229,17 @@ struct Grid {
         (void)size();
         detail::require(detail::finite(origin) && detail::finite(spacing) && spacing.x > 0 &&
                             spacing.y > 0 && spacing.z > 0,
-                        "SGS grid needs finite origin and positive finite spacing");
+                        "SGS: Координаты начала сетки должны быть конечными, а шаги по осям — конечными и положительными");
         auto check_axis = [](std::size_t count, double first, double step) {
             const double extent = double(count - 1) * step;
             const double last = std::fma(double(count - 1), step, first);
-            detail::require(std::isfinite(extent) && std::isfinite(last), "SGS grid coordinates overflow");
+            detail::require(std::isfinite(extent) && std::isfinite(last), "SGS: Переполнение при расчёте координат сетки");
             if (count == 1)
                 return;
             const double magnitude = (std::max)(std::fabs(first), std::fabs(last));
             const double resolution = magnitude - std::nextafter(magnitude, 0.0);
             detail::require(last > first && step >= resolution && double(count - 1) < 0x1p52,
-                            "SGS grid spacing is unresolved at this coordinate magnitude");
+                            "SGS: При таких координатах шаг сетки слишком мал, чтобы различить соседние узлы");
         };
         check_axis(nx, origin.x, spacing.x);
         check_axis(ny, origin.y, spacing.y);
@@ -249,7 +249,7 @@ struct Grid {
     std::size_t index(std::size_t i, std::size_t j, std::size_t k) const {
         (void)size();
         if (i >= nx || j >= ny || k >= nz)
-            throw std::out_of_range("SGS grid index");
+            throw std::out_of_range("SGS: Индекс узла выходит за пределы сетки");
         return linear_index(i, j, k);
     }
 
@@ -261,7 +261,7 @@ struct Grid {
             if (coordinate - i >= 0.5)
                 ++i;
             if (!(i >= 0 && i < double(count)))
-                throw std::out_of_range("SGS point outside grid");
+                throw std::out_of_range("SGS: Точка находится за пределами сетки");
             return static_cast<std::size_t>(i);
         };
         return linear_index(cell(point.x, origin.x, spacing.x, nx),
@@ -344,7 +344,7 @@ public:
     explicit Frame(const Ellipsoid &e) : ranges_(to_eigen(e.ranges)) {
         require(ranges_.allFinite() && ranges_.minCoeff() > 0 &&
                     std::isfinite(e.azimuth_deg) && std::isfinite(e.dip_deg) && std::isfinite(e.roll_deg),
-                "SGS invalid ellipsoid ranges or angles");
+                "SGS: Неверно заданы полуоси или углы поворота эллипсоида");
         auto radians = [](double deg) { return std::remainder(deg, 360.0) * 0.01745329251994329577; };
         const double az = radians(e.azimuth_deg), dip = radians(e.dip_deg), roll = radians(e.roll_deg);
         const double sa = std::sin(az), ca = std::cos(az), sd = std::sin(dip), cd = std::cos(dip);
@@ -376,16 +376,16 @@ public:
     double sill;
 
     explicit Model(const Covariance &model) : sill(model.nugget) {
-        require(std::isfinite(sill) && sill >= 0, "SGS invalid nugget");
+        require(std::isfinite(sill) && sill >= 0, "SGS: Неверно задан эффект самородка");
         for (const Structure &s : model.structures) {
-            require(std::isfinite(s.partial_sill) && s.partial_sill >= 0, "SGS invalid partial sill");
+            require(std::isfinite(s.partial_sill) && s.partial_sill >= 0, "SGS: Неверно задан вклад структуры в дисперсию");
             require(s.kernel == Kernel::spherical || s.kernel == Kernel::gaussian ||
                         s.kernel == Kernel::exponential,
-                    "SGS unknown kernel");
+                    "SGS: Неизвестный тип ядра ковариации");
             terms_.push_back({s.kernel, s.partial_sill, Frame(s.geometry)});
             sill += s.partial_sill;
         }
-        require(std::isfinite(sill) && sill > 0, "SGS total sill must be positive and finite");
+        require(std::isfinite(sill) && sill > 0, "SGS: Суммарная дисперсия должна быть конечной и положительной");
         for (auto &term : terms_)
             term.fraction /= sill;
 
@@ -401,7 +401,7 @@ public:
         for (const auto &term : terms_) {
             const double r2 = squared_length(term.frame.normalize(lag));
             if (std::isnan(r2))
-                throw std::overflow_error("SGS covariance coordinate overflow");
+                throw std::overflow_error("SGS: Переполнение при преобразовании координат для расчёта ковариации");
             double rho;
             if (term.kernel == Kernel::gaussian)
                 rho = std::exp(-log20 * r2);
@@ -423,7 +423,7 @@ public:
 inline double Covariance::sill() const { return detail::Model(*this).sill; }
 
 inline double Covariance::value(Vec3 lag) const {
-    detail::require(detail::finite(lag), "SGS covariance lag must be finite");
+    detail::require(detail::finite(lag), "SGS: Смещение для расчёта ковариации должно быть конечным");
     const detail::Model prepared(*this);
     return prepared.sill * prepared.correlation(detail::to_eigen(lag));
 }
@@ -435,7 +435,7 @@ class NormalScores {
 
     static double lower_quantile(double p) {
         if (!(p > 0))
-            throw std::range_error("SGS normal-score probability underflow");
+            throw std::range_error("SGS: Вероятность слишком мала для преобразования к нормальному распределению");
         if (p >= 0.5)
             return 0;
         double lo = -40, hi = 0;
@@ -450,9 +450,9 @@ class NormalScores {
     }
 
     static double interpolate(double x, const std::vector<double> &from, const std::vector<double> &to) {
-        detail::require(std::isfinite(x), "SGS transform input must be finite");
+        detail::require(std::isfinite(x), "SGS: Для преобразования требуется конечное число");
         if (from.empty())
-            throw std::logic_error("SGS empty normal-score table");
+            throw std::logic_error("SGS: Таблица преобразования к нормальному распределению пуста");
         if (x <= from.front())
             return to.front();
         if (x >= from.back())
@@ -469,13 +469,13 @@ class NormalScores {
 public:
     static NormalScores fit(const std::vector<double> &values, const std::vector<double> &weights = {}) {
         detail::require(weights.empty() || values.size() == weights.size(),
-                        "SGS normal-score fit needs values and matching optional weights");
+                        "SGS: Для преобразования нужна непустая выборка. Если заданы веса, их число должно совпадать с числом значений");
         std::vector<std::pair<double, double>> rows;
         double max_weight = 0;
         for (std::size_t i = 0; i < values.size(); ++i) {
             const double w = weights.empty() ? 1 : weights[i];
             detail::require(std::isfinite(values[i]) && std::isfinite(w) && w >= 0,
-                            "SGS nonfinite value or invalid normal-score weight");
+                            "SGS: Значение выборки не является конечным числом или неверно задан его вес");
             if (w > 0) {
                 rows.emplace_back(values[i], w);
                 max_weight = (std::max)(max_weight, w);
@@ -491,7 +491,7 @@ public:
             }
             mass.back() += static_cast<long double>(row.second) / max_weight;
         }
-        detail::require(mass.size() >= 2, "SGS normal-score fit needs two distinct positive-weight values");
+        detail::require(mass.size() >= 2, "SGS: Для преобразования нужны хотя бы два разных значения с положительными весами");
         std::vector<long double> upper(mass.size());
         long double total = 0;
         for (std::size_t i = mass.size(); i-- > 0;) {
@@ -505,7 +505,7 @@ public:
             const double q = lower_quantile(static_cast<double>((std::min)(lower, upper[i]) / total));
             const double score = lower <= upper[i] ? q : -q;
             if (i && score <= table.scores_.back())
-                throw std::range_error("SGS normal-score weights exceed numeric resolution");
+                throw std::range_error("SGS: Точности вычислений недостаточно для учёта заданных весов при преобразовании");
             table.scores_.push_back(score);
         }
         return table;
@@ -699,7 +699,7 @@ public:
                 continue;
             const Vector lag = coordinates(grid, cell).cast<double>().cwiseProduct(to_eigen(grid.spacing));
             const Vector position = frame.normalize(lag);
-            require(position.allFinite(), "SGS grid exceeds search-coordinate range");
+            require(position.allFinite(), "SGS: Размер сетки превышает допустимый диапазон координат поиска");
             if (scan)
                 positions_[cell] = position;
             else
@@ -794,7 +794,7 @@ class KrigingWorkspace {
             constexpr auto max_entries = (std::min)(std::size_t((std::numeric_limits<Eigen::Index>::max)()),
                                                      (std::numeric_limits<std::size_t>::max)() / sizeof(double));
             if (count > max_entries / count)
-                throw std::length_error("SGS kriging matrix too large");
+                throw std::length_error("SGS: Матрица кригинга слишком велика");
             const auto capacity = static_cast<Eigen::Index>(count);
             matrix_.resize(capacity, capacity);
             rhs_.resize(capacity, 3);
@@ -833,7 +833,7 @@ public:
         auto rhs = rhs_.topLeftCorner(n, ordinary ? 3 : 2);
         Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> chol(K);
         if (chol.info() != Eigen::Success)
-            throw std::runtime_error("SGS covariance matrix not numerically positive definite");
+            throw std::runtime_error("SGS: С учётом точности вычислений матрица ковариации не является положительно определённой");
         for (Eigen::Index j = 0; j < rhs.cols(); ++j) {
             auto column = rhs.col(j);
             chol.matrixL().solveInPlace(column);
@@ -846,16 +846,16 @@ public:
             const double delta = 1 - target.dot(ones);
             const double norm = ones.squaredNorm();
             if (!(norm > 0 && std::isfinite(norm)))
-                throw std::runtime_error("SGS unstable ordinary kriging");
+                throw std::runtime_error("SGS: Расчёт обычного кригинга численно неустойчив");
             mean += (delta / norm) * ones.dot(residual);
             variance += (delta / norm) * delta;
         }
         const double tolerance = 64 * std::numeric_limits<double>::epsilon() * double(n) * (1 + squared);
         if (!std::isfinite(variance) || variance < -tolerance)
-            throw std::runtime_error("SGS invalid conditional variance; inspect covariance conditioning");
+            throw std::runtime_error("SGS: Недопустимая условная дисперсия. Проверьте обусловленность матрицы ковариации");
         variance = (std::max)(0.0, variance) * model_.sill;
         if (!std::isfinite(mean) || !std::isfinite(variance))
-            throw std::overflow_error("SGS conditional moments overflow");
+            throw std::overflow_error("SGS: Переполнение при расчёте условного среднего или дисперсии");
         return {mean, variance};
     }
 };
@@ -868,11 +868,11 @@ public:
     Colocated(const Options &options, double sill, const std::vector<double> &secondary,
               const std::vector<double> &known, const std::vector<int> &regions)
         : rho_(options.correlation_coefficient), mean_(options.mean), scale_(std::sqrt(sill)) {
-        require(secondary.size() == known.size(), "SGS secondary grid size mismatch");
+        require(secondary.size() == known.size(), "SGS: Размер дополнительной сетки не совпадает с размером основной");
         std::vector<double> active, primary_pairs, secondary_pairs;
         for (std::size_t i = 0; i < secondary.size(); ++i) {
             if (!regions.empty() && regions[i] < 0) continue;
-            require(std::isfinite(secondary[i]), "SGS secondary value is not finite");
+            require(std::isfinite(secondary[i]), "SGS: Значение дополнительной переменной должно быть конечным числом");
             active.push_back(secondary[i]);
             if (options.estimate_correlation && std::isfinite(known[i])) {
                 primary_pairs.push_back(known[i]);
@@ -880,11 +880,11 @@ public:
             }
         }
         secondary_ = gaussian_surface::marginal::statistics(active);
-        require(secondary_.standard_deviation > 0, "SGS constant secondary grid");
+        require(secondary_.standard_deviation > 0, "SGS: Все значения дополнительной сетки одинаковы");
         if (options.estimate_correlation)
             rho_ = gaussian_surface::marginal::correlation(primary_pairs, secondary_pairs);
         else
-            require(std::abs(rho_) <= 1., "SGS correlation outside [-1,1]");
+            require(std::abs(rho_) <= 1., "SGS: Коэффициент корреляции должен быть в диапазоне от −1 до 1");
     }
 
     Conditional condition(Conditional prior, double secondary) const {
@@ -905,26 +905,26 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
                                          const std::vector<int> &regions, const NormalScores *transform,
                                          const std::vector<double> *base, const std::vector<double> &secondary) {
     const std::size_t count = grid.nx * grid.ny * grid.nz;
-    require(!base || base->size() == count, "SGS base surface size mismatch");
-    require(regions.empty() || regions.size() == count, "SGS region array size mismatch");
+    require(!base || base->size() == count, "SGS: Размер базовой поверхности не совпадает с размером сетки");
+    require(regions.empty() || regions.size() == count, "SGS: Размер массива областей не совпадает с размером сетки");
     require(std::isfinite(options.mean) && options.max_neighbors > 0 &&
                 (options.kriging == Kriging::simple || options.kriging == Kriging::ordinary),
-            "SGS invalid mean, kriging type or neighbor cap");
+            "SGS: Неверно заданы среднее значение, тип кригинга или максимальное число соседей");
     gaussian_surface::marginal::validate(options);
     const bool use_scores = options.distribution != Distribution::gaussian;
-    require(!transform || !use_scores, "SGS choose either a custom table or a distribution");
+    require(!transform || !use_scores, "SGS: Выберите что-то одно — таблицу преобразования или распределение");
     Model model(covariance);
     auto region = [&regions](std::size_t cell) { return regions.empty() ? 0 : regions[cell]; };
     std::vector<double> values(count, std::numeric_limits<double>::quiet_NaN());
 
     for (const CellData &datum : hard) {
         require(datum.cell < count && region(datum.cell) >= 0,
-                "SGS hard cell is invalid or inactive");
+                "SGS: Ячейка с заданным значением не существует или неактивна");
         require(std::isfinite(datum.value) && (!transform || transform->contains(datum.value)),
-                "SGS hard value must be finite and within transform support");
+                "SGS: Заданное значение должно быть конечным и попадать в диапазон преобразования");
         double &existing = values[datum.cell];
         require(std::isnan(existing) || existing == datum.value,
-                "SGS conflicting values in one cell");
+                "SGS: В одной ячейке заданы разные значения");
         existing = datum.value;
     }
 
@@ -938,7 +938,7 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
             continue;
         double &value = values[cell];
         if (base)
-            require(std::isfinite((*base)[cell]), "SGS active base elevation must be finite");
+            require(std::isfinite((*base)[cell]), "SGS: Значение базовой поверхности в активной ячейке должно быть конечным числом");
         if (std::isnan(value)) {
             path.push_back(cell);
             continue;
@@ -947,8 +947,8 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
             value -= (*base)[cell];
             if (!std::isfinite(value)) {
                 if (use_scores)
-                    throw std::invalid_argument("SGS nonfinite distribution sample");
-                throw std::overflow_error("SGS hard elevation residual overflow");
+                    throw std::invalid_argument("SGS: Выборка для оценки распределения содержит бесконечное или неопределённое значение");
+                throw std::overflow_error("SGS: Переполнение при вычитании базовой отметки из заданного значения");
             }
         }
         if (use_scores)
@@ -964,7 +964,7 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
             if (std::isnan(value))
                 continue;
             value = scores->forward(value);
-            require(std::isfinite(value), "SGS normal score overflow");
+            require(std::isfinite(value), "SGS: Переполнение при преобразовании к нормальному распределению");
         }
         model.sill = 1.;
         options.mean = 0.;
@@ -988,7 +988,7 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
             moments = colocated->condition(moments, secondary[cell]);
         values[cell] = moments.mean + std::sqrt(moments.variance) * normal(rng);
         if (!std::isfinite(values[cell]))
-            throw std::overflow_error("SGS simulated value overflow");
+            throw std::overflow_error("SGS: Переполнение при расчёте моделируемого значения");
         search.mark(cell);
     }
 
@@ -1001,7 +1001,7 @@ inline std::vector<double> simulate_field(const Grid &grid, const Covariance &co
             if (base)
                 values[cell] += (*base)[cell];
             if (!std::isfinite(values[cell]))
-                throw std::overflow_error("SGS back-transform overflow");
+                throw std::overflow_error("SGS: Переполнение при обратном преобразовании значений");
         }
         for (const CellData &datum : hard)
             values[datum.cell] = datum.value;
@@ -1052,7 +1052,7 @@ struct SurfaceCells {
 };
 
 inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid &grid, const std::vector<SurfacePoint> &points) {
-    require(grid.nx && grid.ny, "SGS surface cell counts must be positive");
+    require(grid.nx && grid.ny, "SGS: Число ячеек поверхности по каждой оси должно быть положительным");
     const double dx = (grid.maxx - grid.minx) / double(grid.nx);
     const double dy = (grid.maxy - grid.miny) / double(grid.ny);
     const Grid layer{grid.nx, grid.ny, 1, {grid.minx + dx / 2, grid.miny + dy / 2, 0}, {dx, dy, 1}};
@@ -1061,7 +1061,7 @@ inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid &grid, const std
     auto cell_index = [](double coordinate, double minimum, double maximum, double step,
                          std::size_t count) {
         if (!(coordinate >= minimum && coordinate <= maximum))
-            throw std::out_of_range("SGS surface point outside grid");
+            throw std::out_of_range("SGS: Точка поверхности находится за пределами сетки");
         std::size_t first = 0, last = count;
         while (last - first > 1) {
             const std::size_t middle = first + (last - first) / 2;
@@ -1095,7 +1095,7 @@ inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid &grid, const std
     std::map<std::size_t, WeightedMean> cells;
     for (const SurfacePoint &point : points) {
         require(std::isfinite(point.value) && std::isfinite(point.weight) && point.weight >= 0,
-                "SGS surface point needs a finite elevation and nonnegative finite weight");
+                "SGS: Отметка точки должна быть конечным числом, а вес — конечным и неотрицательным");
         const auto ix = cell_index(point.x, grid.minx, grid.maxx, dx, grid.nx);
         const auto iy = cell_index(point.y, grid.miny, grid.maxy, dy, grid.ny);
         if (point.weight > 0)
@@ -1113,14 +1113,14 @@ inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid &grid, const std
 inline Statistics estimate_statistics(const SurfaceCellGrid &grid, const std::vector<double> &base,
                                       const std::vector<SurfacePoint> &points, const std::vector<int> &regions = {}) {
     const auto cells = detail::prepare_surface_cells(grid, points);
-    detail::require(base.size() == grid.nx * grid.ny, "SGS base surface size mismatch");
-    detail::require(regions.empty() || regions.size() == base.size(), "SGS region array size mismatch");
+    detail::require(base.size() == grid.nx * grid.ny, "SGS: Размер базовой поверхности не совпадает с размером сетки");
+    detail::require(regions.empty() || regions.size() == base.size(), "SGS: Размер массива областей не совпадает с размером сетки");
     std::vector<double> samples;
     samples.reserve(cells.hard.size());
     for (const auto &datum : cells.hard) {
-        detail::require(regions.empty() || regions[datum.cell] >= 0, "SGS inactive control cell");
+        detail::require(regions.empty() || regions[datum.cell] >= 0, "SGS: Контрольная точка попала в неактивную ячейку");
         const double value = datum.value - base[datum.cell];
-        detail::require(std::isfinite(value), "SGS nonfinite distribution sample");
+        detail::require(std::isfinite(value), "SGS: Выборка для оценки распределения содержит бесконечное или неопределённое значение");
         samples.push_back(value);
     }
     return gaussian_surface::marginal::statistics(samples);

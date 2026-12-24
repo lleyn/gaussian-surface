@@ -36,13 +36,13 @@ template<class Options>
 inline void validate(const Options& options) {
     require(options.distribution == Distribution::gaussian ||
             options.distribution == Distribution::normal || options.distribution == Distribution::empirical,
-            "Distribution: invalid distribution");
+            "Неверно задан тип распределения");
     require(options.distribution != Distribution::gaussian || (!options.minimum && !options.maximum),
-            "Distribution: distribution bounds require normal or empirical mode");
+            "Границы можно задать только для нормального или эмпирического распределения");
 }
 
 inline Statistics statistics(const std::vector<double>& data) {
-    require(!data.empty(), "Distribution: estimating a distribution requires control points");
+    require(!data.empty(), "Для оценки распределения нужны контрольные точки");
     const auto ends = std::minmax_element(data.begin(), data.end());
     long double sum = 0;
     for (double z : data)
@@ -52,12 +52,12 @@ inline Statistics statistics(const std::vector<double>& data) {
     for (double z : data)
         norm = std::hypot(norm, z - mean);
     const double sd = static_cast<double>(norm / std::sqrt(static_cast<long double>(data.size())));
-    require(std::isfinite(mean) && std::isfinite(sd), "Distribution: statistics overflow");
+    require(std::isfinite(mean) && std::isfinite(sd), "Переполнение при расчёте среднего или стандартного отклонения");
     return {static_cast<double>(mean), sd, *ends.first, *ends.second};
 }
 
 inline double correlation(const std::vector<double>& x, const std::vector<double>& y) {
-    require(x.size() == y.size() && x.size() >= 2, "Correlation requires at least two paired observations");
+    require(x.size() == y.size() && x.size() >= 2, "Для расчёта корреляции нужны хотя бы две пары наблюдений");
     long double mx = 0., my = 0.;
     for (std::size_t i = 0; i < x.size(); ++i) {
         mx += static_cast<long double>(x[i]) - x.front();
@@ -73,9 +73,9 @@ inline double correlation(const std::vector<double>& x, const std::vector<double
         yy += dy*dy;
         xy += dx*dy;
     }
-    require(xx > 0. && yy > 0., "Correlation requires variation in both paired variables");
+    require(xx > 0. && yy > 0., "Для расчёта корреляции значения каждой из двух переменных должны различаться");
     const double rho = static_cast<double>(xy / (std::sqrt(xx) * std::sqrt(yy)));
-    require(std::isfinite(rho), "Correlation overflow");
+    require(std::isfinite(rho), "Переполнение при расчёте корреляции");
     return std::clamp(rho, -1., 1.);
 }
 
@@ -115,20 +115,20 @@ public:
         if (empirical || relative || opt.estimate_normal) stats = statistics(data);
         const auto bound = [&](double value, bool percent, bool low) {
             if (percent) {
-                require(value >= 0., "Distribution: relative expansion must be nonnegative");
+                require(value >= 0., "Процент расширения диапазона не может быть отрицательным");
                 const double margin = (stats.maximum - stats.minimum) * (value / 100.);
                 value = low ? stats.minimum - margin : stats.maximum + margin;
             }
-            require(std::isfinite(value), "Distribution: invalid distribution bound");
+            require(std::isfinite(value), "Неверно задана граница распределения");
             return value;
         };
         if (opt.minimum) lower = bound(*opt.minimum, opt.minimum_relative, true);
         else if (empirical) lower = stats.minimum;
         if (opt.maximum) upper = bound(*opt.maximum, opt.maximum_relative, false);
         else if (empirical) upper = stats.maximum;
-        require(lower <= upper, "Distribution: reversed distribution bounds");
+        require(lower <= upper, "Нижняя граница распределения выше верхней");
         for (double z : data)
-            require(z >= lower && z <= upper, "Distribution: observation outside distribution bounds");
+            require(z >= lower && z <= upper, "Значение наблюдения выходит за границы распределения");
 
         if (empirical) {
             std::sort(data.begin(), data.end());
@@ -144,27 +144,27 @@ public:
 
         mean_ = opt.estimate_normal ? stats.mean : std::optional<double>(opt.mean).value_or(0.);
         sd_ = opt.estimate_normal ? stats.standard_deviation : opt.standard_deviation;
-        require(std::isfinite(sd_) && sd_ >= 0., "Distribution: invalid standard deviation");
+        require(std::isfinite(sd_) && sd_ >= 0., "Неверно задано стандартное отклонение");
         if (sd_ == 0.) {
-            require(mean_ >= lower && mean_ <= upper, "Distribution: constant mean outside bounds");
+            require(mean_ >= lower && mean_ <= upper, "При нулевом разбросе среднее выходит за заданные границы");
             for (double z : data)
-                require(z == mean_, "Distribution: zero deviation conflicts with controls");
+                require(z == mean_, "При нулевом стандартном отклонении значения контрольных точек должны совпадать со средним");
             return;
         }
         truncated_ = opt.minimum || opt.maximum;
         if (!truncated_) return;
-        require(lower < upper, "Distribution: truncated normal requires a nonempty interval");
+        require(lower < upper, "Для усечённого нормального распределения нижняя граница должна быть меньше верхней");
         reflected_ = lower > mean_;
         const double a = (lower-mean_)/sd_, b = (upper-mean_)/sd_;
         cdf_start_ = cdf(reflected_ ? -b : a);
         mass_ = cdf(reflected_ ? -a : b) - cdf_start_;
-        require(mass_ > 0., "Distribution: unresolved truncated normal probability");
+        require(mass_ > 0., "Не хватает точности для расчёта вероятности в заданном интервале нормального распределения");
     }
 
     double forward(double z) const {
         if (!values_.empty()) {
             const auto it = std::lower_bound(values_.begin(), values_.end(), z);
-            require(it != values_.end() && *it == z, "Distribution: empirical score requires a sample value");
+            require(it != values_.end() && *it == z, "Для эмпирического преобразования нужно значение из выборки");
             return quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
         }
         if (sd_ == 0.) return 0.;
@@ -267,33 +267,33 @@ using gaussian_surface::marginal::require;
 
 inline Grid validate_grid(Grid grid, const Options& options) {
     require(options.fft_threads > 0 && options.max_embedding_nodes > 0,
-            "GRFS FFT thread count and embedding limit must be positive");
+            "GRFS: Число потоков БПФ и лимит узлов расширенной сетки должны быть положительными");
     gaussian_surface::marginal::validate(options);
-    require(!options.mean || std::isfinite(*options.mean), "GRFS invalid mean");
+    require(!options.mean || std::isfinite(*options.mean), "GRFS: Неверно задано среднее значение");
     require(options.kriging == Kriging::simple || options.kriging == Kriging::ordinary,
-            "GRFS invalid kriging type");
+            "GRFS: Неверно задан тип кригинга");
     require(options.search_mode == SearchMode::global || options.search_mode == SearchMode::local,
-            "GRFS invalid search mode");
-    require(options.max_neighbors > 0, "GRFS max_neighbors must be positive");
+            "GRFS: Неверно задан режим поиска");
+    require(options.max_neighbors > 0, "GRFS: Максимальное число соседей (max_neighbors) должно быть положительным");
     require(std::isfinite(options.simulation_extent_factor) && options.simulation_extent_factor >= 0,
-            "GRFS simulation_extent_factor must be finite and nonnegative");
+            "GRFS: Коэффициент расширения сетки (simulation_extent_factor) должен быть конечным и неотрицательным");
     auto check_axis = [](std::size_t n, double first, double step) {
         require(n > 0 && n < static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)()) / 4 &&
-                static_cast<double>(n - 1) < 0x1p52, "GRFS invalid grid dimensions");
-        require(std::isfinite(first) && std::isfinite(step) && step > 0, "GRFS invalid grid geometry");
+                static_cast<double>(n - 1) < 0x1p52, "GRFS: Неверно заданы размеры сетки");
+        require(std::isfinite(first) && std::isfinite(step) && step > 0, "GRFS: Неверно задана геометрия сетки");
         const double extent = static_cast<double>(n - 1) * step;
         const double last = std::fma(static_cast<double>(n - 1), step, first);
-        require(std::isfinite(extent) && std::isfinite(last), "GRFS grid extent overflow");
+        require(std::isfinite(extent) && std::isfinite(last), "GRFS: Переполнение при расчёте границ сетки");
         if (n > 1) {
             const double magnitude = (std::max)(std::abs(first), std::abs(last));
             require(last > first && step >= magnitude - std::nextafter(magnitude, 0.),
-                    "GRFS adjacent nodes are unresolved in world coordinates");
+                    "GRFS: Точности координат недостаточно, чтобы различить соседние узлы сетки");
         }
     };
     check_axis(grid.nx, grid.x0, grid.dx);
     check_axis(grid.ny, grid.y0, grid.dy);
     if (grid.nx > options.max_embedding_nodes / grid.ny)
-        throw std::length_error("GRFS grid exceeds embedding limit");
+        throw std::length_error("GRFS: Число узлов исходной сетки превышает лимит для расширенной сетки");
     return grid;
 }
 
@@ -316,14 +316,14 @@ class Model {
 public:
     Model(const Grid& grid, const Covariance& covariance)
         : dx_(grid.dx), dy_(grid.dy), sill_(covariance.nugget) {
-        require(std::isfinite(sill_) && sill_ >= 0, "GRFS invalid nugget");
+        require(std::isfinite(sill_) && sill_ >= 0, "GRFS: Неверно задан эффект самородка");
         for (const auto& s : covariance.structures) {
             require(std::isfinite(s.partial_sill) && s.partial_sill >= 0 &&
                     std::isfinite(s.major_range) && s.major_range > 0 &&
                     std::isfinite(s.minor_range) && s.minor_range > 0 &&
-                    std::isfinite(s.azimuth_deg), "GRFS invalid covariance structure");
+                    std::isfinite(s.azimuth_deg), "GRFS: Неверно заданы параметры структуры ковариации");
             require(s.kernel == Kernel::spherical || s.kernel == Kernel::exponential ||
-                    s.kernel == Kernel::gaussian || s.kernel == Kernel::matern32, "GRFS unknown kernel");
+                    s.kernel == Kernel::gaussian || s.kernel == Kernel::matern32, "GRFS: Неизвестный тип ядра ковариации");
             if (s.partial_sill == 0) continue;
             const double angle = std::remainder(s.azimuth_deg, 360.) * 0.01745329251994329577;
             const double sine = std::sin(angle), cosine = std::cos(angle);
@@ -335,7 +335,7 @@ public:
                 std::hypot(s.major_range * cosine, s.minor_range * sine), dy_));
             if (s.kernel != Kernel::spherical) compact_ = false;
         }
-        require(std::isfinite(sill_) && sill_ > 0, "GRFS total sill must be finite and positive");
+        require(std::isfinite(sill_) && sill_ > 0, "GRFS: Суммарная дисперсия должна быть конечной и положительной");
         for (auto& t : terms_)
             t.spec.partial_sill /= sill_;
     }
@@ -352,13 +352,13 @@ public:
         if (hx == 0 && hy == 0) return 1.;
         const double x = static_cast<double>(hx) * dx_, y = static_cast<double>(hy) * dy_;
         if (!std::isfinite(x) || !std::isfinite(y))
-            throw std::overflow_error("GRFS embedding lag overflow");
+            throw std::overflow_error("GRFS: Переполнение при расчёте смещения на расширенной сетке");
         double result = 0.;
         for (const auto& t : terms_) {
             const double a = (t.sine * x + t.cosine * y) / t.spec.major_range;
             const double b = (t.cosine * x - t.sine * y) / t.spec.minor_range;
             const double r2 = a*a + b*b;
-            if (std::isnan(r2)) throw std::overflow_error("GRFS rotated lag overflow");
+            if (std::isnan(r2)) throw std::overflow_error("GRFS: Переполнение при повороте вектора смещения");
             constexpr double log20 = 2.9957322735539909934;
             double rho;
             switch (t.spec.kernel) {
@@ -375,7 +375,7 @@ public:
                     rho = std::isfinite(v) ? (1.+v) * std::exp(-v) : 0.;
                     break;
                 }
-                default: throw std::logic_error("GRFS unknown kernel");
+                default: throw std::logic_error("GRFS: Неизвестный тип ядра ковариации");
             }
             result += t.spec.partial_sill * rho;
         }
@@ -408,7 +408,7 @@ struct AxisLocation {
 
 inline AxisLocation locate(double value, double first, double step, std::size_t n) {
     const double last = std::fma(static_cast<double>(n - 1), step, first);
-    require(value >= first && value <= last, "GRFS point outside grid");
+    require(value >= first && value <= last, "GRFS: Точка находится за пределами сетки");
     if (value == last) return {n-1, n-1, 0};
     const double pos = (value - first) / step;
     const auto nearest = (std::min)(static_cast<std::size_t>(std::round(pos)), n-1);
@@ -422,10 +422,10 @@ inline std::vector<Constraint> prepare_points(const Grid& g, const std::vector<P
                                               std::size_t limit) {
     std::map<std::pair<double,double>, double> unique;
     for (const auto& p : points) {
-        require(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.value), "GRFS nonfinite observation");
+        require(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.value), "GRFS: Данные наблюдения должны быть конечными числами");
         const auto item = unique.emplace(std::make_pair(p.x,p.y), p.value);
-        require(item.second || item.first->second == p.value, "GRFS conflicting colocated observations");
-        if (unique.size() > limit) throw std::length_error("GRFS control point limit exceeded");
+        require(item.second || item.first->second == p.value, "GRFS: В одной точке заданы разные значения");
+        if (unique.size() > limit) throw std::length_error("GRFS: Превышено допустимое число контрольных точек");
     }
     std::vector<Constraint> result;
     result.reserve(unique.size());
@@ -451,7 +451,7 @@ inline std::vector<double> quantities(const std::vector<Constraint>& points,
     data.reserve(points.size());
     for (const auto& p : points) {
         const double z = trend.empty() ? p.target : p.target - p.evaluate(trend);
-        require(std::isfinite(z), "GRFS nonfinite trend residual");
+        require(std::isfinite(z), "GRFS: После вычитания тренда получено бесконечное или неопределённое значение");
         data.push_back(z);
     }
     return data;
@@ -498,7 +498,7 @@ public:
             n = 1;
             while (n < 2 * length - 1) {
                 if (n > convolution_.max_size() / 2)
-                    throw std::length_error("GRFS FFT work buffer overflow");
+                    throw std::length_error("GRFS: Переполнение при расчёте размера рабочего буфера БПФ");
                 n *= 2;
             }
         }
@@ -567,11 +567,11 @@ class Spectral {
         const auto base = compact ? (std::min)(n - 1, radius) : n - 1;
         const double pad = std::ceil(factor * static_cast<double>(base));
         const auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
-        if (!(pad < static_cast<double>(limit - n))) throw std::length_error("GRFS embedding dimension overflow");
+        if (!(pad < static_cast<double>(limit - n))) throw std::length_error("GRFS: Переполнение при расчёте размера расширенной сетки");
         const auto required = n + static_cast<std::size_t>(pad);
         std::size_t m = 1;
         while (m < required) {
-            if (m > limit / 2) throw std::length_error("GRFS radix-2 dimension overflow");
+            if (m > limit / 2) throw std::length_error("GRFS: Переполнение при округлении размера сетки до степени двойки");
             m *= 2;
         }
         return m;
@@ -676,13 +676,13 @@ class Spectral {
         double peak = 0, smallest = 0, imaginary = 0;
         for (const auto& z : freq) {
             if (!(std::isfinite(z.real()) && std::isfinite(z.imag())))
-                throw std::runtime_error("GRFS nonfinite covariance spectrum");
+                throw std::runtime_error("GRFS: Спектр ковариации содержит бесконечное или неопределённое значение");
             peak = (std::max)(peak, std::abs(z.real()));
             smallest = (std::min)(smallest, z.real());
             imaginary = (std::max)(imaginary, std::abs(z.imag()));
         }
         const double tolerance = 1e-12 * (std::max)(1.0, peak);
-        if (imaginary > tolerance) throw std::runtime_error("GRFS covariance lost central symmetry");
+        if (imaginary > tolerance) throw std::runtime_error("GRFS: Нарушена центральная симметрия ковариации");
         if (smallest < -tolerance && !periodic_) return false;
         amplitudes_.resize(count);
         long double sum = 0;
@@ -697,7 +697,7 @@ class Spectral {
             }
         }
         const double variance = static_cast<double>(sum / static_cast<long double>(count));
-        if (!(std::isfinite(variance) && variance > 0)) throw std::runtime_error("GRFS invalid spectral variance");
+        if (!(std::isfinite(variance) && variance > 0)) throw std::runtime_error("GRFS: Неверное значение спектральной дисперсии");
         for (std::size_t i = 0; i < count; ++i) {
             const double lambda = amplitudes_[i] / variance;
             amplitudes_[i] = std::sqrt(lambda);
@@ -734,10 +734,10 @@ public:
         if (hw) workers_ = (std::min)(workers_, static_cast<std::size_t>(hw));
         const std::size_t usable = (std::min)(opt.max_embedding_nodes, Buffer{}.max_size());
         if (mx_ > usable / my_)
-            throw std::length_error("GRFS embedding exceeds max_embedding_nodes; inspect range and geometry");
+            throw std::length_error("GRFS: Превышен лимит узлов расширенной сетки (max_embedding_nodes). Проверьте радиус влияния и геометрию сетки");
         while (!build(model)) {
             if (mx_ > usable / my_ / 2)
-                throw std::runtime_error("GRFS spectral embedding search reached max_embedding_nodes");
+                throw std::runtime_error("GRFS: При подборе сетки для спектрального моделирования достигнут лимит узлов (max_embedding_nodes)");
             const double xr = static_cast<double>(model.radius_x()) / static_cast<double>(mx_);
             const double yr = static_cast<double>(model.radius_y()) / static_cast<double>(my_);
             if (grid_y_ == 1 || (grid_x_ > 1 && xr >= yr)) mx_ *= 2;
@@ -779,7 +779,7 @@ public:
     }
 
     std::vector<double> convolve(const std::vector<double>& cropped) const {
-        if (cropped.size() != grid_x_ * grid_y_) throw std::invalid_argument("GRFS incorrect convolution input size");
+        if (cropped.size() != grid_x_ * grid_y_) throw std::invalid_argument("GRFS: Неверный размер входных данных для свёртки");
         Buffer freq(mx_ * my_);
         for (std::size_t y = 0; y < grid_y_; ++y)
             for (std::size_t x = 0; x < grid_x_; ++x)
@@ -806,7 +806,7 @@ inline double node_covariance(std::size_t x, std::size_t y, const Constraint& p,
 template<class Entry>
 inline void factor_constraints(std::vector<double>& lower, std::size_t n, Entry covariance) {
     if (n && n > lower.max_size() / n)
-        throw std::length_error("GRFS control matrix size overflow");
+        throw std::length_error("GRFS: Переполнение при расчёте размера матрицы контрольных точек");
     lower.resize(n*n);
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = 0; j <= i; ++j) {
@@ -816,7 +816,7 @@ inline void factor_constraints(std::vector<double>& lower, std::size_t n, Entry 
                 pivot -= lower[i*n+k] * lower[j*n+k];
             if (j == i) {
                 if (!(pivot > 64. * std::numeric_limits<double>::epsilon() * entry))
-                    throw std::invalid_argument("GRFS dependent or ill-conditioned hard observations");
+                    throw std::invalid_argument("GRFS: Контрольные точки с точными значениями образуют зависимую или плохо обусловленную систему");
                 lower[i*n+i] = std::sqrt(pivot);
             } else {
                 lower[i*n+j] = pivot / lower[j*n+j];
@@ -865,7 +865,7 @@ public:
             inverse_ones_.assign(n, 1.);
             solve_constraints(lower_, inverse_ones_);
             denominator_ = std::accumulate(inverse_ones_.begin(), inverse_ones_.end(), 0.);
-            require(std::isfinite(denominator_) && denominator_ > 0, "GRFS singular ordinary kriging");
+            require(std::isfinite(denominator_) && denominator_ > 0, "GRFS: Матрица обычного кригинга вырождена");
         }
     }
 
@@ -1025,7 +1025,7 @@ public:
                 }
                 if (done) break;
                 if (pass == 10000)
-                    throw std::runtime_error("GRFS incompatible bounds and observations or projection failed to converge");
+                    throw std::runtime_error("GRFS: Границы несовместимы с наблюдениями или расчёт проекции не сошёлся");
                 solve_constraints(block.lower, rhs);
                 for (std::size_t i = 0; i < block.ids.size(); ++i) {
                     const auto& p = points[block.ids[i]];
@@ -1087,9 +1087,9 @@ public:
 };
 
 inline std::vector<double> validate_trend(const Grid& grid, std::vector<double> trend) {
-    require(trend.empty() || trend.size() == grid.nx * grid.ny, "GRFS trend size differs from grid size");
+    require(trend.empty() || trend.size() == grid.nx * grid.ny, "GRFS: Размер массива тренда не совпадает с размером сетки");
     for (double z : trend)
-        require(std::isfinite(z), "GRFS nonfinite trend elevation");
+        require(std::isfinite(z), "GRFS: Значение тренда должно быть конечным числом");
     return trend;
 }
 
@@ -1098,7 +1098,7 @@ inline std::vector<double> validate_trend(const Grid& grid, std::vector<double> 
 inline Statistics estimate_statistics(const Grid& grid, const std::vector<Point>& points,
                                       const std::vector<double>& trend = {}, const Options& options = {}) {
     detail::validate_grid(grid, options);
-    detail::require(trend.empty() || trend.size() == grid.nx * grid.ny, "GRFS invalid trend size");
+    detail::require(trend.empty() || trend.size() == grid.nx * grid.ny, "GRFS: Неверный размер массива тренда");
     const auto observations = detail::prepare_points(grid, points, options.max_control_points);
     return detail::statistics(detail::quantities(observations, trend));
 }
@@ -1122,9 +1122,9 @@ class Simulator {
     std::vector<double> stencil_;
 
     void prepare_secondary(const Options& options, std::vector<double> secondary) {
-        detail::require(secondary.size() == grid_.nx * grid_.ny, "GRFS secondary grid size mismatch");
+        detail::require(secondary.size() == grid_.nx * grid_.ny, "GRFS: Размер дополнительной сетки не совпадает с размером основной");
         const auto stats = detail::statistics(secondary);
-        detail::require(stats.standard_deviation > 0., "GRFS constant secondary grid");
+        detail::require(stats.standard_deviation > 0., "GRFS: Все значения дополнительной сетки одинаковы");
         double rho = options.correlation_coefficient;
         if (options.estimate_correlation) {
             std::vector<double> paired;
@@ -1133,7 +1133,7 @@ class Simulator {
                 paired.push_back(point.evaluate(secondary));
             rho = gaussian_surface::marginal::correlation(targets_, paired);
         } else {
-            detail::require(std::abs(rho) <= 1., "GRFS correlation outside [-1,1]");
+            detail::require(std::abs(rho) <= 1., "GRFS: Коэффициент корреляции должен быть в диапазоне от −1 до 1");
         }
         if (rho == 0.) return;
         innovation_scale_ = std::sqrt(1. - rho*rho);
@@ -1227,7 +1227,7 @@ public:
             const auto& p = points_[i];
             const double residual = transform_ ? transform_->forward(quantities_[i])
                 : (p.target - (trend_.empty() ? mean_ : p.evaluate(trend_))) / scale_;
-            if (!std::isfinite(residual)) throw std::overflow_error("GRFS standardized elevation overflow");
+            if (!std::isfinite(residual)) throw std::overflow_error("GRFS: Переполнение при стандартизации отметки поверхности");
             targets_.push_back(residual);
         }
         if (options.colocated_cokriging) prepare_secondary(options, std::move(secondary));
@@ -1272,7 +1272,7 @@ public:
         }
         if (transform_) {
             for (auto& value : field) {
-                if (!std::isfinite(value)) throw std::overflow_error("GRFS score overflow");
+                if (!std::isfinite(value)) throw std::overflow_error("GRFS: Переполнение при расчёте нормализованного значения");
                 value = transform_->inverse(value);
             }
             for (std::size_t i = 0; i < points_.size(); ++i)
@@ -1287,7 +1287,7 @@ public:
                 field[i] = field[i] * scale_ + (trend_.empty() ? mean_ : trend_[i]);
         }
         for (double value : field)
-            if (!std::isfinite(value)) throw std::overflow_error("GRFS elevation overflow");
+            if (!std::isfinite(value)) throw std::overflow_error("GRFS: Переполнение при расчёте отметки поверхности");
 
         const double reference = transform_ ? 1. : (std::max)(1., scale_);
         for (const auto& p : points_) {
@@ -1295,7 +1295,7 @@ public:
             for (std::size_t s = 0; s < p.count; ++s)
                 magnitude = (std::max)(magnitude, std::abs(field[p.nodes[s].index]));
             if (!(std::abs(p.evaluate(field) - p.target) <= 1e-9 * magnitude))
-                throw std::runtime_error("GRFS hard observation residual exceeds numerical tolerance");
+                throw std::runtime_error("GRFS: Отклонение от заданного значения в контрольной точке превышает допустимую погрешность");
         }
         return field;
     }
