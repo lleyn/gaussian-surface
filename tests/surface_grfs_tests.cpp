@@ -1,4 +1,9 @@
-#include "gaussian_surface/surface_grfs.h"
+// Один набор проверок для обеих реализаций независимо от выбора в приложении.
+#ifdef GRFS_TEST_COMPACT
+#include "gaussian_surface/compact.h"
+#else
+#include "gaussian_surface/grfs_clean_struct.h"
+#endif
 
 #include <algorithm>
 #include <array>

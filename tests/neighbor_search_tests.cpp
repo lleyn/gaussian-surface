@@ -1,7 +1,7 @@
 #include <neighbor_search.h>
 #include <gaussian_surface/neighbor_search.h>
 #include "linear_search.h"
-#include <gaussian_surface/grfs_clean_struct.h>
+#include <gaussian_surface/surface_grfs.h>
 #include <gaussian_surface/sgs_clean_struct.h>
 
 #include <iostream>
@@ -74,6 +74,13 @@ struct External : example::LinearSearch<D> {
     }
 };
 
+struct DuplicateNeighbors : example::LinearSearch<2> {
+    void nearest(const neighbor_search::Position<2>&, neighbor_search::Query,
+                 neighbor_search::Candidates& out) const {
+        out = {{0., 0}, {0., 0}};
+    }
+};
+
 void external_grfs() {
     const grfs::Grid grid{8,5,0,0,1,1};
     const std::vector<grfs::Point> points{{6,3,7},{0,0,5},{0,0,5},{2.5,1,2},{7,4,0}};
@@ -87,6 +94,14 @@ void external_grfs() {
     for (auto seed : {1, 2, 3})
         check(custom.generate(seed) == original.generate(seed), "Расхождение локального GRFS");
     check(External<2>::calls == 3 * grid.nx * grid.ny, "Внешний поиск не вызван в GRFS");
+    const grfs::BasicSimulator<DuplicateNeighbors> invalid(grid, cov, points, {}, opt);
+    bool rejected = false;
+    try {
+        invalid.generate(1);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "Внешний поиск вернул один индекс дважды");
     opt.max_neighbors = 4;
     External<2>::calls = 0;
     grfs::BasicSimulator<External<2>>(grid, cov, points, {}, opt).generate(1);

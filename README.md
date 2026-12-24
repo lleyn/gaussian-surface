@@ -31,6 +31,10 @@ SGS и GRFS используют [общий поиск соседей](docs/nei
 Для C++17 нужны заголовки Eigen 3.4, для GRFS также PocketFFT и поддержка потоков.
 Цели CMake `gaussian_surface::sgs` и `gaussian_surface::grfs` передают зависимости автоматически.
 
+[Компактная версия GRFS](include/gaussian_surface/grfs_compact.h) поддерживает тот же API.
+Чтобы использовать её во всём проекте, включая форму Qt, добавьте к команде CMake
+`-DGAUSSIAN_SURFACE_USE_COMPACT_GRFS=ON`. [Подключение и проверка](docs/surface-grfs.md#компактная-версия-grfs).
+
 [Форма настроек SGS и GRFS](docs/simulator-settings.md#виджет-sgs-и-grfs)
 сохраняет общие параметры распределения и диапазона высот. Вид кригинга
 и число соседей настраиваются отдельно для каждого алгоритма.

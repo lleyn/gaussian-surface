@@ -4,6 +4,37 @@
 
 Для генерации гауссова поля используется опубликованная в связи с Petrel схема «безусловное поле через FFT плюс поправка кригинга». В этом заголовке реализованы собственное циркулянтное вложение и два режима кригинговой поправки для билинейных наблюдений. Экспериментальное сравнение с SGS, история методов, учебные материалы и геологические примеры собраны в [исследовании](surface-acceleration-research.md). [Daly, Quental и Novak, 2010](https://geoconvention.com/wp-content/uploads/abstracts/2010/0388_GC2010_Fast_Accurate_Gaussian_Simulation.pdf) · [Условное моделирование на регулярной сетке, Dietrich и Newsam, 1996](https://doi.org/10.1029/94WR02977)
 
+## Компактная версия GRFS
+
+В [grfs_compact.h](../include/gaussian_surface/grfs_compact.h) этапы расчёта сгруппированы в десять разделов.
+Точка входа — `surface_grfs::Simulator`. Сохраняются `estimate_statistics`, `info()`,
+`generate(seed)` и [подключение своего поиска](neighbor-search.md) через `BasicSimulator<Search>`.
+Встроенный поиск использует `neighbor_search::KdTree<2>`. Разложение Холецкого выполняет Eigen.
+При смене соседей локальный кригинг повторно использует ковариации оставшихся пар.
+Тренд передаётся четвёртым аргументом. Вызов с дополнительной картой из раннего прототипа удалён.
+
+Для сборки с формой Qt и тестами выполните
+
+```bash
+cmake -S . -B build-compact -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGAUSSIAN_SURFACE_USE_COMPACT_GRFS=ON \
+  -DGAUSSIAN_SURFACE_BUILD_FORM=ON -DBUILD_TESTING=ON
+cmake --build build-compact
+ctest --test-dir build-compact --output-on-failure
+```
+
+Флаг по умолчанию выключен. При его включении цель `gaussian_surface::grfs`
+передаёт выбор всем потребителям, в том числе форме. Код приложения по-прежнему
+подключает `surface_grfs.h`. Тесты `surface_grfs_tests` и `grfs_compact_tests`
+применяют один набор проверок к обеим реализациям при любом значении флага.
+
+При прямом подключении скопируйте в один каталог `grfs_compact.h`, `surface_statistics.h`
+и [neighbor_search.h](../include/neighbor_search.h) из корня `include`.
+Используйте `#include "grfs_compact.h"`. Если приложение подключало `"compact.h"`,
+скопируйте также [compact.h](../include/gaussian_surface/compact.h), который подключает ту же реализацию.
+Выберите одну версию для всех файлов приложения и пересоберите их вместе.
+Типы двух реализаций имеют одинаковый интерфейс, но разные внутренние имена и состав полей.
+
 ## Пример
 
 Для CMake подключите `gaussian_surface::grfs`. При ручном переносе положите в один каталог `surface_grfs.h`, `grfs_clean_struct.h`, `surface_statistics.h` и [neighbor_search.h](../include/neighbor_search.h) из корня `include`. Нужны C++17, Eigen 3.4, `pocketfft_hdronly.h` и поддержка потоков (в Linux с GCC или Clang укажите `-pthread`). Для примера ниже добавьте в пути поиска заголовков каталог `include`.

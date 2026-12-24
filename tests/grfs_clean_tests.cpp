@@ -12,6 +12,10 @@
 namespace {
 using namespace surface_grfs;
 
+#ifdef GAUSSIAN_SURFACE_USE_COMPACT_GRFS
+static_assert(std::is_same_v<Simulator, surface_grfs::compact::Simulator>);
+#endif
+
 static_assert(!std::is_constructible_v<Simulator, Grid, Covariance, std::vector<Point>,
                                         std::vector<double>, Options, std::vector<double>>);
 

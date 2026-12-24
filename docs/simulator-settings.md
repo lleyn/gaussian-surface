@@ -205,6 +205,10 @@ form->setDistributionStatistics(stats.mean, stats.standard_deviation, stats.mini
 
 Поместите рядом с `sgs.h` и `surface_grfs.h` файлы `sgs_clean_struct.h`, `grfs_clean_struct.h`, [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. В пути поиска добавьте каталоги с `Eigen/Core`, `Eigen/Cholesky` и `pocketfft_hdronly.h`.
 
+Для [компактного GRFS](surface-grfs.md#компактная-версия-grfs) используйте `grfs_compact.h` вместо
+`grfs_clean_struct.h` и задайте `GAUSSIAN_SURFACE_USE_COMPACT_GRFS` для всей цели CalcSurface.
+Форма и метод `calculateGauss` остаются общими для обеих версий.
+
 #### Отдельное преобразование настроек
 
 Если в приложении уже есть собственный метод расчёта, можно перенести только преобразование параметров из модели формы. Готовый модуль выше уже включает эту логику.

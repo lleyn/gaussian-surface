@@ -4,7 +4,9 @@
 `gaussian_surface::grfs_clean`. При переносе в отдельный проект добавьте в пути поиска
 `pocketfft_hdronly.h` из [ревизии 4d865cb](https://github.com/mreineck/pocketfft/blob/4d865cba24359b05b37da4e75aee24498c3b78e7/pocketfft_hdronly.h)
 (BSD-3-Clause). Нужны C++17, заголовки Eigen 3.4 и поддержка потоков. Для MSVC используйте `/utf-8`.
-Теперь `grfs_clean.h` подключает `grfs_clean_struct.h`. При переносе нужны также [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. Приведённые ниже замеры относятся к переходу на PocketFFT до изменения поиска и решателя.
+`grfs_clean.h` подключает `surface_grfs.h`, который по умолчанию выбирает `grfs_clean_struct.h`.
+Можно [включить компактную версию](surface-grfs.md#компактная-версия-grfs).
+При переносе нужны также [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. Приведённые ниже замеры относятся к переходу на PocketFFT до изменения поиска и решателя.
 
 Публичные вызовы `Simulator`, `generate(seed)` и `info()` сохранены.
 При ширине рабочей сетки M хранятся M/2 + 1 комплексных коэффициентов на строку
