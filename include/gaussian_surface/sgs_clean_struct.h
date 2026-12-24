@@ -4,9 +4,9 @@
 // SGS. Последовательное гауссовское моделирование на сетке. Нужны C++17 и Eigen.
 // В разделе 12 выберите функцию запуска. Основной алгоритм собран в Simulation::run()
 // в разделе 10. Каждый рассчитанный узел сразу участвует в расчёте следующих.
-// Подключайте только один вариант заголовка SGS во всём проекте.
+// Для своего поиска укажите тип в simulate<MySearch> или simulate_surface_cells<MySearch>.
 //
-//  1–3   Распределение, сетка, параметры и контрольные значения.
+//  1–3   Статистика, распределение, сетка, параметры и контрольные значения.
 //  4–5   Ковариация и пользовательская таблица преобразования.
 //  6–7   Поиск соседей в пределах одной области.
 //  8–9   Кригинг и связь с дополнительной картой.
@@ -23,237 +23,22 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <queue>
 #include <random>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 // ────────────────────────────────────────────────────────────────────────
-// 1. Распределение значений. Общая часть для SGS и GRFS
+// 1. Статистика и распределения. Общая часть для SGS и GRFS
 // ────────────────────────────────────────────────────────────────────────
 
-// Этот блок совпадает с grfs_clean_struct.h. При совместном подключении
-// общие типы и функции определяются один раз.
-#ifndef GAUSSIAN_SURFACE_DISTRIBUTION_H
-#define GAUSSIAN_SURFACE_DISTRIBUTION_H
-
-namespace gaussian_surface::marginal {
-
-enum class Distribution { gaussian, empirical, normal };
-
-struct Statistics {
-    double mean, standard_deviation, minimum, maximum;
-};
-
-inline void require(bool valid, const char* message) {
-    if (!valid) throw std::invalid_argument(message);
-}
-
-template<class Options>
-inline void validate(const Options& options) {
-    require(options.distribution == Distribution::gaussian ||
-            options.distribution == Distribution::normal || options.distribution == Distribution::empirical,
-            "Неверно задан тип распределения");
-    require(options.distribution != Distribution::gaussian || (!options.minimum && !options.maximum),
-            "Границы можно задать только для нормального или эмпирического распределения");
-}
-
-// Считаем отклонения от первого значения, чтобы сохранить точность при больших отметках.
-inline long double mean_offset(const std::vector<double>& data) {
-    long double sum = 0;
-    for (double value : data)
-        sum += static_cast<long double>(value) - data.front();
-    return sum / data.size();
-}
-
-inline double standard_deviation(const std::vector<double>& data, long double mean) {
-    long double norm = 0;
-    for (double value : data)
-        norm = std::hypot(norm, value - mean);
-    return static_cast<double>(norm / std::sqrt(static_cast<long double>(data.size())));
-}
-
-inline Statistics statistics(const std::vector<double>& data) {
-    require(!data.empty(), "Для оценки распределения нужны контрольные точки");
-    const auto ends = std::minmax_element(data.begin(), data.end());
-    const long double mean = data.front() + mean_offset(data);
-    const double sd = standard_deviation(data, mean);
-    require(std::isfinite(mean) && std::isfinite(sd),
-            "Переполнение при расчёте среднего или стандартного отклонения");
-    return {static_cast<double>(mean), sd, *ends.first, *ends.second};
-}
-
-// Сравниваем значения двух свойств в одних и тех же точках.
-inline double correlation(const std::vector<double>& x, const std::vector<double>& y) {
-    require(x.size() == y.size() && x.size() >= 2,
-            "Для расчёта корреляции нужны хотя бы две пары наблюдений");
-    const auto mx = mean_offset(x);
-    const auto my = mean_offset(y);
-    long double xx = 0., yy = 0., xy = 0.;
-    for (std::size_t i = 0; i < x.size(); ++i) {
-        const auto dx = static_cast<long double>(x[i]) - x.front() - mx;
-        const auto dy = static_cast<long double>(y[i]) - y.front() - my;
-        xx += dx * dx;
-        yy += dy * dy;
-        xy += dx * dy;
-    }
-    require(xx > 0. && yy > 0., "Для расчёта корреляции значения каждой из двух переменных должны различаться");
-    const double rho = static_cast<double>(xy / (std::sqrt(xx) * std::sqrt(yy)));
-    require(std::isfinite(rho), "Переполнение при расчёте корреляции");
-    return std::clamp(rho, -1., 1.);
-}
-
-// Переводим наблюдения в стандартную нормальную шкалу и обратно.
-class ScoreTransform {
-    std::vector<double> values_, ranks_;
-    double mean_ = 0., sd_ = 1.;
-    double cdf_start_ = 0., mass_ = 1.;
-    bool reflected_ = false, truncated_ = false;
-
-public:
-    double lower = -std::numeric_limits<double>::infinity();
-    double upper = std::numeric_limits<double>::infinity();
-
-    template<class Options>
-    ScoreTransform(const Options& opt, std::vector<double> data) {
-        const bool empirical = opt.distribution == Distribution::empirical;
-        const bool relative = (opt.minimum && opt.minimum_relative) || (opt.maximum && opt.maximum_relative);
-        Statistics stats{};
-        if (empirical || relative || opt.estimate_normal) stats = statistics(data);
-
-        set_bounds(opt, stats, empirical);
-        check_bounds(data);
-        if (empirical) prepare_ranks(data);
-        else prepare_normal(opt, stats, data);
-    }
-
-    double forward(double value) const {
-        if (!values_.empty()) return empirical_score(value);
-        if (sd_ == 0.) return 0.;
-        const double score = (value - mean_) / sd_;
-        if (!truncated_) return score;
-
-        const double p = (cdf(reflected_ ? -score : score) - cdf_start_) / mass_;
-        const double q = quantile(std::clamp(p, 1.e-15, 1. - 1.e-15));
-        return reflected_ ? -q : q;
-    }
-
-    double inverse(double score) const {
-        if (!values_.empty()) return empirical_value(score);
-        if (!truncated_) return mean_ + sd_ * score;
-
-        const double p = cdf_start_ + mass_ * cdf(reflected_ ? -score : score);
-        const double q = quantile(p);
-        return std::clamp(mean_ + sd_ * (reflected_ ? -q : q), lower, upper);
-    }
-
-private:
-    // Вероятность получить значение не выше z и обратный поиск по вероятности.
-    static double cdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.)); }
-
-    static double quantile(double p) {
-        if (p == 0.5) return 0.;
-        const double tail = p < 0.5 ? p : 1. - p;
-        double left = -39., right = 0.;
-        for (int i = 0; i < 56; ++i) {
-            const double mid = (left + right) * 0.5;
-            if (cdf(mid) < tail) left = mid;
-            else right = mid;
-        }
-        return p < 0.5 ? left : -left;
-    }
-
-    // Относительная граница расширяет весь исходный диапазон на заданный процент.
-    static double bound(double value, bool percent, bool low, const Statistics& stats) {
-        if (percent) {
-            require(value >= 0., "Процент расширения диапазона не может быть отрицательным");
-            const double margin = (stats.maximum - stats.minimum) * (value / 100.);
-            value = low ? stats.minimum - margin : stats.maximum + margin;
-        }
-        require(std::isfinite(value), "Неверно задана граница распределения");
-        return value;
-    }
-
-    template<class Options>
-    void set_bounds(const Options& opt, const Statistics& stats, bool empirical) {
-        if (opt.minimum) lower = bound(*opt.minimum, opt.minimum_relative, true, stats);
-        else if (empirical) lower = stats.minimum;
-        if (opt.maximum) upper = bound(*opt.maximum, opt.maximum_relative, false, stats);
-        else if (empirical) upper = stats.maximum;
-    }
-
-    void check_bounds(const std::vector<double>& data) const {
-        require(lower <= upper, "Нижняя граница распределения выше верхней");
-        for (double z : data)
-            require(z >= lower && z <= upper, "Значение наблюдения выходит за границы распределения");
-    }
-
-    // Для одинаковых значений берём середину занятого ими интервала вероятностей.
-    void prepare_ranks(std::vector<double>& data) {
-        std::sort(data.begin(), data.end());
-        for (std::size_t first = 0; first < data.size();) {
-            std::size_t end = first + 1;
-            while (end < data.size() && data[end] == data[first]) ++end;
-            values_.push_back(data[first]);
-            ranks_.push_back((static_cast<double>(first) + static_cast<double>(end)) / (2. * data.size()));
-            first = end;
-        }
-    }
-
-    double empirical_score(double value) const {
-        const auto it = std::lower_bound(values_.begin(), values_.end(), value);
-        require(it != values_.end() && *it == value, "Для эмпирического преобразования нужно значение из выборки");
-        return quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
-    }
-
-    double empirical_value(double score) const {
-        if (values_.size() == 1) return values_.front();
-        const double p = cdf(score);
-        const auto it = std::lower_bound(ranks_.begin(), ranks_.end(), p);
-        const auto i = static_cast<std::size_t>(it - ranks_.begin());
-        const double start = i ? ranks_[i - 1] : 0.;
-        const double end = i < ranks_.size() ? ranks_[i] : 1.;
-        const double left = i ? values_[i - 1] : lower;
-        const double right = i < values_.size() ? values_[i] : upper;
-        const double fraction = (p - start) / (end - start);
-        return std::clamp((1. - fraction) * left + fraction * right, lower, upper);
-    }
-
-    template<class Options>
-    void prepare_normal(const Options& opt, const Statistics& stats, const std::vector<double>& data) {
-        mean_ = opt.estimate_normal ? stats.mean : std::optional<double>(opt.mean).value_or(0.);
-        sd_ = opt.estimate_normal ? stats.standard_deviation : opt.standard_deviation;
-        require(std::isfinite(sd_) && sd_ >= 0., "Неверно задано стандартное отклонение");
-        if (sd_ == 0.) check_constant(data);
-        else if (opt.minimum || opt.maximum) prepare_truncation();
-    }
-
-    void check_constant(const std::vector<double>& data) const {
-        require(mean_ >= lower && mean_ <= upper, "При нулевом разбросе среднее выходит за заданные границы");
-        for (double z : data)
-            require(z == mean_,
-                    "При нулевом стандартном отклонении значения контрольных точек должны совпадать со средним");
-    }
-
-    // Для далёкого правого хвоста считаем зеркальный левый, чтобы не вычитать два числа около 1.
-    void prepare_truncation() {
-        truncated_ = true;
-        require(lower < upper, "Для усечённого нормального распределения нижняя граница должна быть меньше верхней");
-        reflected_ = lower > mean_;
-        const double a = (lower - mean_) / sd_;
-        const double b = (upper - mean_) / sd_;
-        cdf_start_ = cdf(reflected_ ? -b : a);
-        mass_ = cdf(reflected_ ? -a : b) - cdf_start_;
-        require(mass_ > 0.,
-                "Не хватает точности для расчёта вероятности в заданном интервале нормального распределения");
-    }
-};
-
-} // namespace gaussian_surface::marginal
-#endif // GAUSSIAN_SURFACE_DISTRIBUTION_H
+#include "surface_statistics.h"
+#include "neighbor_search.h"
 
 namespace sgs {
+
+using DefaultSearch = gaussian_surface::spatial::KdTree<3>;
 
 // ────────────────────────────────────────────────────────────────────────
 // 2. Геометрия сетки. Переход от координат к номеру узла
@@ -677,123 +462,25 @@ private:
 namespace detail {
 
 // ────────────────────────────────────────────────────────────────────────
-// 6. Поиск соседей по дереву. Для каждой области строится своё дерево
+// 6. Радиус поиска и порядок соседей
 // ────────────────────────────────────────────────────────────────────────
+
+namespace spatial = gaussian_surface::spatial;
 
 // В координатах эллипсоида граница поиска имеет радиус 1.
 // Небольшой запас учитывает округление при повороте осей.
-inline constexpr double search_limit = 1 + 16 * std::numeric_limits<double>::epsilon();
+inline constexpr double search_radius = 1. + 8. * std::numeric_limits<double>::epsilon();
+inline constexpr double search_limit = search_radius * search_radius;
 
-struct KdNode {
-    Vector position;
-    std::size_t cell;
-    std::size_t informed_count = 0;  // Число уже известных значений в этой ветви.
-    Eigen::Index axis = 0;
-};
-
-using Neighbor = std::pair<double, std::size_t>;
-using Heap = std::priority_queue<Neighbor>;
-
-class KdTree {
-    std::vector<KdNode> nodes_;
-
-public:
-    void add(const Vector& position, std::size_t cell) {
-        nodes_.push_back({position, cell});
-    }
-
-    void build(std::vector<std::size_t>& tree_positions) {
-        split(0, nodes_.size(), tree_positions);
-    }
-
-    // Узел получил значение. Учитываем его во всех ветвях от корня до узла.
-    void mark(std::size_t slot) {
-        std::size_t lo = 0, hi = nodes_.size();
-        for (;;) {
-            const std::size_t mid = middle(lo, hi);
-            ++nodes_[mid].informed_count;
-            if (mid == slot)
-                return;
-            if (slot < mid)
-                hi = mid;
-            else
-                lo = mid + 1;
-        }
-    }
-
-    void nearest(std::size_t slot, std::size_t cap, const std::vector<double>& known,
-                 std::vector<std::size_t>& out) const {
-        Heap heap;
-        visit(0, nodes_.size(), nodes_[slot].position, cap, known, heap);
-        out.resize(heap.size());
-        for (std::size_t i = out.size(); i-- > 0;) {
-            out[i] = heap.top().second;
-            heap.pop();
-        }
-    }
-
-private:
-    static std::size_t middle(std::size_t lo, std::size_t hi) {
-        return lo + (hi - lo) / 2;
-    }
-
-    Eigen::Index widest_axis(std::size_t lo, std::size_t hi) const {
-        Vector low = nodes_[lo].position, high = low;
-        for (std::size_t i = lo + 1; i < hi; ++i) {
-            low = low.cwiseMin(nodes_[i].position);
-            high = high.cwiseMax(nodes_[i].position);
-        }
-        Eigen::Index axis;
-        (high - low).maxCoeff(&axis);
-        return axis;
-    }
-
-    void split(std::size_t lo, std::size_t hi, std::vector<std::size_t>& tree_positions) {
-        if (lo == hi) return;
-        const auto axis = widest_axis(lo, hi);
-        const auto mid = middle(lo, hi);
-        auto compare = [axis](const KdNode& a, const KdNode& b) {
-            const double x = a.position[axis], y = b.position[axis];
-            return x == y ? a.cell < b.cell : x < y;
-        };
-        std::nth_element(nodes_.begin() + lo, nodes_.begin() + mid, nodes_.begin() + hi, compare);
-        nodes_[mid].axis = axis;
-        tree_positions[nodes_[mid].cell] = mid;
-        split(lo, mid, tree_positions);
-        split(mid + 1, hi, tree_positions);
-    }
-
-    // В начале очереди находится самый далёкий из уже выбранных соседей.
-    static double radius2(const Heap& heap, std::size_t cap) {
-        return heap.size() == cap ? heap.top().first : search_limit;
-    }
-
-    static void consider(Neighbor candidate, std::size_t cap, Heap& heap) {
-        if (candidate.first > search_limit) return;
-        if (heap.size() == cap && candidate >= heap.top()) return;
-        heap.push(candidate);
-        if (heap.size() > cap) heap.pop();
-    }
-
-    void visit(std::size_t lo, std::size_t hi, const Vector& target, std::size_t cap,
-               const std::vector<double>& known, Heap& heap) const {
-        if (lo == hi) return;
-        const auto mid = middle(lo, hi);
-        const auto& node = nodes_[mid];
-        if (!node.informed_count) return;
-
-        const Vector diff = target - node.position;
-        if (std::isfinite(known[node.cell]))
-            consider({squared_length(diff), node.cell}, cap, heap);
-
-        // Дальняя ветвь нужна, только если в ней может оказаться более близкий сосед.
-        const double plane = diff[node.axis];
-        const bool left = plane <= 0;
-        visit(left ? lo : mid + 1, left ? mid : hi, target, cap, known, heap);
-        if (plane * plane <= radius2(heap, cap))
-            visit(left ? mid + 1 : lo, left ? hi : mid, target, cap, known, heap);
-    }
-};
+// При равных расстояниях сначала берём меньший индекс. Это сохраняет порядок
+// уравнений кригинга при смене способа поиска.
+inline void select_nearest(spatial::Candidates& candidates, std::size_t cap,
+                           std::vector<std::size_t>& out) {
+    std::sort(candidates.begin(), candidates.end());
+    out.resize((std::min)(cap, candidates.size()));
+    for (std::size_t i = 0; i < out.size(); ++i)
+        out[i] = candidates[i].second;
+}
 
 // ────────────────────────────────────────────────────────────────────────
 // 7. Выбор способа поиска. Готовые смещения или дерево
@@ -823,7 +510,6 @@ class OffsetSearch {
     };
 
     std::vector<Offset> offsets_;
-    std::vector<Neighbor> candidates_;
     std::vector<Vector> positions_;
     double slack_ = 0.;
 
@@ -848,9 +534,8 @@ public:
     }
 
     void nearest(const Grid& grid, std::size_t cell, std::size_t cap,
-                 const std::vector<double>& known, std::vector<std::size_t>& out) {
+                 const std::vector<double>& known, spatial::Candidates& candidates) const {
         const Index3 origin = coordinates(grid, cell);
-        candidates_.clear();
         double cutoff = search_limit + slack_;
         for (const auto& offset : offsets_) {
             if (offset.distance2 > cutoff) break;
@@ -859,10 +544,9 @@ public:
 
             const double d2 = squared_length(positions_[cell] - positions_[*other]);
             if (d2 > search_limit) continue;
-            candidates_.emplace_back(d2, *other);
-            if (candidates_.size() == cap) cutoff = offset.distance2 + 2 * slack_;
+            candidates.emplace_back(d2, *other);
+            if (candidates.size() == cap) cutoff = offset.distance2 + 2 * slack_;
         }
-        select_nearest(cap, out);
     }
 
 private:
@@ -901,75 +585,75 @@ private:
         if (x >= grid.nx || y >= grid.ny || z >= grid.nz) return std::nullopt;
         return x + grid.nx * (y + grid.ny * z);
     }
-
-    void select_nearest(std::size_t cap, std::vector<std::size_t>& out) {
-        // При равном расстоянии первым идёт узел с меньшим индексом, как и в дереве.
-        std::sort(candidates_.begin(), candidates_.end());
-        out.resize((std::min)(cap, candidates_.size()));
-        for (std::size_t i = 0; i < out.size(); ++i)
-            out[i] = candidates_[i].second;
-    }
 };
 
+// Для короткого поиска на однородной сетке быстрее обходить готовые смещения.
+// Явно переданный внешний поиск всегда используется, даже на маленькой сетке.
+template<class Search>
 class Neighborhood {
     const Grid& grid_;
     const std::vector<int>& regions_;
-    std::map<int, KdTree> trees_;
-    std::vector<std::size_t> tree_positions_;
+    Frame frame_;
+    std::map<int, Search> trees_;
+    spatial::Candidates candidates_;
     OffsetSearch offsets_;
-    bool use_offsets_;
+    bool use_offsets_ = false;
 
 public:
     Neighborhood(const Grid& grid, const Ellipsoid& search, const std::vector<int>& regions,
                  const std::vector<double>& known)
-        : grid_(grid), regions_(regions) {
-        const Frame frame(search);
-        use_offsets_ = single_region() && offsets_.prepare(grid, frame, search);
-        index_positions(frame, known.size());
-        if (!use_offsets_) build_trees(known);
+        : grid_(grid), regions_(regions), frame_(search) {
+        if constexpr (std::is_same_v<Search, DefaultSearch>)
+            use_offsets_ = single_region() && offsets_.prepare(grid, frame_, search);
+
+        for (std::size_t cell = 0; cell < known.size(); ++cell) {
+            const int region = region_of(regions_, cell);
+            if (region < 0) continue;
+            const auto p = position(cell);
+            require(p.allFinite(), "SGS: Размер сетки превышает допустимый диапазон координат поиска");
+            if (use_offsets_) offsets_.set_position(cell, p);
+            else trees_[region].add({p.x(), p.y(), p.z()}, cell, std::isfinite(known[cell]));
+        }
+        for (auto& domain : trees_) domain.second.build();
     }
 
     void mark(std::size_t cell) {
-        if (!use_offsets_) trees_.at(region_of(regions_, cell)).mark(tree_positions_[cell]);
+        if (!use_offsets_) trees_.at(region_of(regions_, cell)).activate(target_, cell);
     }
 
     void nearest(std::size_t cell, std::size_t cap, const std::vector<double>& known,
                  std::vector<std::size_t>& out) {
+        candidates_.clear();
         if (use_offsets_) {
-            offsets_.nearest(grid_, cell, cap, known, out);
+            offsets_.nearest(grid_, cell, cap, known, candidates_);
         } else {
-            const auto& tree = trees_.at(region_of(regions_, cell));
-            tree.nearest(tree_positions_[cell], cap, known, out);
+            const auto p = position(cell);
+            target_ = {p.x(), p.y(), p.z()};
+            const auto region = region_of(regions_, cell);
+            const auto& tree = trees_.at(region);
+            tree.nearest(target_, {cap, search_radius}, candidates_);
+            if constexpr (!std::is_same_v<Search, DefaultSearch>) {
+                for (const auto& [key, id] : candidates_)
+                    require(key >= 0. && id < known.size() && std::isfinite(known[id]) &&
+                            region_of(regions_, id) == region, "SGS: Внешний поиск вернул неверного соседа");
+            }
         }
+        select_nearest(candidates_, cap, out);
     }
 
 private:
+    spatial::Position<3> target_{};  // Координаты текущей ячейки для последующего mark().
+
+    Vector position(std::size_t cell) const {
+        const Vector lag = coordinates(grid_, cell).cast<double>().cwiseProduct(to_eigen(grid_.spacing));
+        return frame_.normalize(lag);
+    }
+
     bool single_region() const {
         if (regions_.empty()) return true;
         const int first = regions_.front();
         return first >= 0 && std::all_of(regions_.begin(), regions_.end(),
                                          [first](int id) { return id == first; });
-    }
-
-    void index_positions(const Frame& frame, std::size_t count) {
-        const Vector step = to_eigen(grid_.spacing);
-        for (std::size_t cell = 0; cell < count; ++cell) {
-            const int region = region_of(regions_, cell);
-            if (region < 0) continue;
-            const Vector lag = coordinates(grid_, cell).cast<double>().cwiseProduct(step);
-            const Vector position = frame.normalize(lag);
-            require(position.allFinite(), "SGS: Размер сетки превышает допустимый диапазон координат поиска");
-            if (use_offsets_) offsets_.set_position(cell, position);
-            else trees_[region].add(position, cell);
-        }
-    }
-
-    void build_trees(const std::vector<double>& known) {
-        tree_positions_.resize(known.size());
-        for (auto& domain : trees_)
-            domain.second.build(tree_positions_);
-        for (std::size_t cell = 0; cell < known.size(); ++cell)
-            if (std::isfinite(known[cell])) mark(cell);
     }
 };
 
@@ -1187,6 +871,7 @@ private:
 // 10. Одна реализация SGS. От заданных точек до готового поля
 // ────────────────────────────────────────────────────────────────────────
 
+template<class Search>
 class Simulation {
 public:
     Simulation(const Grid& grid, const Options& options, const std::vector<int>& regions,
@@ -1293,7 +978,7 @@ private:
 
     // 10.3. Перемешивание и генерация значений используют один генератор в строгом порядке.
     void simulate_path(const Model& model) {
-        Neighborhood search(grid_, options_.search, regions_, values_);
+        Neighborhood<Search> search(grid_, options_.search, regions_, values_);
         if (options_.colocated_cokriging)
             colocated_.emplace(options_, model.sill, secondary_, values_, regions_);
 
@@ -1304,7 +989,7 @@ private:
     }
 
     // Сразу после записи значение становится доступным для поиска на следующем шаге.
-    void simulate_cell(std::size_t cell, Neighborhood& search, KrigingWorkspace& solver) {
+    void simulate_cell(std::size_t cell, Neighborhood<Search>& search, KrigingWorkspace& solver) {
         search.nearest(cell, options_.max_neighbors, values_, neighbors_);
         auto moments = solver.condition(options_, cell, neighbors_, values_);
         if (colocated_) moments = colocated_->condition(moments, secondary_[cell]);
@@ -1330,13 +1015,6 @@ private:
             values_[datum.cell] = datum.value;
     }
 };
-
-inline std::vector<double> simulate_field(const Grid& grid, const Covariance& covariance,
-                                          const Options& options, const std::vector<CellData>& hard,
-                                          const std::vector<int>& regions, const NormalScores* transform,
-                                          const std::vector<double>* base, const std::vector<double>& secondary) {
-    return Simulation(grid, options, regions, transform, base, secondary).run(covariance, hard);
-}
 
 // ────────────────────────────────────────────────────────────────────────
 // 11. Поверхность по границам ячеек. Привязка точек и учёт весов
@@ -1424,16 +1102,18 @@ inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid& grid, const std
 
 // Сетка из узлов в двух или трёх измерениях. Для плоского слоя задайте nz = 1.
 // Отрицательный номер области исключает ячейку из расчёта. В результате там остаётся NaN.
+template<class Search = DefaultSearch>
 inline std::vector<double> simulate(const Grid& grid, const Covariance& covariance,
                                     const Options& options = {}, const std::vector<CellData>& hard = {},
                                     const std::vector<int>& regions = {},
                                     const NormalScores* transform = nullptr,
                                     const std::vector<double>& secondary = {}) {
     grid.validate();
-    return detail::simulate_field(grid, covariance, options, hard, regions, transform, nullptr, secondary);
+    return detail::Simulation<Search>(grid, options, regions, transform, nullptr, secondary).run(covariance, hard);
 }
 
 // Поверхность по узлам. Моделируются отклонения от базы, результат содержит полные отметки.
+template<class Search = DefaultSearch>
 inline std::vector<double> simulate_surface(const SurfaceGrid& grid, const std::vector<double>& base,
                                             const Covariance& covariance, const Options& options = {},
                                             const std::vector<CellData>& hard = {},
@@ -1441,7 +1121,7 @@ inline std::vector<double> simulate_surface(const SurfaceGrid& grid, const std::
                                             const std::vector<double>& secondary = {}) {
     const Grid layer{grid.nx, grid.ny, 1, {grid.x0, grid.y0, 0}, {grid.dx, grid.dy, 1}};
     layer.validate();
-    return detail::simulate_field(layer, covariance, options, hard, regions, nullptr, &base, secondary);
+    return detail::Simulation<Search>(layer, options, regions, nullptr, &base, secondary).run(covariance, hard);
 }
 
 // Статистика отклонений контрольных значений от базы без запуска моделирования.
@@ -1467,6 +1147,7 @@ inline Statistics estimate_statistics(const SurfaceCellGrid& grid, const std::ve
 
 // Поверхность по ячейкам. Точки задаются как (x, y, value, weight).
 // Результат идёт по строкам слева направо, снизу вверх. Номер ячейки равен iy * nx + ix.
+template<class Search = DefaultSearch>
 inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid& grid,
                                                   const std::vector<double>& base,
                                                   const std::vector<SurfacePoint>& points,
@@ -1475,7 +1156,8 @@ inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid& grid,
                                                   const std::vector<int>& regions = {},
                                                   const std::vector<double>& secondary = {}) {
     const auto cells = detail::prepare_surface_cells(grid, points);
-    return detail::simulate_field(cells.layer, covariance, options, cells.hard, regions, nullptr, &base, secondary);
+    return detail::Simulation<Search>(cells.layer, options, regions, nullptr, &base, secondary)
+        .run(covariance, cells.hard);
 }
 
 } // namespace sgs

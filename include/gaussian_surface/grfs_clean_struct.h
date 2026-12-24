@@ -2,16 +2,17 @@
 #define GAUSSIAN_SURFACE_SURFACE_GRFS_H
 
 // GRFS. Моделирование поверхности по контрольным точкам на прямоугольной сетке.
-// Для сборки нужны C++17 и pocketfft_hdronly.h. Подключайте один вариант GRFS.
+// Для сборки нужны C++17, Eigen и pocketfft_hdronly.h.
 // Начните с Simulator::generate() в разделе 12. Для каждой новой поверхности
 // достаточно передать другой seed уже подготовленному симулятору.
 //
-//  1–3   Распределение, входные данные и проверка параметров.
+//  1–3   Статистика, распределение, входные данные и проверка параметров.
 //  4–5   Ковариация и привязка точек к сетке.
 //  6     Получение случайного поля через PocketFFT.
 //  7–10  Кригинг и точное воспроизведение контрольных значений.
 // 11–12  Оценка статистики и построение готовой поверхности.
 
+#include <Eigen/Cholesky>
 #include <pocketfft_hdronly.h>
 
 #include <algorithm>
@@ -27,234 +28,20 @@
 #include <random>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 // ────────────────────────────────────────────────────────────────────────
-// 1. Распределение значений. Общая часть для SGS и GRFS
+// 1. Статистика и распределения. Общая часть для SGS и GRFS
 // ────────────────────────────────────────────────────────────────────────
 
-// При совместном использовании с SGS подключайте заголовки в одном порядке
-// во всём проекте. Общую часть определяет первый подключённый заголовок.
-#ifndef GAUSSIAN_SURFACE_DISTRIBUTION_H
-#define GAUSSIAN_SURFACE_DISTRIBUTION_H
-
-namespace gaussian_surface::marginal {
-
-enum class Distribution { gaussian, empirical, normal };
-
-struct Statistics {
-    double mean, standard_deviation, minimum, maximum;
-};
-
-inline void require(bool valid, const char* message) {
-    if (!valid) throw std::invalid_argument(message);
-}
-
-template<class Options>
-inline void validate(const Options& options) {
-    require(options.distribution == Distribution::gaussian ||
-            options.distribution == Distribution::normal || options.distribution == Distribution::empirical,
-            "Неверно задан тип распределения");
-    require(options.distribution != Distribution::gaussian || (!options.minimum && !options.maximum),
-            "Границы можно задать только для нормального или эмпирического распределения");
-}
-
-// Считаем отклонения от первого значения, чтобы сохранить точность при больших отметках.
-inline long double mean_offset(const std::vector<double>& data) {
-    long double sum = 0;
-    for (double value : data)
-        sum += static_cast<long double>(value) - data.front();
-    return sum / data.size();
-}
-
-inline double standard_deviation(const std::vector<double>& data, long double mean) {
-    long double norm = 0;
-    for (double value : data)
-        norm = std::hypot(norm, value - mean);
-    return static_cast<double>(norm / std::sqrt(static_cast<long double>(data.size())));
-}
-
-inline Statistics statistics(const std::vector<double>& data) {
-    require(!data.empty(), "Для оценки распределения нужны контрольные точки");
-    const auto ends = std::minmax_element(data.begin(), data.end());
-    const long double mean = data.front() + mean_offset(data);
-    const double sd = standard_deviation(data, mean);
-    require(std::isfinite(mean) && std::isfinite(sd),
-            "Переполнение при расчёте среднего или стандартного отклонения");
-    return {static_cast<double>(mean), sd, *ends.first, *ends.second};
-}
-
-// Сравниваем значения двух свойств в одних и тех же точках.
-inline double correlation(const std::vector<double>& x, const std::vector<double>& y) {
-    require(x.size() == y.size() && x.size() >= 2,
-            "Для расчёта корреляции нужны хотя бы две пары наблюдений");
-    const auto mx = mean_offset(x);
-    const auto my = mean_offset(y);
-    long double xx = 0., yy = 0., xy = 0.;
-    for (std::size_t i = 0; i < x.size(); ++i) {
-        const auto dx = static_cast<long double>(x[i]) - x.front() - mx;
-        const auto dy = static_cast<long double>(y[i]) - y.front() - my;
-        xx += dx * dx;
-        yy += dy * dy;
-        xy += dx * dy;
-    }
-    require(xx > 0. && yy > 0., "Для расчёта корреляции значения каждой из двух переменных должны различаться");
-    const double rho = static_cast<double>(xy / (std::sqrt(xx) * std::sqrt(yy)));
-    require(std::isfinite(rho), "Переполнение при расчёте корреляции");
-    return std::clamp(rho, -1., 1.);
-}
-
-// Переводим наблюдения в стандартную нормальную шкалу и обратно.
-class ScoreTransform {
-    std::vector<double> values_, ranks_;
-    double mean_ = 0., sd_ = 1.;
-    double cdf_start_ = 0., mass_ = 1.;
-    bool reflected_ = false, truncated_ = false;
-
-public:
-    double lower = -std::numeric_limits<double>::infinity();
-    double upper = std::numeric_limits<double>::infinity();
-
-    template<class Options>
-    ScoreTransform(const Options& opt, std::vector<double> data) {
-        const bool empirical = opt.distribution == Distribution::empirical;
-        const bool relative = (opt.minimum && opt.minimum_relative) || (opt.maximum && opt.maximum_relative);
-        Statistics stats{};
-        if (empirical || relative || opt.estimate_normal) stats = statistics(data);
-
-        set_bounds(opt, stats, empirical);
-        check_bounds(data);
-        if (empirical) prepare_ranks(data);
-        else prepare_normal(opt, stats, data);
-    }
-
-    double forward(double value) const {
-        if (!values_.empty()) return empirical_score(value);
-        if (sd_ == 0.) return 0.;
-        const double score = (value - mean_) / sd_;
-        if (!truncated_) return score;
-
-        const double p = (cdf(reflected_ ? -score : score) - cdf_start_) / mass_;
-        const double q = quantile(std::clamp(p, 1.e-15, 1. - 1.e-15));
-        return reflected_ ? -q : q;
-    }
-
-    double inverse(double score) const {
-        if (!values_.empty()) return empirical_value(score);
-        if (!truncated_) return mean_ + sd_ * score;
-
-        const double p = cdf_start_ + mass_ * cdf(reflected_ ? -score : score);
-        const double q = quantile(p);
-        return std::clamp(mean_ + sd_ * (reflected_ ? -q : q), lower, upper);
-    }
-
-private:
-    // Вероятность получить значение не выше z и обратный поиск по вероятности.
-    static double cdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.)); }
-
-    static double quantile(double p) {
-        if (p == 0.5) return 0.;
-        const double tail = p < 0.5 ? p : 1. - p;
-        double left = -39., right = 0.;
-        for (int i = 0; i < 56; ++i) {
-            const double mid = (left + right) * 0.5;
-            if (cdf(mid) < tail) left = mid;
-            else right = mid;
-        }
-        return p < 0.5 ? left : -left;
-    }
-
-    // Относительная граница расширяет весь исходный диапазон на заданный процент.
-    static double bound(double value, bool percent, bool low, const Statistics& stats) {
-        if (percent) {
-            require(value >= 0., "Процент расширения диапазона не может быть отрицательным");
-            const double margin = (stats.maximum - stats.minimum) * (value / 100.);
-            value = low ? stats.minimum - margin : stats.maximum + margin;
-        }
-        require(std::isfinite(value), "Неверно задана граница распределения");
-        return value;
-    }
-
-    template<class Options>
-    void set_bounds(const Options& opt, const Statistics& stats, bool empirical) {
-        if (opt.minimum) lower = bound(*opt.minimum, opt.minimum_relative, true, stats);
-        else if (empirical) lower = stats.minimum;
-        if (opt.maximum) upper = bound(*opt.maximum, opt.maximum_relative, false, stats);
-        else if (empirical) upper = stats.maximum;
-    }
-
-    void check_bounds(const std::vector<double>& data) const {
-        require(lower <= upper, "Нижняя граница распределения выше верхней");
-        for (double z : data)
-            require(z >= lower && z <= upper, "Значение наблюдения выходит за границы распределения");
-    }
-
-    // Для одинаковых значений берём середину занятого ими интервала вероятностей.
-    void prepare_ranks(std::vector<double>& data) {
-        std::sort(data.begin(), data.end());
-        for (std::size_t first = 0; first < data.size();) {
-            std::size_t end = first + 1;
-            while (end < data.size() && data[end] == data[first]) ++end;
-            values_.push_back(data[first]);
-            ranks_.push_back((static_cast<double>(first) + static_cast<double>(end)) / (2. * data.size()));
-            first = end;
-        }
-    }
-
-    double empirical_score(double value) const {
-        const auto it = std::lower_bound(values_.begin(), values_.end(), value);
-        require(it != values_.end() && *it == value, "Для эмпирического преобразования нужно значение из выборки");
-        return quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
-    }
-
-    double empirical_value(double score) const {
-        if (values_.size() == 1) return values_.front();
-        const double p = cdf(score);
-        const auto it = std::lower_bound(ranks_.begin(), ranks_.end(), p);
-        const auto i = static_cast<std::size_t>(it - ranks_.begin());
-        const double start = i ? ranks_[i - 1] : 0.;
-        const double end = i < ranks_.size() ? ranks_[i] : 1.;
-        const double left = i ? values_[i - 1] : lower;
-        const double right = i < values_.size() ? values_[i] : upper;
-        const double fraction = (p - start) / (end - start);
-        return std::clamp((1. - fraction) * left + fraction * right, lower, upper);
-    }
-
-    template<class Options>
-    void prepare_normal(const Options& opt, const Statistics& stats, const std::vector<double>& data) {
-        mean_ = opt.estimate_normal ? stats.mean : std::optional<double>(opt.mean).value_or(0.);
-        sd_ = opt.estimate_normal ? stats.standard_deviation : opt.standard_deviation;
-        require(std::isfinite(sd_) && sd_ >= 0., "Неверно задано стандартное отклонение");
-        if (sd_ == 0.) check_constant(data);
-        else if (opt.minimum || opt.maximum) prepare_truncation();
-    }
-
-    void check_constant(const std::vector<double>& data) const {
-        require(mean_ >= lower && mean_ <= upper, "При нулевом разбросе среднее выходит за заданные границы");
-        for (double z : data)
-            require(z == mean_,
-                    "При нулевом стандартном отклонении значения контрольных точек должны совпадать со средним");
-    }
-
-    // Для далёкого правого хвоста считаем зеркальный левый, чтобы не вычитать два числа около 1.
-    void prepare_truncation() {
-        truncated_ = true;
-        require(lower < upper, "Для усечённого нормального распределения нижняя граница должна быть меньше верхней");
-        reflected_ = lower > mean_;
-        const double a = (lower - mean_) / sd_;
-        const double b = (upper - mean_) / sd_;
-        cdf_start_ = cdf(reflected_ ? -b : a);
-        mass_ = cdf(reflected_ ? -a : b) - cdf_start_;
-        require(mass_ > 0.,
-                "Не хватает точности для расчёта вероятности в заданном интервале нормального распределения");
-    }
-};
-
-} // namespace gaussian_surface::marginal
-#endif // GAUSSIAN_SURFACE_DISTRIBUTION_H
+#include "surface_statistics.h"
+#include "neighbor_search.h"
 
 namespace surface_grfs {
+
+using DefaultSearch = gaussian_surface::spatial::KdTree<2>;
 
 // ────────────────────────────────────────────────────────────────────────
 // 2. Входные данные, настройки и сведения о подготовленной сетке
@@ -314,11 +101,6 @@ struct Options {
     bool estimate_normal = false;
     std::optional<double> minimum, maximum;
     bool minimum_relative = false, maximum_relative = false;
-
-    // Связь со второй картой на той же сетке
-    bool colocated_cokriging = false;
-    double correlation_coefficient = 0.8;
-    bool estimate_correlation = false;
 };
 
 struct PreparationInfo {
@@ -328,6 +110,7 @@ struct PreparationInfo {
 
 namespace detail {
 
+namespace spatial = gaussian_surface::spatial;
 using gaussian_surface::marginal::ScoreTransform;
 using gaussian_surface::marginal::statistics;
 using gaussian_surface::marginal::require;
@@ -517,11 +300,13 @@ struct Constraint {
             nodes[count++] = {x_index, y_index, x_index + y_index * nx, weight};
     }
 
+    const SupportNode* begin() const { return nodes.data(); }
+    const SupportNode* end() const { return begin() + count; }
+
     // Внутри ячейки значение точки задают четыре узла, на ребре два, в узле один.
     double evaluate(const std::vector<double>& field) const {
-        double z = 0;
-        for (std::size_t i = 0; i < count; ++i)
-            z += nodes[i].weight * field[nodes[i].index];
+        double z = 0.;
+        for (const auto& node : *this) z += node.weight * field[node.index];
         return z;
     }
 };
@@ -862,12 +647,9 @@ private:
     std::vector<double> scatter(const std::vector<Constraint>& points,
                                 const std::vector<double>& coefficients) const {
         std::vector<double> impulses(mx_ * my_);
-        for (std::size_t i = 0; i < points.size(); ++i) {
-            for (std::size_t s = 0; s < points[i].count; ++s) {
-                const auto& node = points[i].nodes[s];
+        for (std::size_t i = 0; i < points.size(); ++i)
+            for (const auto& node : points[i])
                 impulses[node.y * mx_ + node.x] += node.weight * coefficients[i];
-            }
-        }
         return impulses;
     }
 
@@ -893,75 +675,56 @@ inline double node_correlation(std::size_t x, std::size_t y, const SupportNode& 
 inline double node_covariance(std::size_t x, std::size_t y, const Constraint& point,
                               const Spectral& spectral) {
     double value = 0.;
-    for (std::size_t i = 0; i < point.count; ++i) {
-        const auto& node = point.nodes[i];
+    for (const auto& node : point)
         value += node.weight * node_correlation(x, y, node, spectral);
-    }
     return value;
 }
 
 // Точки могут находиться между узлами. Учитываем веса с обеих сторон.
 inline double point_covariance(const Constraint& a, const Constraint& b, const Spectral& spectral) {
     double value = 0.;
-    for (std::size_t i = 0; i < a.count; ++i) {
-        const auto& u = a.nodes[i];
-        for (std::size_t j = 0; j < b.count; ++j) {
-            const auto& v = b.nodes[j];
+    for (const auto& u : a)
+        for (const auto& v : b)
             value += u.weight * v.weight * node_correlation(u.x, u.y, v, spectral);
-        }
-    }
     return value;
 }
 
-// Разложение Холецкого. Для каждого набора точек достаточно сохранить нижний треугольник.
+// Разложение выполняется на месте. Нижний треугольник используем повторно
+// для поправок кригинга и для точной привязки точек с общими узлами.
 class Cholesky {
-    std::vector<double> lower_;
-    std::size_t size_ = 0;
+    Eigen::MatrixXd lower_;
+    Eigen::VectorXd diagonal_;
 
 public:
-    template<class Entry>
-    void factor(std::size_t n, Entry entry) {
-        if (n && n > lower_.max_size() / n)
+    static void check_size(std::size_t count) {
+        constexpr auto max_entries = (std::min)(std::size_t((std::numeric_limits<Eigen::Index>::max)()),
+                                                 (std::numeric_limits<std::size_t>::max)() / sizeof(double));
+        if (count && count > max_entries / count)
             throw std::length_error("GRFS: Переполнение при расчёте размера матрицы контрольных точек");
-        size_ = n;
-        lower_.resize(n * n);
-        for (std::size_t i = 0; i < n; ++i)
-            for (std::size_t j = 0; j <= i; ++j)
-                lower_[i * n + j] = factor_entry(i, j, entry(i, j));
+    }
+
+    template<class Entry>
+    void factor(std::size_t count, Entry entry) {
+        check_size(count);
+        const auto n = static_cast<Eigen::Index>(count);
+        lower_.resize(n, n);
+        for (std::size_t j = 0; j < count; ++j)
+            for (std::size_t i = j; i < count; ++i)
+                lower_(i, j) = entry(i, j);
+
+        // Даже при успешном разложении очень малый остаток означает зависимые данные.
+        diagonal_ = lower_.diagonal();
+        Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> chol(lower_);
+        constexpr double tolerance = 64. * std::numeric_limits<double>::epsilon();
+        require(chol.info() == Eigen::Success &&
+                (lower_.diagonal().array().square() > tolerance * diagonal_.array()).all(),
+                "GRFS: Контрольные точки с точными значениями образуют зависимую или плохо обусловленную систему");
     }
 
     void solve(std::vector<double>& rhs) const {
-        forward_substitution(rhs);
-        backward_substitution(rhs);
-    }
-
-private:
-    double factor_entry(std::size_t i, std::size_t j, double entry) const {
-        double pivot = entry;
-        for (std::size_t k = 0; k < j; ++k)
-            pivot -= lower_[i * size_ + k] * lower_[j * size_ + k];
-
-        if (i != j) return pivot / lower_[j * size_ + j];
-        if (!(pivot > 64. * std::numeric_limits<double>::epsilon() * entry))
-            throw std::invalid_argument(
-                "GRFS: Контрольные точки с точными значениями образуют зависимую или плохо обусловленную систему");
-        return std::sqrt(pivot);
-    }
-
-    void forward_substitution(std::vector<double>& rhs) const {
-        for (std::size_t i = 0; i < size_; ++i) {
-            for (std::size_t j = 0; j < i; ++j)
-                rhs[i] -= lower_[i * size_ + j] * rhs[j];
-            rhs[i] /= lower_[i * size_ + i];
-        }
-    }
-
-    void backward_substitution(std::vector<double>& rhs) const {
-        for (std::size_t i = size_; i-- > 0;) {
-            rhs[i] /= lower_[i * size_ + i];
-            for (std::size_t j = 0; j < i; ++j)
-                rhs[j] -= lower_[i * size_ + j] * rhs[i];
-        }
+        Eigen::Map<Eigen::VectorXd> x(rhs.data(), lower_.rows());
+        lower_.triangularView<Eigen::Lower>().solveInPlace(x);
+        lower_.transpose().triangularView<Eigen::Upper>().solveInPlace(x);
     }
 };
 
@@ -971,11 +734,9 @@ class KrigingSystem {
     double denominator_ = 0.;
 
 public:
-    template<class PointAt>
-    void prepare(std::size_t n, PointAt at, const Spectral& spectral, Kriging kriging) {
-        matrix_.factor(n, [&](std::size_t i, std::size_t j) {
-            return point_covariance(at(i), at(j), spectral);
-        });
+    template<class Entry>
+    void prepare(std::size_t n, Entry covariance, Kriging kriging) {
+        matrix_.factor(n, covariance);
         inverse_ones_.clear();
         if (kriging == Kriging::ordinary) prepare_mean(n);
     }
@@ -1005,126 +766,103 @@ private:
 // 8. Локальный кригинг. Поиск соседей и повторное использование решения
 // ────────────────────────────────────────────────────────────────────────
 
-class NeighborSearch {
-public:
-    using Candidate = std::pair<double, std::size_t>;
-    using Heap = std::vector<Candidate>;
-
-    NeighborSearch(const std::vector<Constraint>& points, const Options& opt)
-        : count_(opt.max_neighbors), tolerance_(opt.approximate_search ? 1.1 : 1.) {
-        tree_.reserve(points.size());
-        for (const auto& p : points)
-            tree_.push_back({p.x, p.y, tree_.size()});
-        split(0, tree_.size(), true);
-    }
-
-    void nearest(double x, double y, Heap& heap, std::vector<std::size_t>& ids) const {
-        heap.clear();
-        visit(x, y, 0, tree_.size(), true, heap);
-        ids.clear();
-        for (const auto& item : heap)
-            ids.push_back(item.second);
-        // Порядок обхода дерева не должен влиять на порядок уравнений.
-        std::sort(ids.begin(), ids.end());
-    }
-
-private:
-    struct Location {
-        double x, y;
-        std::size_t id;
-    };
-
-    std::vector<Location> tree_;
-    std::size_t count_;
-    double tolerance_;
-
-    // На каждом уровне делим точки пополам, чередуя оси X и Y.
-    void split(std::size_t first, std::size_t end, bool by_x) {
-        if (end - first < 2) return;
-        const auto mid = first + (end - first) / 2;
-        auto compare = [by_x](const Location& a, const Location& b) {
-            return std::make_pair(by_x ? a.x : a.y, a.id) < std::make_pair(by_x ? b.x : b.y, b.id);
-        };
-        std::nth_element(tree_.begin() + first, tree_.begin() + mid, tree_.begin() + end, compare);
-        split(first, mid, !by_x);
-        split(mid + 1, end, !by_x);
-    }
-
-    // В начале очереди находится самый далёкий из отобранных соседей.
-    void consider(Candidate candidate, Heap& heap) const {
-        if (heap.size() < count_) {
-            heap.push_back(candidate);
-        } else {
-            if (candidate >= heap.front()) return;
-            std::pop_heap(heap.begin(), heap.end());
-            heap.back() = candidate;
-        }
-        std::push_heap(heap.begin(), heap.end());
-    }
-
-    bool search_far_side(double delta, const Heap& heap) const {
-        return heap.size() < count_ || std::abs(delta) * tolerance_ <= heap.front().first;
-    }
-
-    void visit(double x, double y, std::size_t first, std::size_t end, bool by_x, Heap& heap) const {
-        if (first == end) return;
-        const auto mid = first + (end - first) / 2;
-        const auto& p = tree_[mid];
-        consider({std::hypot(x - p.x, y - p.y), p.id}, heap);
-
-        const double delta = by_x ? x - p.x : y - p.y;
-        const bool left = delta < 0;
-        visit(x, y, left ? first : mid + 1, left ? mid : end, !by_x, heap);
-        if (search_far_side(delta, heap))
-            visit(x, y, left ? mid + 1 : first, left ? end : mid, !by_x, heap);
-    }
-};
-
+template<class Search>
 class LocalKriging {
-    NeighborSearch tree_;
+    Search tree_;
+    spatial::Query query_;
     Kriging kriging_;
 
     // Рабочие массивы принадлежат одной реализации. У соседних узлов набор точек часто совпадает.
     struct Neighborhood {
-        NeighborSearch::Heap heap;
-        std::vector<std::size_t> ids, previous;
-        std::vector<double> coefficients;
+        spatial::Candidates candidates;
+        std::vector<std::size_t> ids, prepared_ids, previous;
+        std::vector<double> coefficients, covariance, next_covariance;
         KrigingSystem system;
         double offset = 0.;
 
+        explicit Neighborhood(std::size_t n) {
+            Cholesky::check_size(n);
+            covariance.resize(index(n, 0));
+            next_covariance.resize(covariance.size());
+        }
+
+        // Списки отсортированы. За один проход находим позиции общих точек.
+        void match_points() {
+            const auto n = ids.size();
+            previous.resize(n);
+            std::size_t j = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                while (j < prepared_ids.size() && prepared_ids[j] < ids[i]) ++j;
+                previous[i] = j < prepared_ids.size() && prepared_ids[j] == ids[i] ? j : n;
+            }
+        }
+
+        // Храним по одному значению на пару, включая диагональ.
+        static std::size_t index(std::size_t i, std::size_t j) {
+            return i * (i + 1) / 2 + j;
+        }
+
+        // Даже если поиск меняет порядок обхода, уравнения идут по индексу точки.
+        void select(const Search& tree, spatial::Position<2> target, spatial::Query query,
+                    std::size_t point_count) {
+            candidates.clear();
+            tree.nearest(target, query, candidates);
+            ids.clear();
+            for (const auto& candidate : candidates) ids.push_back(candidate.second);
+            std::sort(ids.begin(), ids.end());
+            if constexpr (!std::is_same_v<Search, DefaultSearch>) {
+                require(ids.size() == query.count && !ids.empty() && ids.back() < point_count &&
+                        std::adjacent_find(ids.begin(), ids.end()) == ids.end(),
+                        "GRFS: Внешний поиск вернул неверный набор соседей");
+            }
+        }
+
         void update(const std::vector<Constraint>& points, const Spectral& spectral,
                     const std::vector<double>& residuals, Kriging kriging) {
-            if (ids == previous) return;
-            auto at = [&](std::size_t k) -> const Constraint& { return points[ids[k]]; };
-            system.prepare(ids.size(), at, spectral, kriging);
+            if (ids == prepared_ids) return;
+            const auto n = ids.size();
+            match_points();
+            system.prepare(n, [&](std::size_t i, std::size_t j) {
+                const auto a = previous[i], b = previous[j];
+                const double value = a < n && b < n ? covariance[index(a, b)]
+                    : point_covariance(points[ids[i]], points[ids[j]], spectral);
+                next_covariance[index(i, j)] = value;
+                return value;
+            }, kriging);
+            covariance.swap(next_covariance);
             coefficients.clear();
             for (auto id : ids)
                 coefficients.push_back(residuals[id]);
             offset = system.solve(coefficients);
-            previous = ids;
+            prepared_ids.swap(ids);
         }
 
         double correction(std::size_t x, std::size_t y, const std::vector<Constraint>& points,
                           const Spectral& spectral) const {
             double value = offset;
-            for (std::size_t k = 0; k < ids.size(); ++k)
-                value += coefficients[k] * node_covariance(x, y, points[ids[k]], spectral);
+            for (std::size_t k = 0; k < prepared_ids.size(); ++k)
+                value += coefficients[k] * node_covariance(x, y, points[prepared_ids[k]], spectral);
             return value;
         }
     };
 
 public:
     LocalKriging(const std::vector<Constraint>& points, const Options& opt)
-        : tree_(points, opt), kriging_(opt.kriging) {}
+        : query_{opt.max_neighbors, std::numeric_limits<double>::infinity(), opt.approximate_search},
+          kriging_(opt.kriging) {
+        for (std::size_t i = 0; i < points.size(); ++i)
+            tree_.add({points[i].x, points[i].y}, i, true);
+        tree_.build();
+    }
 
     void correct(const Grid& grid, const Spectral& spectral, const std::vector<Constraint>& points,
                  const std::vector<double>& residuals, std::vector<double>& field) const {
-        Neighborhood neighbors;
+        Neighborhood neighbors(query_.count);
         for (std::size_t j = 0; j < grid.ny; ++j) {
             const double y = std::fma(static_cast<double>(j), grid.dy, grid.y0);
             for (std::size_t i = 0; i < grid.nx; ++i) {
                 const double x = std::fma(static_cast<double>(i), grid.dx, grid.x0);
-                tree_.nearest(x, y, neighbors.heap, neighbors.ids);
+                neighbors.select(tree_, {x, y}, query_, points.size());
                 neighbors.update(points, spectral, residuals, kriging_);
                 field[j * grid.nx + i] += neighbors.correction(i, j, points, spectral);
             }
@@ -1186,8 +924,8 @@ private:
         std::iota(parent.begin(), parent.end(), std::size_t{0});
         std::map<std::size_t, std::size_t> owner;
         for (std::size_t i = 0; i < points.size(); ++i) {
-            for (std::size_t j = 0; j < points[i].count; ++j) {
-                const auto [it, inserted] = owner.emplace(points[i].nodes[j].index, i);
+            for (const auto& node : points[i]) {
+                const auto [it, inserted] = owner.emplace(node.index, i);
                 if (!inserted) parent[root(parent, i)] = root(parent, it->second);
             }
         }
@@ -1199,10 +937,9 @@ private:
 
     static double shared_weight(const Constraint& a, const Constraint& b) {
         double dot = 0.;
-        for (std::size_t i = 0; i < a.count; ++i)
-            for (std::size_t j = 0; j < b.count; ++j)
-                if (a.nodes[i].index == b.nodes[j].index)
-                    dot += a.nodes[i].weight * b.nodes[j].weight;
+        for (const auto& u : a)
+            for (const auto& v : b)
+                if (u.index == v.index) dot += u.weight * v.weight;
         return dot;
     }
 
@@ -1210,10 +947,8 @@ private:
     static double free_weight_square_sum(const Constraint& point, const std::vector<double>& field,
                                   double limit) {
         double norm = 0.;
-        for (std::size_t i = 0; i < point.count; ++i) {
-            const auto& node = point.nodes[i];
+        for (const auto& node : point)
             if (field[node.index] != limit) norm += node.weight * node.weight;
-        }
         return norm;
     }
 
@@ -1225,8 +960,7 @@ private:
             const double limit = error > 0. ? bounds.upper : bounds.lower;
             const double norm = free_weight_square_sum(point, field, limit);
             if (norm == 0.) return;
-            for (std::size_t i = 0; i < point.count; ++i) {
-                const auto& node = point.nodes[i];
+            for (const auto& node : point) {
                 auto& value = field[node.index];
                 if (value != limit)
                     value = std::clamp(value + error * node.weight / norm, bounds.lower, bounds.upper);
@@ -1265,13 +999,9 @@ private:
 
     static void apply_changes(const Block& block, const std::vector<Constraint>& points,
                               const std::vector<double>& changes, std::vector<double>& field) {
-        for (std::size_t i = 0; i < block.ids.size(); ++i) {
-            const auto& point = points[block.ids[i]];
-            for (std::size_t j = 0; j < point.count; ++j) {
-                const auto& node = point.nodes[j];
+        for (std::size_t i = 0; i < block.ids.size(); ++i)
+            for (const auto& node : points[block.ids[i]])
                 field[node.index] += node.weight * changes[i];
-            }
-        }
     }
 
     static void enforce_bounds(const Block& block, const std::vector<Constraint>& points,
@@ -1281,8 +1011,8 @@ private:
             const auto& point = points[id];
             const double target = targets[id];
             const bool fixed = point.count == 1 || target == bounds.lower || target == bounds.upper;
-            for (std::size_t j = 0; j < point.count; ++j) {
-                auto& value = field[point.nodes[j].index];
+            for (const auto& node : point) {
+                auto& value = field[node.index];
                 value = fixed ? target : std::clamp(value, bounds.lower, bounds.upper);
             }
         }
@@ -1316,8 +1046,8 @@ public:
     void apply(const Grid& grid, const std::vector<Constraint>& points,
                const std::vector<double>& coefficients, std::vector<double>& field) const {
         for (std::size_t i = 0; i < points.size(); ++i)
-            for (std::size_t j = 0; j < points[i].count; ++j)
-                add_node(grid, points[i].nodes[j], coefficients[i], field);
+            for (const auto& node : points[i])
+                add_node(grid, node, coefficients[i], field);
     }
 
 private:
@@ -1377,12 +1107,12 @@ inline Statistics estimate_statistics(const Grid& grid, const std::vector<Point>
 // 12. Simulator. Подготовка модели и построение одной поверхности
 // ────────────────────────────────────────────────────────────────────────
 
-class Simulator {
+template<class Search = DefaultSearch>
+class BasicSimulator {
 public:
     // Сетка, спектр и система кригинга сохраняются для следующих вызовов generate.
-    Simulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points = {},
-              std::vector<double> trend = {}, Options options = {},
-              std::vector<double> secondary = {})
+    BasicSimulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points = {},
+                   std::vector<double> trend = {}, Options options = {})
         : grid_(detail::validate_grid(grid, options)),
           trend_(detail::validate_trend(grid_, std::move(trend))),
           points_(detail::prepare_points(grid_, points, options.max_control_points)),
@@ -1393,7 +1123,6 @@ public:
           scale_(std::sqrt(model_.sill())),
           mean_(choose_mean(options)) {
         prepare_targets();
-        if (options.colocated_cokriging) prepare_secondary(options, std::move(secondary));
         if (!points_.empty()) prepare_kriging(options);
     }
 
@@ -1404,7 +1133,6 @@ public:
     // Основной ход расчёта. Результат идёт по строкам слева направо, снизу вверх.
     std::vector<double> generate(std::uint64_t seed) const {
         auto field = spectral_.sample(seed);
-        if (!secondary_offset_.empty()) mix_secondary(field);
         if (!points_.empty()) condition(field);
         restore_values(field);
         check_result(field);
@@ -1422,10 +1150,8 @@ private:
     double scale_, mean_;
     std::vector<double> targets_;     // Те же наблюдения в шкале моделирования.
 
-    std::vector<double> secondary_offset_;
-    double innovation_scale_ = 1.;
     detail::KrigingSystem global_;
-    std::optional<detail::LocalKriging> local_;
+    std::optional<detail::LocalKriging<Search>> local_;
     detail::CompactCorrection compact_;
     detail::Projection projection_;
 
@@ -1476,39 +1202,7 @@ private:
         }
     }
 
-    // 12.2. Дополнительная карта. При необходимости оцениваем связь по парам наблюдений.
-    double secondary_correlation(const Options& options, const std::vector<double>& secondary) const {
-        if (!options.estimate_correlation) {
-            detail::require(std::abs(options.correlation_coefficient) <= 1.,
-                            "GRFS: Коэффициент корреляции должен быть в диапазоне от −1 до 1");
-            return options.correlation_coefficient;
-        }
-        std::vector<double> paired;
-        paired.reserve(points_.size());
-        for (const auto& point : points_)
-            paired.push_back(point.evaluate(secondary));
-        return gaussian_surface::marginal::correlation(targets_, paired);
-    }
-
-    void prepare_secondary(const Options& options, std::vector<double> secondary) {
-        detail::require(secondary.size() == grid_.nx * grid_.ny,
-                        "GRFS: Размер дополнительной сетки не совпадает с размером основной");
-        const auto stats = detail::statistics(secondary);
-        detail::require(stats.standard_deviation > 0., "GRFS: Все значения дополнительной сетки одинаковы");
-        const double rho = secondary_correlation(options, secondary);
-        if (rho == 0.) return;
-        innovation_scale_ = std::sqrt(1. - rho * rho);
-        for (auto& value : secondary)
-            value = rho * ((value - stats.mean) / stats.standard_deviation);
-        secondary_offset_ = std::move(secondary);
-    }
-
-    void mix_secondary(std::vector<double>& field) const {
-        for (std::size_t i = 0; i < field.size(); ++i)
-            field[i] = secondary_offset_[i] + innovation_scale_ * field[i];
-    }
-
-    // 12.3. Привязка случайного поля к контрольным точкам.
+    // 12.2. Привязка случайного поля к контрольным точкам.
     void prepare_kriging(const Options& options) {
         const bool local = options.search_mode == SearchMode::local && options.max_neighbors < points_.size();
         if (local || transform_) projection_.prepare(points_);
@@ -1516,8 +1210,9 @@ private:
             local_.emplace(points_, options);
             return;
         }
-        auto at = [&](std::size_t i) -> const detail::Constraint& { return points_[i]; };
-        global_.prepare(points_.size(), at, spectral_, options.kriging);
+        global_.prepare(points_.size(), [&](std::size_t i, std::size_t j) {
+            return detail::point_covariance(points_[i], points_[j], spectral_);
+        }, options.kriging);
         compact_.prepare(grid_, model_, spectral_, points_);
     }
 
@@ -1543,7 +1238,7 @@ private:
         }
     }
 
-    // 12.4. Возвращаем значения в исходные единицы и восстанавливаем тренд.
+    // 12.3. Возвращаем значения в исходные единицы и восстанавливаем тренд.
     void restore_values(std::vector<double>& field) const {
         if (!transform_) {
             for (std::size_t i = 0; i < field.size(); ++i)
@@ -1575,7 +1270,7 @@ private:
         projection_.apply(points_, quantities_, field, &*transform_);
     }
 
-    // 12.5. Проверяем каждую отметку и совпадение поверхности с исходными данными.
+    // 12.4. Проверяем каждую отметку и совпадение поверхности с исходными данными.
     void check_result(const std::vector<double>& field) const {
         for (double value : field)
             if (!std::isfinite(value))
@@ -1589,13 +1284,16 @@ private:
     static void check_observation(const detail::Constraint& point, const std::vector<double>& field,
                                   double reference) {
         double magnitude = (std::max)(std::abs(point.target), reference);
-        for (std::size_t i = 0; i < point.count; ++i)
-            magnitude = (std::max)(magnitude, std::abs(field[point.nodes[i].index]));
+        for (const auto& node : point)
+            magnitude = (std::max)(magnitude, std::abs(field[node.index]));
         if (!(std::abs(point.evaluate(field) - point.target) <= 1e-9 * magnitude))
             throw std::runtime_error(
                 "GRFS: Отклонение от заданного значения в контрольной точке превышает допустимую погрешность");
     }
 };
+
+// Прежний вызов Simulator(...) использует встроенный поиск.
+using Simulator = BasicSimulator<>;
 
 } // namespace surface_grfs
 #endif // GAUSSIAN_SURFACE_SURFACE_GRFS_H

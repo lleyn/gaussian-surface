@@ -20,12 +20,13 @@ Petrel приведены в [руководстве по новым настр�
 [Руководство по SGS и Petrel](docs/sgs.md) содержит разбор алгоритма, источники SLB,
 полевые примеры, описание API и проверку статистики.
 
-Каждый алгоритм помещается в одном заголовке C++17 из `include/gaussian_surface`.
-Для `sgs.h` добавьте в пути поиска заголовков каталог Eigen 3.4 с файлами
-`Eigen/Core` и `Eigen/Cholesky`. При подключении через цель CMake
-`gaussian_surface::sgs` этот путь передаётся автоматически.
-Для `surface_grfs.h` достаточно стандартной библиотеки C++17.
-Оба заголовка можно подключать вместе в любом порядке.
+SGS и GRFS используют [общий поиск соседей](docs/neighbor-search.md) и
+[общую статистику](include/gaussian_surface/surface_statistics.h). Основные реализации
+находятся в [sgs_clean_struct.h](include/gaussian_surface/sgs_clean_struct.h) и
+[grfs_clean_struct.h](include/gaussian_surface/grfs_clean_struct.h). Имена `sgs.h`,
+`surface_grfs.h`, `*_clean.h` и `*_no_comments.h` сохранены для подключения этих же реализаций.
+Для C++17 нужны заголовки Eigen 3.4, для GRFS также PocketFFT и поддержка потоков.
+Цели CMake `gaussian_surface::sgs` и `gaussian_surface::grfs` передают зависимости автоматически.
 
 [Форма настроек SGS и GRFS](docs/simulator-settings.md#виджет-sgs-и-grfs)
 сохраняет общие параметры распределения и диапазона высот. Вид кригинга

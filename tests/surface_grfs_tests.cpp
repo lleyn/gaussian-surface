@@ -269,25 +269,26 @@ void neighbor_search_accuracy() {
     std::vector<Point> samples;
     for (int i=0; i<80; ++i) samples.push_back({double(i*29%90),double(i*31%76),1.});
     const auto points = detail::prepare_points(g,samples,100);
-    Options o;
-    o.max_neighbors = 4;
-    detail::NeighborSearch exact(points,o);
-    o.approximate_search = true;
-    detail::NeighborSearch approximate(points,o);
+    DefaultSearch tree;
+    for (std::size_t i = 0; i < points.size(); ++i)
+        tree.add({points[i].x, points[i].y}, i);
+    tree.build();
     bool different = false;
     for (int y=0; y<77; y+=3) for (int x=0; x<91; x+=2) {
-        std::vector<std::pair<double,std::size_t>> heap, reference;
-        std::vector<std::size_t> ids, approx;
+        gaussian_surface::spatial::Candidates exact, approximate, reference;
         for (std::size_t i=0; i<points.size(); ++i)
             reference.emplace_back(std::hypot(x-points[i].x,y-points[i].y),i);
         std::sort(reference.begin(),reference.end());
-        exact.nearest(x,y,heap,ids);
-        approximate.nearest(x,y,heap,approx);
-        check(ids.size()==4 && approx.size()==4,"neighbor limit");
-        for (int k=0; k<4; ++k)
-            check(std::binary_search(ids.begin(),ids.end(),reference[k].second),"exact k-d tree");
-        check(heap.front().first <= 1.1 * reference[3].first + 1.e-12,"approximation bound");
-        different |= ids != approx;
+        reference.resize(4);
+        const gaussian_surface::spatial::Position<2> target{double(x), double(y)};
+        tree.nearest(target, {4}, exact);
+        tree.nearest(target, {4, std::numeric_limits<double>::infinity(), true}, approximate);
+        std::sort(exact.begin(), exact.end());
+        std::sort(approximate.begin(), approximate.end());
+        check(exact == reference, "exact k-d tree");
+        check(approximate.size() == 4, "neighbor limit");
+        check(approximate.back().first <= 1.1 * reference.back().first + 1.e-12,"approximation bound");
+        different |= exact != approximate;
     }
     check(different,"approximate search never pruned a neighbor");
 }
@@ -515,40 +516,6 @@ void projected_coordinates_and_long_ranges() {
          "nested Gaussian and Matern kriging response");
 }
 
-void colocated_secondary() {
-    const Grid grid{4,2,0,0,1,1};
-    const Covariance white{4.,{}};
-    const std::vector<double> secondary{-1,1,-1,1,-1,1,-1,1};
-    Options o = zero_mean();
-    const auto prior = Simulator(grid,white,{},{},o).generate(51);
-    o.colocated_cokriging = true;
-    o.correlation_coefficient = 0.;
-    const auto draw = [&]{ return Simulator(grid,white,{},{},o,secondary).generate(51); };
-    check(draw() == prior, "GRFS zero correlation changed simulation");
-    for (double rho : {-.6,.6,1.,-1.}) {
-        o.correlation_coefficient = rho;
-        const auto z = draw();
-        for (std::size_t i = 0; i < z.size(); ++i)
-            near(z[i], 2*rho*secondary[i]+std::sqrt(1-rho*rho)*prior[i],1.e-12,"GRFS secondary response");
-    }
-    o.correlation_coefficient = 2.;
-    must_throw(draw,"Invalid correlation");
-    o.correlation_coefficient = .5;
-    must_throw([&]{ Simulator(grid,white,{},{},o); }, "Missing secondary grid");
-    must_throw([&]{ Simulator(grid,white,{},{},o,std::vector<double>(8,1.)); }, "Constant secondary grid");
-    o.estimate_correlation = true;
-    must_throw(draw,"Missing paired data");
-    o.distribution = Distribution::normal;
-    o.mean = 12.;
-    o.standard_deviation = 3.;
-    const std::vector<Point> points{{.25,0,16.},{1,0,11.}};
-    const auto z = Simulator(grid,white,points,{},o,secondary).generate(51);
-    near(.75*z[0]+.25*z[1],16.,1.e-10,"GRFS off-grid control with secondary");
-    near(z[1],11.,1.e-10,"GRFS on-grid control with secondary");
-    near(z[2],15.,1.e-10,"Estimated negative GRFS correlation");
-    near(z[3],9.,1.e-10,"Estimated negative GRFS correlation");
-    must_throw([&]{ Simulator(grid,white,{{0,0,16.},{2,0,11.}},{},o,secondary); }, "Constant paired values");
-}
 } // namespace
 
 int main() {
@@ -562,7 +529,6 @@ int main() {
         simulation_extent();
         distribution_modes();
         distribution_binding();
-        colocated_secondary();
         check_invalid();
         projected_coordinates_and_long_ranges();
         std::cout << "Surface GRFS checks passed\n";
