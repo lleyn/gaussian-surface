@@ -295,11 +295,30 @@ void neighbor_search_accuracy() {
         std::sort(exact.begin(), exact.end());
         std::sort(approximate.begin(), approximate.end());
         check(exact == reference, "exact k-d tree");
+        neighbor_search::Candidates scratch;
+        std::vector<std::size_t> ids, expected;
+        tree.nearest_indices(target, {4}, scratch, ids);
+        for (auto v : reference) expected.push_back(v.second);
+        std::sort(expected.begin(), expected.end());
+        std::sort(ids.begin(), ids.end());
+        check(ids == expected, "Быстрый поиск расходится с полным перебором");
         check(approximate.size() == 4, "neighbor limit");
         check(approximate.back().first <= 1.1 * reference.back().first + 1.e-12,"approximation bound");
         different |= exact != approximate;
     }
     check(different,"approximate search never pruned a neighbor");
+    for (double d : {1.e-200, 1., 1.e200}) {
+        DefaultSearch special;
+        special.add({3*d,4*d}, 0);
+        special.add({0.,5*d}, 1);
+        special.add({6*d,0.}, 2);
+        special.build();
+        neighbor_search::Candidates scratch, reference;
+        std::vector<std::size_t> ids;
+        special.nearest({}, {1}, reference);
+        special.nearest_indices({}, {1}, scratch, ids);
+        check(ids.size() == 1 && ids[0] == reference.front().second, "Поиск на границе точности");
+    }
 }
 
 // Симметрия ядра действует при смене знаков обеих координат одновременно.
@@ -642,10 +661,105 @@ void projected_coordinates_and_long_ranges() {
          "nested Gaussian and Matern kriging response");
 }
 
+void bounded_groups() {
+    const Grid grid{3, 3, 0., 0., 100., 100.};
+    const Covariance model{.2, {{Kernel::spherical, .8, 200., 200.}}};
+    for (auto mode : {SearchMode::global, SearchMode::local})
+    for (auto distribution : {Distribution::normal, Distribution::empirical}) {
+        Options o;
+        o.distribution = distribution;
+        o.search_mode = mode;
+        o.max_neighbors = 1;
+        o.minimum = 100.; o.maximum = 200.; o.mean = 150.; o.standard_deviation = 25.;
+        std::vector<Point> pts{{50., 100., 150.}, {101., 100., 100.1}};
+        if (distribution == Distribution::empirical) {
+            pts.push_back({0., 0., 100.});
+            pts.push_back({200., 200., 200.});
+        }
+        const Simulator sim(grid, model, pts, {}, o);
+        for (int seed = 0; seed < 100; ++seed) {
+            const auto v = sim.generate(seed);
+            for (double z : v) check(z >= 100. && z <= 200., "Нарушена граница группы");
+            near(.5 * (v[3] + v[4]), 150., 1.e-9, "Общая опора");
+            near(.99 * v[4] + .01 * v[5], 100.1, 1.e-9, "Опора с малым весом");
+        }
+        must_throw([&]{ Simulator bad(grid, model, {{20.,0.,105.},{80.,0.,195.}}, {}, o); },
+                   "Несовместимая группа должна отклоняться при подготовке");
+    }
+}
+
+void regression_tails() {
+    Options o;
+    o.mean = 0.; o.minimum = 0.; o.distribution = Distribution::normal;
+    const Covariance cov{0., {{Kernel::gaussian, 1., 15., 15.}}};
+    const Grid g{17,17,0.,0.,1.,1.};
+    const Simulator sim(g, cov, {{0.,8.,.25}, {1.,8.,2.}}, {}, o);
+    const auto v = sim.generate(42);
+    // Воспроизводим баллы той же реализации независимо от обратного преобразования.
+    const gaussian_surface::marginal::ScoreTransform score(o, {});
+    const auto u = Simulator(g, cov, {{0.,8.,score.forward(.25)}, {1.,8.,score.forward(2.)}},
+                             {}, zero_mean()).generate(42);
+    for (std::size_t i = 0; i < u.size(); ++i) {
+        if (u[i] > 4.)
+            near(std::erfc(v[i] / std::sqrt(2.)) / std::erfc(u[i] / std::sqrt(2.)), .5, 1.e-10,
+                 "Правый хвост усечённого распределения");
+        else near(std::erf(v[i] / std::sqrt(2.)), .5 * std::erfc(-u[i] / std::sqrt(2.)), 1.e-12,
+                  "Обратное преобразование");
+    }
+    const auto exact = Simulator({3,1,0.,0.,1.,1.}, {1.e34,{}}, {{0.,0.,1.}}, {}, zero_mean()).generate(42);
+    check(exact[0] == 1., "Потеря точной отметки на большом масштабе");
+}
+
+void fft_and_local_controls() {
+    Options o = zero_mean();
+    o.max_embedding_nodes = 65536;
+    o.optimize_fft_size = true;
+    const Simulator fft({96,96,0.,0.,1.,1.}, {0.,{{Kernel::gaussian,1.,38.4,38.4}}}, {}, {}, o);
+    check(fft.info().embedding_nx * fft.info().embedding_ny <= o.max_embedding_nodes, "Лимит сетки");
+    check(fft.diagnostics().fft_fallback, "Пропущена обычная сетка FFT");
+
+    const Grid g{17,17,0.,0.,1.,1.};
+    const Covariance c{0.,{{Kernel::spherical,1.,20.,1.,0.}}};
+    std::vector<Point> pts;
+    for (double x : {6.,7.,9.,10.})
+        for (double y : {7.,8.,9.}) pts.push_back({x,y,0.});
+    pts.push_back({8.,11.,0.});
+    o.search_mode = SearchMode::local;
+    o.search_structure = 0;
+    const double center = Simulator(g,c,pts,{},o).generate(42)[144];
+    pts.back().value = 10.;
+    const auto local = Simulator(g,c,pts,{},o).generate(42);
+    near(local[144] - center, 7.766875, 1.e-10, "Поиск по осям ковариации");
+    o.cache_local_weights = true;
+    o.max_cache_bytes = cache_size_bytes(g,pts.size(),o);
+    check(o.max_cache_bytes == 289 * 12 * 10, "Размер кэша с короткими индексами");
+    const Simulator cached(g,c,pts,{},o);
+    check(cached.diagnostics().cache_bytes == o.max_cache_bytes, "Оценка кэша");
+    check(cached.diagnostics().correction == Correction::cached, "Режим кэша");
+    Workspace work;
+    const auto cached_field = cached.generate(42,work);
+    for (std::size_t i = 0; i < local.size(); ++i) near(cached_field[i],local[i],1.e-10,"Веса кэша");
+    check(cached.generate(43,work) == cached.generate(43), "Повторное использование буферов");
+    --o.max_cache_bytes;
+    must_throw([&]{ Simulator bad(g,c,pts,{},o); }, "Лимит кэша");
+    o.max_neighbors = pts.size();
+    check(Simulator(g,c,pts,{},o).diagnostics().cache_bytes == 0, "Переход к глобальному кригингу");
+    o.search_structure = 1;
+    must_throw([&]{ Simulator bad(g,c,pts,{},o); }, "Неверная структура поиска");
+    o = zero_mean();
+    o.distribution = Distribution::normal;
+    o.standard_deviation = 0.;
+    const Simulator flat(g,c,{},std::vector<double>(289, 3.),o);
+    check(flat.generate(3) == std::vector<double>(289,3.) && !flat.info().embedding_nx, "Постоянные остатки");
+}
+
 } // namespace
 
 int main() {
     try {
+        bounded_groups();
+        regression_tails();
+        fft_and_local_controls();
         white_noise_off_grid();
         rotated_exponential_joint_law();
         compact_rotated_field();

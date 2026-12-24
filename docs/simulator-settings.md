@@ -203,7 +203,7 @@ form->setDistributionStatistics(stats.mean, stats.standard_deviation, stats.mini
 В файле `.ui` оставьте имя класса `OptionGaussForm`, чтобы UIC создал
 `Ui::OptionGaussForm`. После переименования обновите включения и перезапустите UIC и MOC.
 
-Поместите рядом с `sgs.h` и `surface_grfs.h` файлы `sgs_clean_struct.h`, `grfs_clean_struct.h`, [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. В пути поиска добавьте каталоги с `Eigen/Core`, `Eigen/Cholesky`, `unsupported/Eigen/SpecialFunctions` и `pocketfft.h`.
+Поместите рядом с `sgs.h` и `surface_grfs.h` файлы `sgs_clean_struct.h`, `grfs_clean_struct.h`, `grfs_core.h`, [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. В пути поиска добавьте каталоги с `Eigen/Core`, `Eigen/Cholesky`, `unsupported/Eigen/SpecialFunctions` и `pocketfft.h`.
 
 Для компактных реализаций задайте соответствующие макросы для всей цели CalcSurface.
 Форма и метод `calculateGauss` остаются общими при любом сочетании версий.

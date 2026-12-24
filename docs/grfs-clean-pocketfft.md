@@ -9,7 +9,7 @@
 Нужны C++17, заголовки Eigen 3.4 и поддержка потоков. Для MSVC используйте `/utf-8`.
 `grfs_clean.h` подключает `surface_grfs.h`, который по умолчанию выбирает `grfs_clean_struct.h`.
 Можно [включить компактную версию](surface-grfs.md#компактная-версия-grfs).
-При переносе нужны также [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. Приведённые ниже замеры относятся к переходу на PocketFFT до изменения поиска и решателя.
+При переносе нужны также `grfs_core.h`, [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. Приведённые ниже замеры относятся к переходу на PocketFFT до изменения поиска и решателя.
 
 Публичные вызовы `Simulator`, `generate(seed)` и `info()` сохранены.
 При ширине рабочей сетки M хранятся M/2 + 1 комплексных коэффициентов на строку

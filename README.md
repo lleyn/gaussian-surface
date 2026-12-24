@@ -31,6 +31,8 @@ SGS и GRFS используют [общий поиск соседей](docs/nei
 Для C++17 нужны заголовки Eigen 3.4 с модулем `unsupported/Eigen/SpecialFunctions`, для GRFS также `pocketfft.h` и поддержка потоков.
 Цели CMake `gaussian_surface::sgs` и `gaussian_surface::grfs` передают зависимости автоматически.
 
+В этой ветке обе версии GRFS подключают [grfs_core.h](include/gaussian_surface/grfs_core.h).
+В [автономном комплекте compact](https://github.com/lleyn/gaussian-surface/tree/compact) ядро встроено в `grfs_compact.h`.
 Компактные версии сохраняют публичный API. Для проекта и формы Qt их можно выбрать независимо.
 
 | Реализация | Флаг CMake | Подключение и проверка |

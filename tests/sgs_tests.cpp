@@ -501,10 +501,41 @@ void check_colocated() {
     check(std::isfinite(masked[2]) && std::isnan(masked[3]), "Inactive secondary cell was used");
 }
 
+void check_normal_tails() {
+    using gaussian_surface::marginal::ScoreTransform;
+    sgs::Options o;
+    o.distribution = sgs::Distribution::normal;
+    o.minimum = 0.;
+    const ScoreTransform positive(o,{});
+    o.minimum.reset();
+    o.maximum = 0.;
+    const ScoreTransform negative(o,{});
+    for (double z : {1., 7., 8.5, 9., 12., 30., 40.}) {
+        const double value = positive.inverse(z);
+        check(value > z && value < z + 1., "Искажение правого хвоста");
+        close(negative.inverse(-z), -value, 1.e-11, "Симметрия хвостов");
+        close(positive.forward(value), z, 1.e-10, "Обратимость хвоста");
+    }
+    double previous = positive.forward(0.);
+    for (double z : {1.e-20, 1.e-16, 1.e-15, 1.e-12, 1.e-8}) {
+        const double score = positive.forward(z);
+        check(std::isfinite(score) && score >= previous, "Баллы около конечной границы");
+        close(negative.forward(-z), -score, 1.e-12, "Симметрия около нуля");
+        close(positive.inverse(score), z, 2.e-15, "Точность около нуля");
+        previous = score;
+    }
+    check(positive.forward(9.) < positive.forward(12.), "Слияние дальних наблюдений");
+    o.maximum.reset();
+    o.minimum = 40.;
+    const ScoreTransform far(o,{});
+    close(far.forward(far.inverse(1.)), 1., 1.e-10, "Удалённый диапазон");
+}
+
 } // namespace
 
 int main() {
     try {
+        check_normal_tails();
         check_conditional_law();
         check_grid_and_domains();
         check_surface_grid();
