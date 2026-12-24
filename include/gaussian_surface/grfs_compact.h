@@ -31,7 +31,7 @@ class BasicSimulator {
     Values trend_;
     detail::Observations points_;
     Values detrended_values_; // Остатки до перевода в нормальную шкалу, только при преобразовании.
-    Values score_targets_;    // Значения для кригинга в единичном масштабе.
+    Values score_targets_;    // Наблюдения z в гауссовой шкале кригинга.
     std::optional<detail::ScoreTransform> transform_;
     detail::FieldPlan<Search> plan_;
     double mean_;
@@ -86,11 +86,12 @@ public:
     }
 
     Values generate(std::uint64_t seed, Workspace& work) const {
-        auto field = plan_.generate(grid_, points_, score_targets_, seed, work);
-        if (!plan_.constant()) restore_values(field);
-        else if (!trend_.empty()) detail::as_vector(field) += detail::as_vector(trend_);
-        detail::finalize(points_, field, plan_.constant() && trend_.empty());
-        return field;
+        // Сначала x и z находятся в одной шкале. В конце проверяем исходные отметки.
+        auto x = plan_.generate(grid_, points_, score_targets_, seed, work);
+        if (!plan_.constant()) restore_values(x);
+        else if (!trend_.empty()) detail::as_vector(x) += detail::as_vector(trend_);
+        detail::finalize(points_, x, plan_.constant() && trend_.empty());
+        return x;
     }
 };
 

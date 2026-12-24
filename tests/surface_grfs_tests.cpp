@@ -537,6 +537,49 @@ void rounded_boundaries() {
     near((v[0] + v[1]) / 2., 5., 1.e-12, "Привязка не должна поглощать половину шага");
 }
 
+void observation_adjoint() {
+    // Один узел, ребро и центр ячейки. Общие узлы должны суммировать вклады.
+    const Grid grid{3, 2, 10., 20., 2., 4.};
+    const auto rows = detail::prepare_points(grid, {{10.,20.,0.}, {11.,20.,0.}, {11.,22.,0.}}, 3);
+    const detail::ObservationOperator H{rows};
+    const detail::Values x{1., 3., 9., 7., 13., 15.};
+    const auto z = H.apply(x);
+    near(z[0], 1., 0., "H в узле");
+    near(z[1], 2., 0., "H на ребре");
+    near(z[2], 6., 0., "H в центре ячейки");
+
+    detail::Vector alpha(3);
+    alpha << 2., -4., 8.;
+    detail::Values result(x.size(), 1.);
+    H.addTranspose(result, alpha);
+    check(result == detail::Values{3., 1., 1., 3., 3., 1.}, "Накопление Hᵀ на общих узлах");
+    near(z.dot(alpha), detail::as_vector(x).dot((detail::as_vector(result).array() - 1.).matrix()),
+         1.e-13, "Сопряжённость H и Hᵀ");
+}
+
+void release_active_bound() {
+    // x удовлетворяет H x = z. Сначала фиксируется третий узел, но при
+    // восстановлении первого узла третий должен уйти с границы внутрь.
+    const Grid grid{2, 2};
+    Options o;
+    o.minimum = 0.;
+    o.maximum = 1.;
+    o.distribution = Distribution::normal;
+    for (bool mirror : {false, true}) {
+        const auto value = [mirror](double v) { return mirror ? 1. - v : v; };
+        const detail::Values z{value(.1875), value(.5625)};
+        const auto rows = detail::prepare_points(grid, {{0., .25, z[0]}, {.5, .5, z[1]}}, 2);
+        const detail::ScoreTransform transform(o, z);
+        detail::Projection projection;
+        projection.prepare(grid, rows, z, transform);
+        detail::Values x{value(-.25), value(.5), value(1.5), value(.5)};
+        projection.apply(rows, z, x, &transform);
+        near(x[0], value(0.), 1.e-12, "Закреплённая граница");
+        for (std::size_t i = 1; i < x.size(); ++i)
+            near(x[i], value(.75), 1.e-12, "Освобождение активного узла");
+    }
+}
+
 // Контрольные точки образуют один блок. На пороге смены решателя проверяем
 // саму проекцию, включая составляющую поля, которую наблюдения не определяют.
 void projection_across_threshold() {
@@ -844,6 +887,8 @@ int main() {
         distribution_binding();
         rounded_boundaries();
         shared_boundary_nodes();
+        observation_adjoint();
+        release_active_bound();
         projection_across_threshold();
         sparse_constraints();
         optimized_embedding_and_cache();
