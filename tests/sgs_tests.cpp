@@ -51,6 +51,42 @@ struct Moments {
     double cov() const { return ab / static_cast<double>(n) - mean_a() * mean_b(); }
 };
 
+#ifdef SGS_TEST_COMPACT
+// Проверяем среднее и дисперсию до случайного шага. Для двух соседей веса известны явно.
+void check_local_kriging() {
+    using namespace sgs;
+    const Grid grid{5, 1, 1};
+    const Covariance covariance{1., {{Kernel::spherical, 3., {{6., 6., 1.}}}}};
+    const detail::Model model(covariance);
+    const double S = covariance.sill(), m = 7.;
+    const std::vector<double> known{0., 10., 3., 5., -4.};
+    const double a = covariance.value({2., 0., 0.}) / S;  // Между соседями 1 и 3.
+    const double b = covariance.value({1., 0., 0.}) / S;  // Между целью 0 и соседом 1.
+    const double c = covariance.value({3., 0., 0.}) / S;
+    for (auto kind : {Kriging::simple, Kriging::ordinary}) {
+        const bool sk = kind == Kriging::simple;
+        detail::LocalKriging solver(grid, model, {m, S}, kind);
+        // Уменьшаем число соседей, чтобы проверить повторное использование буфера.
+        solver.condition(0, {1, 2, 3, 4}, known);
+        const double w1 = sk ? (b - a*c) / (1 - a*a) : .5 + (b - c) / (2 * (1 - a));
+        const double w3 = sk ? (c - a*b) / (1 - a*a) : 1 - w1;
+        const double mean = m + w1 * (known[1] - m) + w3 * (known[3] - m);
+        const double variance = S * (1 - 2*(w1*b + w3*c) + w1*w1 + w3*w3 + 2*a*w1*w3);
+        for (const auto& pair : {std::vector<std::size_t>{1, 3}, std::vector<std::size_t>{3, 1}}) {
+            const auto two = solver.condition(0, pair, known);
+            close(two.mean, mean, 1.e-12, "two-neighbor mean");
+            close(two.variance, variance, 1.e-12, "two-neighbor variance");
+        }
+
+        const auto one = solver.condition(0, {1}, known);
+        close(one.mean, sk ? m + b*(known[1] - m) : known[1], 1.e-12, "one-neighbor mean");
+        close(one.variance, S * (sk ? 1 - b*b : 2*(1 - b)), 1.e-12, "one-neighbor variance");
+        const auto empty = solver.condition(0, {}, known);
+        check(empty.mean == m && empty.variance == S, "SGS prior without neighbors");
+    }
+}
+#endif
+
 void check_conditional_law() {
     // Joint law on three collinear cells, all neighbours visible. Hard Y(0)=2.
     const sgs::Grid grid{3, 1, 1, {0, 0, 0}, {1, 1, 1}};
@@ -536,6 +572,9 @@ void check_normal_tails() {
 int main() {
     try {
         check_normal_tails();
+#ifdef SGS_TEST_COMPACT
+        check_local_kriging();
+#endif
         check_conditional_law();
         check_grid_and_domains();
         check_surface_grid();
