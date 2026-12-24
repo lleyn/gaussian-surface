@@ -1,5 +1,5 @@
 #include <Eigen/Core>
-#include <pocketfft_hdronly.h>
+#include <pocketfft.h>
 
 #include <gaussian_surface/simulator.h>
 

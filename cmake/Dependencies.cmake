@@ -2,7 +2,7 @@ include(FetchContent)
 
 # Optional local source trees permit a completely offline build.
 set(GAUSSIAN_SURFACE_EIGEN_DIR "" CACHE PATH "Eigen source directory (contains Eigen/Core)")
-set(GAUSSIAN_SURFACE_POCKETFFT_DIR "" CACHE PATH "PocketFFT directory (contains pocketfft_hdronly.h)")
+set(GAUSSIAN_SURFACE_POCKETFFT_DIR "" CACHE PATH "PocketFFT directory (pocketfft.h or upstream source tree)")
 
 if(NOT GAUSSIAN_SURFACE_EIGEN_DIR)
     FetchContent_Declare(surface_eigen
@@ -27,12 +27,11 @@ endif()
 if(NOT EXISTS "${GAUSSIAN_SURFACE_EIGEN_DIR}/Eigen/Core")
     message(FATAL_ERROR "GAUSSIAN_SURFACE_EIGEN_DIR must contain Eigen/Core")
 endif()
-if(NOT EXISTS "${GAUSSIAN_SURFACE_POCKETFFT_DIR}/pocketfft_hdronly.h")
-    message(FATAL_ERROR "GAUSSIAN_SURFACE_POCKETFFT_DIR must contain pocketfft_hdronly.h")
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/PocketFFT.cmake")
+gaussian_surface_pocketfft_include(pocketfft_include_dir "${GAUSSIAN_SURFACE_POCKETFFT_DIR}")
 
 add_library(gaussian_surface_eigen INTERFACE)
 target_include_directories(gaussian_surface_eigen SYSTEM INTERFACE "${GAUSSIAN_SURFACE_EIGEN_DIR}")
 add_library(gaussian_surface_pocketfft INTERFACE)
-target_include_directories(gaussian_surface_pocketfft SYSTEM INTERFACE "${GAUSSIAN_SURFACE_POCKETFFT_DIR}")
+target_include_directories(gaussian_surface_pocketfft SYSTEM INTERFACE "${pocketfft_include_dir}")
 

@@ -108,6 +108,16 @@ void external_grfs() {
         rejected = true;
     }
     check(rejected, "Внешний поиск вернул один индекс дважды");
+    opt.cache_local_weights = true;
+    External<2>::calls = 0;
+    const grfs::BasicSimulator<External<2>> cached(grid, cov, points, {}, opt);
+    check(External<2>::calls == grid.nx * grid.ny, "Нужен один поиск на узел при подготовке");
+    for (int seed : {1, 2, 3}) {
+        const auto a = original.generate(seed), b = cached.generate(seed);
+        for (std::size_t i = 0; i < a.size(); ++i)
+            check(std::abs(a[i] - b[i]) < 1.e-11, "Кэш внешнего поиска расходится с обычным расчётом");
+    }
+    check(External<2>::calls == grid.nx * grid.ny, "Повторный поиск при использовании кэша");
     opt.max_neighbors = 4;
     External<2>::calls = 0;
     grfs::BasicSimulator<External<2>>(grid, cov, points, {}, opt).generate(1);

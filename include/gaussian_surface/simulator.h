@@ -8,7 +8,7 @@
 #include <Eigen/Cholesky>
 #include <Eigen/Core>
 #include <Eigen/QR>
-#include <pocketfft_hdronly.h>
+#include <pocketfft.h>
 
 #include <algorithm>
 #include <array>

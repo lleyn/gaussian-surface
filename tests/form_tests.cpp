@@ -718,7 +718,7 @@ void externalCalcSurface() {
     data->setGrfsMaxNeighbors(2);
     data->setApproximateSearch(true);
     data->setSimulationExtentFactor(2.);
-    source.points = {{112.5, 205, 10, 1}, {200, 220, 16, 1}, {175, 200, 12, 1}};
+    source.points = {{112.5, 205, 10, 1}, {std::nextafter(200., 201.), 220, 16, 1}, {175, 200, 12, 1}};
     model.calculateGauss(surf, progress);
     settings = data->settings();
     settings.minorRange = 35.;

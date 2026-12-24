@@ -155,7 +155,9 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
     {
         if (!std::isfinite(dot.x) || !std::isfinite(dot.y))
             throw std::invalid_argument("Некорректные координаты контрольной точки");
-        if (dot.x < minx || dot.x > maxx || dot.y < miny || dot.y > maxy)
+        const double x = surface_grfs::snap_to_edge(dot.x, minx, maxx, stepx);
+        const double y = surface_grfs::snap_to_edge(dot.y, miny, maxy, stepy);
+        if (x < minx || x > maxx || y < miny || y > maxy)
         {
             ++drop;
             continue;
@@ -164,10 +166,10 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
         if (useSgs)
         {
             if (dot.weight != 0)
-                sgsPoints.push_back({dot.x, dot.y, dot.value, dot.weight});
+                sgsPoints.push_back({x, y, dot.value, dot.weight});
         }
         else
-            grfsPoints.push_back({dot.x, dot.y, dot.value});
+            grfsPoints.push_back({x, y, dot.value});
     }
     if (drop)
         qInfo() << "Точек за границами поверхности" << drop;

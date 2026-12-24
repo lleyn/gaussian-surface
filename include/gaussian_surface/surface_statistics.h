@@ -1,9 +1,11 @@
 #ifndef GAUSSIAN_SURFACE_DISTRIBUTION_H
 #define GAUSSIAN_SURFACE_DISTRIBUTION_H
 
-// Статистика и преобразование значений для SGS и GRFS. Достаточно C++17.
+// Статистика и преобразование значений для SGS и GRFS. Требуются C++17 и Eigen 3.4.
 // Прежнее имя защиты от повторного включения сохраняет совместимость
 // с заголовками, в которых этот код был встроен.
+
+#include <unsupported/Eigen/SpecialFunctions>
 
 #include <algorithm>
 #include <cmath>
@@ -139,15 +141,10 @@ private:
     static double cdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.)); }
 
     static double quantile(double p) {
-        if (p == 0.5) return 0.;
-        const double tail = p < 0.5 ? p : 1. - p;
-        double left = -39., right = 0.;
-        for (int i = 0; i < 56; ++i) {
-            const double mid = (left + right) * 0.5;
-            if (cdf(mid) < tail) left = mid;
-            else right = mid;
-        }
-        return p < 0.5 ? left : -left;
+        // При округлении хвоста до 0 или 1 сохраняем конечное значение прежнего алгоритма.
+        if (p <= 0.) return -39.;
+        if (p >= 1.) return 39.;
+        return Eigen::numext::ndtri(p);
     }
 
     // Относительная граница расширяет весь исходный диапазон на заданный процент.

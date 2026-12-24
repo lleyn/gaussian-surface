@@ -28,7 +28,7 @@ SGS и GRFS используют [общий поиск соседей](docs/nei
 находятся в [sgs_clean_struct.h](include/gaussian_surface/sgs_clean_struct.h) и
 [grfs_clean_struct.h](include/gaussian_surface/grfs_clean_struct.h). Имена `sgs.h`,
 `surface_grfs.h`, `*_clean.h` и `*_no_comments.h` сохранены для подключения этих же реализаций.
-Для C++17 нужны заголовки Eigen 3.4, для GRFS также PocketFFT и поддержка потоков.
+Для C++17 нужны заголовки Eigen 3.4 с модулем `unsupported/Eigen/SpecialFunctions`, для GRFS также `pocketfft.h` и поддержка потоков.
 Цели CMake `gaussian_surface::sgs` и `gaussian_surface::grfs` передают зависимости автоматически.
 
 Компактные версии сохраняют публичный API. Для проекта и формы Qt их можно выбрать независимо.
@@ -299,9 +299,11 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Для автономной сборки задайте пути к уже загруженным исходникам:
-`GAUSSIAN_SURFACE_EIGEN_DIR` (содержит `Eigen/Core`) и
-`GAUSSIAN_SURFACE_POCKETFFT_DIR` (содержит `pocketfft_hdronly.h`).
+Для автономной сборки передайте в `GAUSSIAN_SURFACE_EIGEN_DIR` путь к Eigen с каталогами
+`Eigen` и `unsupported/Eigen`, а в `GAUSSIAN_SURFACE_POCKETFFT_DIR` — путь к `pocketfft.h`.
+Все модули подключают `#include <pocketfft.h>`. Поддерживается и оригинальный каталог
+[закреплённой ревизии PocketFFT](docs/grfs-clean-pocketfft.md). CMake копирует исходный
+заголовок под именем `pocketfft.h` в `build/pocketfft/include`, сохраняя содержимое и лицензию.
 
 Подключение к приложению:
 

@@ -1,0 +1,12 @@
+# Один путь включения для локальной копии и закреплённой ревизии PocketFFT.
+function(gaussian_surface_pocketfft_include output root)
+    if(EXISTS "${root}/pocketfft.h")
+        set(dir "${root}")
+    elseif(EXISTS "${root}/pocketfft_hdronly.h")
+        set(dir "${CMAKE_CURRENT_BINARY_DIR}/pocketfft/include")
+        configure_file("${root}/pocketfft_hdronly.h" "${dir}/pocketfft.h" COPYONLY)
+    else()
+        message(FATAL_ERROR "Не найден заголовок PocketFFT в ${root}")
+    endif()
+    set(${output} "${dir}" PARENT_SCOPE)
+endfunction()

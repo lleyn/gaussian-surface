@@ -21,7 +21,7 @@ target_link_libraries(your_app PRIVATE gaussian_surface::form gaussian_surface::
 Для подключения одних форм используйте `add_subdirectory(path/to/gaussian_surface/ui form-build)`
 и цель `gaussian_surface::form`. Модуль использует Qt Widgets, стандартные потоки C++
 и Eigen для обоих алгоритмов. Для GRFS также нужен PocketFFT. Корневая сборка передаёт зависимости через цели алгоритмов.
-При отдельной сборке `ui` CMake ищет пакет Eigen3 версии 3.4 или новее и заголовок `pocketfft_hdronly.h`.
+При отдельной сборке `ui` CMake ищет пакет Eigen3 версии 3.4 или новее и заголовок `pocketfft.h`.
 Если у вас есть исходники Eigen, можно указать каталог с `Eigen/Core` напрямую.
 
 ```sh
@@ -203,7 +203,7 @@ form->setDistributionStatistics(stats.mean, stats.standard_deviation, stats.mini
 В файле `.ui` оставьте имя класса `OptionGaussForm`, чтобы UIC создал
 `Ui::OptionGaussForm`. После переименования обновите включения и перезапустите UIC и MOC.
 
-Поместите рядом с `sgs.h` и `surface_grfs.h` файлы `sgs_clean_struct.h`, `grfs_clean_struct.h`, [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. В пути поиска добавьте каталоги с `Eigen/Core`, `Eigen/Cholesky` и `pocketfft_hdronly.h`.
+Поместите рядом с `sgs.h` и `surface_grfs.h` файлы `sgs_clean_struct.h`, `grfs_clean_struct.h`, [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. В пути поиска добавьте каталоги с `Eigen/Core`, `Eigen/Cholesky`, `unsupported/Eigen/SpecialFunctions` и `pocketfft.h`.
 
 Для компактных реализаций задайте соответствующие макросы для всей цели CalcSurface.
 Форма и метод `calculateGauss` остаются общими при любом сочетании версий.

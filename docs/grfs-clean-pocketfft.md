@@ -1,9 +1,12 @@
 # GRFS с PocketFFT
 
 Для [grfs_clean.h](../include/gaussian_surface/grfs_clean.h) подключите цель CMake
-`gaussian_surface::grfs_clean`. При переносе в отдельный проект добавьте в пути поиска
-`pocketfft_hdronly.h` из [ревизии 4d865cb](https://github.com/mreineck/pocketfft/blob/4d865cba24359b05b37da4e75aee24498c3b78e7/pocketfft_hdronly.h)
-(BSD-3-Clause). Нужны C++17, заголовки Eigen 3.4 и поддержка потоков. Для MSVC используйте `/utf-8`.
+`gaussian_surface::grfs_clean`. В проекте используется `#include <pocketfft.h>`.
+При ручном переносе сохраните [оригинальный заголовок ревизии 4d865cb](https://github.com/mreineck/pocketfft/blob/4d865cba24359b05b37da4e75aee24498c3b78e7/pocketfft_hdronly.h)
+под именем `pocketfft.h` вместе с уведомлением BSD-3-Clause. В сборке CMake это делается
+автоматически. Можно взять готовую копию из `build/pocketfft/include` или передать
+свой каталог с `pocketfft.h` через `GAUSSIAN_SURFACE_POCKETFFT_DIR`.
+Нужны C++17, заголовки Eigen 3.4 и поддержка потоков. Для MSVC используйте `/utf-8`.
 `grfs_clean.h` подключает `surface_grfs.h`, который по умолчанию выбирает `grfs_clean_struct.h`.
 Можно [включить компактную версию](surface-grfs.md#компактная-версия-grfs).
 При переносе нужны также [neighbor_search.h](../include/neighbor_search.h) и `surface_statistics.h`. Приведённые ниже замеры относятся к переходу на PocketFFT до изменения поиска и решателя.
@@ -48,7 +51,7 @@ Linux x86-64, AMD EPYC 9V74, квота 4 ядра, GCC 14.2.0, `-std=c++17 -O3 
 В каждом процессе использованы seed 41 для первой поверхности и 42, 43 для двух
 повторных, время которых усредняется.
 
-Из корня проекта в Linux задайте `P` равным пути к каталогу PocketFFT, а `EIGEN_DIR` укажите для каталога Eigen.
+Из корня проекта в Linux задайте `P` равным пути к каталогу с `pocketfft.h`, а `EIGEN_DIR` укажите для каталога Eigen.
 Следующие команды собирают обе версии и запускают один из сценариев.
 
 ```bash

@@ -497,6 +497,99 @@ void distribution_binding() {
     must_throw([&]{ Simulator s(grid,cov,{}, {},o); },"relative bound requires observations");
 }
 
+void rounded_boundaries() {
+    const Grid grid{8, 3, 1., -2., .1, .5};
+    const double edge = std::fma(7., grid.dx, grid.x0);
+    const double rounded = std::nextafter(edge, 2.);
+    const std::vector<Point> points{{rounded, -2., 12.}, {edge, -2., 12.},
+                                    {1., std::nextafter(-2., -3.), 14.}};
+    Options o;
+    o.max_control_points = 2;
+    const Simulator sim(grid, {1., {}}, points, {}, o);
+    check(sim.info().control_points == 2, "Дубли на границе не объединились");
+    near(sim.generate(7)[7], 12., 1.e-12, "Округление правого края");
+    near(estimate_statistics(grid, points, {}, o).mean, 13., 1.e-12, "Дубли в статистике");
+    must_throw([&] { Simulator s(grid, {}, {{rounded, -2., 12.}, {edge, -2., 13.}}); },
+               "Разные отметки в одном крайнем узле");
+    must_throw([&] { Simulator s(grid, {}, {{edge + 1.e-8, -2., 10.}}); },
+               "Точка за пределами сетки");
+    const Grid big{3, 1, 1.e16, 0., 4., 1.};
+    const auto v = Simulator(big, {1.,{}}, {{1.e16 + 2., 0., 5.}}).generate(7);
+    near((v[0] + v[1]) / 2., 5., 1.e-12, "Привязка не должна поглощать половину шага");
+}
+
+void shared_boundary_nodes() {
+    const Grid g{4, 3, 0., 0., 100., 100.};
+    const Covariance cov{.2, {{Kernel::spherical, .8, 200., 200.}}};
+    for (auto mode : {SearchMode::global, SearchMode::local})
+    for (auto law : {Distribution::empirical, Distribution::normal})
+    for (bool upper : {false, true}) {
+        const double fixed = upper ? 200. : 100.;
+        const std::vector<Point> points{{50., 100., fixed}, {101., 100., upper ? 199.5 : 100.5},
+                                        {300., 100., 300. - fixed}};
+        Options o;
+        o.distribution = law;
+        o.search_mode = mode;
+        o.max_neighbors = 2;
+        if (law == Distribution::normal) {
+            o.minimum = 100.; o.maximum = 200.; o.mean = 150.; o.standard_deviation = 25.;
+        }
+        const Simulator sim(g, cov, points, {}, o);
+        for (int seed = 0; seed < 20; ++seed) {
+            const auto v = sim.generate(seed);
+            near(v[4], fixed, 1.e-10, "Первая опора на границе");
+            near(v[5], fixed, 1.e-10, "Общая опора на границе");
+            near(v[6], 150., 1.e-9, "Малый вес свободного узла");
+            near(v[7], 300. - fixed, 1.e-10, "Независимый крайний узел");
+        }
+    }
+}
+
+void optimized_embedding_and_cache() {
+    Options o = zero_mean();
+    o.optimize_fft_size = true;
+    const Grid grid{23, 12, 0., 0., 1., 1.};
+    const Covariance model{.2, {{Kernel::exponential, .8, 4., 2., 35.}}};
+    o.max_embedding_nodes = 45 * 24;
+    const auto size = Simulator(grid, model, {}, {}, o).info();
+    check(size.embedding_nx == 45 && size.embedding_ny == 24, "Подбор размера БПФ");
+    const Grid line{1024, 1, 0., 0., 1., 1.};
+    const auto sphere = Simulator(line, {.2, {{Kernel::spherical, .8, 24., 24.}}}, {}, {}, o).info();
+    check(sphere.embedding_nx == 1080 && sphere.embedding_ny == 1, "Запас для сферической модели");
+    o.max_embedding_nodes--;
+    must_throw([&]{ Simulator s(grid, model, {}, {}, o); }, "Превышение лимита при подборе БПФ");
+    o.max_embedding_nodes = 10000;
+    o.simulation_extent_factor = 0.;
+    const auto periodic = Simulator(grid, model, {}, {}, o).info();
+    check(periodic.embedding_nx == grid.nx && periodic.embedding_ny == grid.ny, "Периодическая сетка");
+    o.simulation_extent_factor = 1.;
+    const auto low = Simulator(grid, model, {{0,0,0}}, {}, o).generate(42);
+    const auto high = Simulator(grid, model, {{0,0,1}}, {}, o).generate(42);
+    const double angle = 35. * std::acos(-1.) / 180.;
+    const double r = std::hypot((std::sin(angle) + std::cos(angle)) / 4.,
+                                (std::cos(angle) - std::sin(angle)) / 2.);
+    near(high[grid.nx+1] - low[grid.nx+1], .8 * std::pow(.05, r), 1.e-11, "Ковариация после подбора БПФ");
+    const std::vector<Point> p{{0.,0.,1.},{.5,0.,2.},{4.25,2.5,4.},{5.,6.,3.},{21.,10.,5.}};
+    o.search_mode = SearchMode::local;
+    for (auto kriging : {Kriging::ordinary, Kriging::simple})
+    for (bool approximate : {true, false})
+    for (auto count : {1u, 3u, 5u}) {
+        o.kriging = kriging;
+        o.approximate_search = approximate;
+        o.max_neighbors = count;
+        o.cache_local_weights = false;
+        const Simulator original(grid, model, p, {}, o);
+        o.cache_local_weights = true;
+        const Simulator cached(grid, model, p, {}, o);
+        for (int seed : {1, 22, 345}) {
+            const auto a = original.generate(seed), b = cached.generate(seed);
+            check(b == cached.generate(seed), "Повторяемость реализации с кэшем");
+            for (std::size_t i = 0; i < a.size(); ++i)
+                near(a[i], b[i], 1.e-11, "Кэш изменил локальную поправку");
+        }
+    }
+}
+
 void check_invalid() {
     const Grid grid{5,4,0,0,1,1};
     const Covariance model{1.,{}};
@@ -511,9 +604,7 @@ void check_invalid() {
     std::vector<double> trend(grid.nx * grid.ny, 1.);
     trend.back() = nan;
     must_throw([&]{ Simulator s(grid,model,{{0,0,3}},trend,o); }, "invalid trend outside observations");
-#ifdef GRFS_TEST_COMPACT
     must_throw([&]{ estimate_statistics(grid,{{0,0,3}},trend,o); }, "statistics accepted an invalid trend");
-#endif
     must_throw([&]{ Simulator s(grid,{-1.,{}},{}, {},o); },"negative nugget");
     Options limited = o;
     limited.max_control_points = 1;
@@ -565,6 +656,9 @@ int main() {
         simulation_extent();
         distribution_modes();
         distribution_binding();
+        rounded_boundaries();
+        shared_boundary_nodes();
+        optimized_embedding_and_cache();
         check_invalid();
         projected_coordinates_and_long_ranges();
         std::cout << "Surface GRFS checks passed\n";
