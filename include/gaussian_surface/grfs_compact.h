@@ -131,11 +131,18 @@ using Indices = std::vector<std::size_t>;
 using Vector = Eigen::VectorXd;
 using Raster = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
+inline Eigen::Index eigen_size(std::size_t count) {
+    if (count > std::size_t((std::numeric_limits<Eigen::Index>::max)()))
+        throw std::length_error("GRFS: Размер массива превышает диапазон индексов Eigen");
+    return static_cast<Eigen::Index>(count);
+}
+
 // Представления буферов без копирования. В строке поверхности быстрее меняется X.
-inline Eigen::Map<Vector> as_vector(Values& data) { return {data.data(), Eigen::Index(data.size())}; }
-inline Eigen::Map<const Vector> as_vector(const Values& data) { return {data.data(), Eigen::Index(data.size())}; }
+inline Eigen::Map<Vector> as_vector(Values& data) { return {data.data(), eigen_size(data.size())}; }
+inline Eigen::Map<const Vector> as_vector(const Values& data) { return {data.data(), eigen_size(data.size())}; }
 
 inline Eigen::Map<Raster> as_grid(Values& data, std::size_t nx, std::size_t ny) {
+    eigen_size(data.size());
     return {data.data(), Eigen::Index(ny), Eigen::Index(nx)};
 }
 
@@ -289,7 +296,7 @@ struct Constraint {
     template<class Field>
     double evaluate(const Field& field) const {
         double z = 0.;
-        for (const auto& node : *this) z += node.weight * field[node.index];
+        for (const auto& node : *this) z += node.weight * field.data()[node.index];
         return z;
     }
     double residual(const Values& trend, double mean = 0.) const {
@@ -306,8 +313,8 @@ struct ObservationOperator {
     // Из значений узлов x получаем значения в точках H x.
     template<class Field>
     Vector apply(const Field& x) const {
-        Vector result(rows.size());
-        for (std::size_t i = 0; i < rows.size(); ++i) result[i] = rows[i].evaluate(x);
+        Vector result(eigen_size(rows.size()));
+        for (std::size_t i = 0; i < rows.size(); ++i) result[Eigen::Index(i)] = rows[i].evaluate(x);
         return result;
     }
 
@@ -315,12 +322,12 @@ struct ObservationOperator {
     template<class Coefficients, class Add>
     void scatter(const Coefficients& alpha, Add add) const {
         for (std::size_t i = 0; i < rows.size(); ++i)
-            for (const auto& node : rows[i]) add(node, node.weight * alpha[i]);
+            for (const auto& node : rows[i]) add(node, node.weight * alpha[Eigen::Index(i)]);
     }
 
     template<class Field, class Coefficients>
     void addTranspose(Field& x, const Coefficients& alpha) const {
-        scatter(alpha, [&](const SupportNode& node, double value) { x[node.index] += value; });
+        scatter(alpha, [&](const SupportNode& node, double value) { x.data()[node.index] += value; });
     }
 };
 
@@ -344,27 +351,56 @@ inline AxisLocation locate(double value, double first, double step, std::size_t 
     return {lo, lo + 1, std::clamp(pos - static_cast<double>(lo), 0., 1.), value};
 }
 
-// Строгий порядок ключей сохраняем. У межузловых точек проверяем обе координаты.
-using Columns = std::map<double, std::map<double, Constraint>>;
+// Для совпавших точек проверяем весь диапазон значений, а не только первую пару.
+struct ValueRange {
+    double low, high;
 
-inline bool repeated_point(const Columns& columns, Point p, double tx, double ty) {
-    bool found = false;
+    void include(const ValueRange& other) {
+        low = (std::min)(low, other.low);
+        high = (std::max)(high, other.high);
+        require(precision::almost_equal(low, high), "GRFS: В одной точке заданы разные значения");
+    }
+};
+using Columns = std::map<double, std::map<double, ValueRange>>;
+
+// Ключи карты сравниваются строго. Допуск применяется только к окрестности точки.
+template<class Visit>
+inline void visit_nearby(const Columns& columns, Point p, double tx, double ty, Visit visit) {
     for (auto col = columns.lower_bound(p.x - tx); col != columns.end() && col->first - p.x <= tx; ++col) {
         if (std::abs(col->first - p.x) > tx) continue;
-        const auto& rows = col->second;
-        for (auto row = rows.lower_bound(p.y - ty); row != rows.end() && row->first - p.y <= ty; ++row) {
-            if (std::abs(row->first - p.y) > ty) continue;
-            require(precision::almost_equal(row->second.target, p.value),
-                    "GRFS: В одной точке заданы разные значения");
-            found = true;
-        }
+        auto& rows = col->second;
+        for (auto row = rows.lower_bound(p.y - ty); row != rows.end() && row->first - p.y <= ty; ++row)
+            if (std::abs(row->first - p.y) <= ty) visit(col->first, row->first, row->second);
     }
-    return found;
+}
+
+inline Point take_group(Columns& columns, double tx, double ty, std::vector<std::pair<double, double>>& group) {
+    const auto& [first_x, rows] = *columns.begin();
+    const auto& [first_y, first_value] = *rows.begin();
+    // Из окрестности первой точки берём последнюю по X, затем по Y.
+    // Все члены группы должны быть близки к этому центру. Цепочку дальше не продолжаем.
+    Point center{first_x, first_y, first_value.low};
+    visit_nearby(columns, center, tx, ty, [&](double x, double y, const ValueRange&) {
+        center.x = x;
+        center.y = y;
+    });
+    auto values = first_value;
+    group.clear();
+    visit_nearby(columns, center, tx, ty, [&](double x, double y, const ValueRange& range) {
+        values.include(range);
+        group.emplace_back(x, y);
+    });
+    for (const auto& [x, y] : group) {
+        auto column = columns.find(x);
+        column->second.erase(y);
+        if (column->second.empty()) columns.erase(column);
+    }
+    center.value = values.low;
+    return center;
 }
 
 inline Observations prepare_points(const Grid& g, const std::vector<Point>& points, std::size_t limit) {
     Columns columns;
-    std::size_t count = 0;
     const double tx = axis_tolerance(g.x0, g.dx, g.nx);
     const double ty = axis_tolerance(g.y0, g.dy, g.ny);
     for (const auto& p : points) {
@@ -372,9 +408,19 @@ inline Observations prepare_points(const Grid& g, const std::vector<Point>& poin
                 "GRFS: Данные наблюдения должны быть конечными числами");
         const auto x = locate(p.x, g.x0, g.dx, g.nx);
         const auto y = locate(p.y, g.y0, g.dy, g.ny);
-        if (repeated_point(columns, {x.coordinate, y.coordinate, p.value}, tx, ty)) continue;
-        if (++count > limit) throw std::length_error("GRFS: Превышено допустимое число контрольных точек");
-        Constraint c{p.value, x.coordinate, y.coordinate};
+        const ValueRange value{p.value, p.value};
+        auto [row, added] = columns[x.coordinate].emplace(y.coordinate, value);
+        if (!added) row->second.include(value);
+    }
+
+    Observations result;
+    std::vector<std::pair<double, double>> group;
+    while (!columns.empty()) {
+        if (result.size() == limit) throw std::length_error("GRFS: Превышено допустимое число контрольных точек");
+        const auto center = take_group(columns, tx, ty, group);
+        const auto x = locate(center.x, g.x0, g.dx, g.nx);
+        const auto y = locate(center.y, g.y0, g.dy, g.ny);
+        Constraint c{center.value, x.coordinate, y.coordinate};
         auto add = [&](std::size_t i, std::size_t j, double weight) {
             if (weight > 0) c.nodes[c.count++] = {i, j, i + j * g.nx, weight};
         };
@@ -382,12 +428,8 @@ inline Observations prepare_points(const Grid& g, const std::vector<Point>& poin
         add(x.hi, y.lo, x.fraction * (1. - y.fraction));
         add(x.lo, y.hi, (1. - x.fraction) * y.fraction);
         add(x.hi, y.hi, x.fraction * y.fraction);
-        columns[c.x].emplace(c.y, c);
+        result.push_back(c);
     }
-    Observations result;
-    result.reserve(count);
-    for (const auto& column : columns)
-        for (const auto& row : column.second) result.push_back(row.second);
     return result;
 }
 
@@ -520,8 +562,8 @@ class Spectral : private FftGrid {
                 kernel_[y * mx_ + x] = c;
             }
             if (y && 2 * y < my_) {
-                const auto row = kernel_.begin() + y * mx_;
-                const auto mirror = kernel_.begin() + (my_ - y) * mx_;
+                const auto row = kernel_.data() + y * mx_;
+                const auto mirror = kernel_.data() + (my_ - y) * mx_;
                 *mirror = *row;
                 std::reverse_copy(row + 1, row + mx_, mirror + 1);
             }
@@ -610,7 +652,7 @@ public:
             }
             if (mx_ > usable / my_ / 2)
                 throw std::runtime_error("GRFS: При подборе сетки для спектрального моделирования достигнут лимит узлов (max_embedding_nodes)");
-            const double xr = double(model.radius_x) / mx_, yr = double(model.radius_y) / my_;
+            const double xr = double(model.radius_x) / double(mx_), yr = double(model.radius_y) / double(my_);
             if (grid_y_ == 1 || (grid_x_ > 1 && xr >= yr)) mx_ *= 2;
             else my_ *= 2;
         }
@@ -659,7 +701,7 @@ public:
         if (grid_x_ == mx_) return result;
         result.reserve(grid_x_ * grid_y_);
         for (std::size_t y = 0; y < grid_y_; ++y) {
-            const auto row = field.begin() + y * mx_;
+            const auto row = field.data() + y * mx_;
             result.insert(result.end(), row, row + grid_x_);
         }
         return result;
@@ -674,10 +716,10 @@ public:
         });
         auto& freq = work.frequencies;
         forward(impulses, freq);
-        Eigen::Map<Eigen::ArrayXcd> spectrum(freq.data(), freq.size());
+        Eigen::Map<Eigen::ArrayXcd> spectrum(freq.data(), eigen_size(freq.size()));
         spectrum *= as_vector(amplitudes_).array().square();
         inverse(freq, impulses, grid_y_, 1. / static_cast<double>(mx_ * my_));
-        as_grid(field, grid_x_, grid_y_) += as_grid(impulses, mx_, grid_y_).leftCols(grid_x_);
+        as_grid(field, grid_x_, grid_y_) += as_grid(impulses, mx_, grid_y_).leftCols(eigen_size(grid_x_));
     }
 
 };
@@ -707,7 +749,7 @@ public:
         lower_.resize(n, n);
         for (std::size_t j = 0; j < count; ++j)
             for (std::size_t i = j; i < count; ++i)
-                lower_(i, j) = entry(i, j);
+                lower_(Eigen::Index(i), Eigen::Index(j)) = entry(i, j);
 
         // Даже при успешном разложении очень малый остаток означает зависимые данные.
         diagonal_ = lower_.diagonal();
@@ -736,7 +778,7 @@ public:
             u_.resize(0);
             return;
         }
-        u_.setOnes(n);
+        u_.setOnes(Eigen::Index(n));
         factor_.solve(u_);
         sum_u_ = u_.sum();
         require(std::isfinite(sum_u_) && sum_u_ > 0, "GRFS: Матрица обычного кригинга вырождена");
@@ -782,12 +824,12 @@ public:
             return;
         }
 
+        Sparse H_free(eigen_size(rows.size()), eigen_size(nodes));
         std::vector<Eigen::Triplet<double, Eigen::Index>> weights;
         weights.reserve(4 * rows.size());
         for (std::size_t i = 0; i < rows.size(); ++i)
             for (const auto& v : rows[i])
-                if (free_node(v)) weights.emplace_back(i, v.index, v.weight);
-        Sparse H_free(rows.size(), nodes);
+                if (free_node(v)) weights.emplace_back(Eigen::Index(i), Eigen::Index(v.index), v.weight);
         H_free.setFromTriplets(weights.begin(), weights.end());
         const Sparse G = H_free * H_free.transpose();
         auto solver = std::make_shared<Solver>(G);
@@ -848,15 +890,15 @@ class BoundConstraints {
             reduced.factor(H, nodes, fixed);
         }
         const auto& G_free = active.empty() ? G : reduced;
-        Vector d = Vector::Zero(nodes);
-        d[goal.node] = goal.sign;
+        Vector d = Vector::Zero(eigen_size(nodes));
+        d[Eigen::Index(goal.node)] = goal.sign;
         for (int pass = 0; pass < 2; ++pass) {
             Vector lambda = H.apply(d);
             G_free.solve(lambda);
             H.addTranspose(d, -lambda);
             for (auto& a : active) {
-                a.rate += a.sign * d[a.node];
-                d[a.node] = 0.;
+                a.rate += a.sign * d[Eigen::Index(a.node)];
+                d[Eigen::Index(a.node)] = 0.;
             }
         }
         return d;
@@ -903,7 +945,7 @@ class BoundConstraints {
                     active.push_back({goal.node, goal.sign, multiplier});
                     break;
                 }
-                active.erase(active.begin() + release);
+                active.erase(active.begin() + std::ptrdiff_t(release));
                 goal.distance -= length * norm2;
             }
         }
@@ -964,8 +1006,9 @@ class Projection {
 
         void verify(const Vector& z, const Values& x) const {
             for (std::size_t i = 0; i < rows.size(); ++i) {
-                const double error = std::abs(rows[i].evaluate(x) - z[i]);
-                if (!(error <= 1.e-10 * (1. + std::abs(z[i]))))
+                const double target = z[Eigen::Index(i)];
+                const double error = std::abs(rows[i].evaluate(x) - target);
+                if (!(error <= 1.e-10 * (1. + std::abs(target))))
                     throw std::invalid_argument("GRFS: Невозможно согласовать границы в точке X=" +
                         std::to_string(rows[i].x) + ", Y=" + std::to_string(rows[i].y) +
                         ", невязка " + std::to_string(error));
@@ -976,8 +1019,8 @@ class Projection {
         // после обратного преобразования распределения.
         void project(const Values& targets, Values& x, const BoundConstraints& bounds, bool refine) const {
             const ObservationOperator H{rows};
-            Vector z(ids.size());
-            for (std::size_t i = 0; i < ids.size(); ++i) z[i] = targets[ids[i]];
+            Vector z(eigen_size(ids.size()));
+            for (std::size_t i = 0; i < ids.size(); ++i) z[Eigen::Index(i)] = targets[ids[i]];
             for (int pass = 0; pass < (refine ? 2 : 1); ++pass) {
                 Vector lambda = z - H.apply(x);
                 G.solve(lambda);
@@ -1156,10 +1199,10 @@ class LocalKriging {
         const auto count = grid.nx * grid.ny, n = query_.count;
         cache.reserve(count * n);
         cached_weights_.reserve(count * n);
-        Vector weights(n);
+        Vector weights(eigen_size(n));
         traverse(grid, C, points, [&](auto x, auto y, const Neighborhood& work, bool) {
             for (std::size_t k = 0; k < n; ++k)
-                weights[k] = C.covariance(x, y, points[work.factored_ids[k]]);
+                weights[Eigen::Index(k)] = C.covariance(x, y, points[work.factored_ids[k]]);
             work.K.solve_weights(weights);
             cache.insert(cache.end(), work.factored_ids.begin(), work.factored_ids.end());
             cached_weights_.insert(cached_weights_.end(), weights.data(), weights.data() + n);
@@ -1172,7 +1215,7 @@ class LocalKriging {
         for (auto& value : field) {
             double correction = 0.;
             for (std::size_t k = 0; k < query_.count; ++k, ++i)
-                correction += cached_weights_[i] * residuals[cache[i]];
+                correction += cached_weights_[i] * residuals[Eigen::Index(cache[i])];
             value += correction;
         }
     }
@@ -1196,16 +1239,17 @@ public:
         if (!wide_ids_.empty()) return apply_cache(wide_ids_, residuals, field);
         const auto n = query_.count;
         const auto& C = C_;
-        Vector alpha(n);
+        Vector alpha(eigen_size(n));
         double offset = 0.;
         traverse(grid, C, points, [&](auto x, auto y, const Neighborhood& work, bool changed) {
             if (changed) {
-                for (std::size_t k = 0; k < n; ++k) alpha[k] = residuals[work.factored_ids[k]];
+                for (std::size_t k = 0; k < n; ++k)
+                    alpha[Eigen::Index(k)] = residuals[Eigen::Index(work.factored_ids[k])];
                 offset = work.K.solve_residuals(alpha);
             }
             double correction = offset;
             for (std::size_t k = 0; k < n; ++k)
-                correction += alpha[k] * C.covariance(x, y, points[work.factored_ids[k]]);
+                correction += alpha[Eigen::Index(k)] * C.covariance(x, y, points[work.factored_ids[k]]);
             field[y * grid.nx + x] += correction;
         });
     }
@@ -1234,7 +1278,7 @@ public:
         std::size_t sources = 0;
         for (const auto& p : points) sources += p.count;
         const double m = double(spectral.nx() * spectral.ny()), area = double(width_) * double(height);
-        if (area > m || sources * area > m * (1. + std::log2(m)) || width_ > stencil_.max_size() / height) return;
+        if (area > m || double(sources) * area > m * (1. + std::log2(m)) || width_ > stencil_.max_size() / height) return;
         stencil_.reserve(width_ * height);
         const auto rx = std::ptrdiff_t(rx_), ry = std::ptrdiff_t(ry_);
         for (auto y = -ry; y <= ry; ++y)
@@ -1260,10 +1304,10 @@ private:
         const auto y0 = node.y > ry_ ? node.y - ry_ : 0;
         const auto x1 = (std::min)(node.x + rx_, g.nx - 1);
         const auto y1 = (std::min)(node.y + ry_, g.ny - 1);
-        const auto rows = y1 - y0 + 1, cols = x1 - x0 + 1;
-        const Eigen::Map<const Raster> kernel(stencil_.data(), 2 * ry_ + 1, width_);
-        as_grid(field, g.nx, g.ny).block(y0, x0, rows, cols) +=
-            weight * kernel.block(y0 + ry_ - node.y, x0 + rx_ - node.x, rows, cols);
+        const auto rows = eigen_size(y1 - y0 + 1), cols = eigen_size(x1 - x0 + 1);
+        const Eigen::Map<const Raster> kernel(stencil_.data(), eigen_size(2 * ry_ + 1), eigen_size(width_));
+        as_grid(field, g.nx, g.ny).block(eigen_size(y0), eigen_size(x0), rows, cols) +=
+            weight * kernel.block(eigen_size(y0 + ry_ - node.y), eigen_size(x0 + rx_ - node.x), rows, cols);
     }
 };
 
@@ -1362,13 +1406,11 @@ inline void finalize(const Observations& points, Values& field, bool uniform) {
     }
 }
 
-// Масштабируем слагаемые, чтобы не переполнить сумму больших отметок.
 inline double observation_mean(const Observations& points) {
-    double largest = 0., sum = 0.;
-    for (const auto& p : points) largest = (std::max)(largest, std::abs(p.target));
-    if (largest == 0.) return 0.;
-    for (const auto& p : points) sum += p.target / largest;
-    return (sum / double(points.size())) * largest;
+    const auto mean = gaussian_surface::marginal::compensated_mean(points, [](const Constraint& p) {
+        return p.target;
+    });
+    return static_cast<double>(mean);
 }
 
 } // namespace detail

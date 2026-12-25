@@ -82,12 +82,36 @@ inline void validate(const Options& options) {
 // 2. Среднее, разброс, границы выборки и корреляция
 // ────────────────────────────────────────────────────────────────────────
 
+// Компенсация Неймайера сохраняет малое слагаемое при сложении больших чисел разных знаков.
+template<class Range, class ValueOf>
+inline long double compensated_mean(const Range& data, ValueOf value_of) {
+    require(!data.empty(), "Для расчёта среднего нужны наблюдения");
+    const auto count = static_cast<long double>(data.size());
+    // Если диапазон long double мал, масштабируем всю выборку при угрозе переполнения.
+    int shift = 0;
+    if constexpr (std::numeric_limits<long double>::max_exponent <=
+                  std::numeric_limits<double>::max_exponent + std::numeric_limits<std::size_t>::digits) {
+        const auto limit = (std::numeric_limits<long double>::max)() / count;
+        for (const auto& item : data)
+            if (std::abs(value_of(item)) >= limit) {
+                std::frexp(count, &shift);
+                break;
+            }
+    }
+    const auto scale = std::ldexp(1.L, -shift);
+    long double sum = 0., correction = 0.;
+    for (const auto& item : data) {
+        const long double value = value_of(item) * scale;
+        const auto next = sum + value;
+        correction += std::abs(sum) >= std::abs(value) ? (sum - next) + value : (value - next) + sum;
+        sum = next;
+    }
+    return ((sum + correction) / count) / scale;
+}
+
 // Считаем отклонения от первого значения, чтобы сохранить точность при больших отметках.
 inline long double mean_offset(const std::vector<double>& data) {
-    long double sum = 0;
-    for (double value : data)
-        sum += static_cast<long double>(value) - data.front();
-    return sum / data.size();
+    return compensated_mean(data, [&](long double value) { return value - data.front(); });
 }
 
 inline double standard_deviation(const std::vector<double>& data, long double mean) {
@@ -100,7 +124,7 @@ inline double standard_deviation(const std::vector<double>& data, long double me
 inline Statistics statistics(const std::vector<double>& data) {
     require(!data.empty(), "Для оценки распределения нужны контрольные точки");
     const auto ends = std::minmax_element(data.begin(), data.end());
-    const long double mean = data.front() + mean_offset(data);
+    const long double mean = compensated_mean(data, [](double value) { return value; });
     const double sd = standard_deviation(data, mean);
     require(std::isfinite(mean) && std::isfinite(sd),
             "Переполнение при расчёте среднего или стандартного отклонения");
@@ -132,7 +156,16 @@ inline double correlation(const std::vector<double>& x, const std::vector<double
 // ────────────────────────────────────────────────────────────────────────
 
 class StandardNormal {
+    static constexpr double log_sqrt_two_pi = 0.9189385332046727; // ln(√(2π))
+
 public:
+    // На таком интервале можно разложить плотность около середины до второй степени.
+    static bool narrow(double lo, double width) {
+        constexpr double max_variation = 1.e-5;
+        return width >= 0. && width <= max_variation && std::isfinite(lo) &&
+               width * std::abs(lo + width / 2.) <= max_variation;
+    }
+
     // Вероятность того, что случайное значение не превысит z.
     static double cdf(double z) {
         return 0.5 * std::erfc(-z / std::sqrt(2.));
@@ -166,7 +199,6 @@ public:
 
         // Коэффициенты ряда по 1/z² — произведения нечётных чисел с чередованием знака.
         constexpr double tail_coefficients[] = {-945., 105., -15., 3., -1.};
-        constexpr double log_sqrt_two_pi = 0.9189385332046727; // ln(√(2π))
         const double t = 1. / (z * z);
         const double correction = t * polynomial(t, tail_coefficients);
         return -.5 * z * z - std::log(-z) - log_sqrt_two_pi + std::log1p(correction);
@@ -196,11 +228,19 @@ public:
 
     // Для положительных границ используем симметрию, чтобы не вычитать два числа около 1.
     static double probability(double lo, double hi) {
+        if (hi > lo && narrow(lo, hi - lo)) return std::exp(logProbability(lo, hi));
         return lo >= 0. ? cdf(-lo) - cdf(-hi) : cdf(hi) - cdf(lo);
     }
 
     static double logProbability(double lo, double hi) {
         if (lo == hi) return -std::numeric_limits<double>::infinity();
+        const double width = hi - lo;
+        if (narrow(lo, width)) {
+            const double mid = lo + width / 2.;
+            const double slope = mid * width;
+            return std::log(width) - log_sqrt_two_pi - .5 * mid * mid
+                 + std::log1p((slope * slope - width * width) / 24.);
+        }
         const bool reflect = lo >= 0.;
         const double high = logCdf(reflect ? -lo : hi);
         const double low = logCdf(reflect ? -hi : lo);
@@ -275,6 +315,8 @@ class ScoreTransform {
     double lower_tail_ = 0., upper_tail_ = 0.;  // Вероятности за границами.
     double mass_ = 1., log_mass_ = 0.;          // Вероятность внутри границ и её логарифм.
     bool truncated_ = false;
+    bool narrow_ = false;
+    double slope_ = 0., curvature_ = 0.;
 
 public:
     double lower = -std::numeric_limits<double>::infinity();
@@ -325,13 +367,22 @@ public:
     double forward(double value) const {
         if (!values_.empty()) return empirical_score(value);
         if (sd_ == 0.) return 0.;
-        const double z = (value - mean_) / sd_;
-        return truncated_ ? truncated_score(value, z) : z;
+        if (!truncated_) return (value - mean_) / sd_;
+        return truncated_score(value);
     }
 
     double inverse(double score) const {
         if (!values_.empty()) return empirical_value(score);
         if (!truncated_) return mean_ + sd_ * score;
+        if (narrow_) {
+            const bool right = score > 0.;
+            const double p = StandardNormal::cdf(-std::abs(score));
+            // Обращаем почти линейную функцию распределения от ближайшего края.
+            double t = p;
+            constexpr int refinement_steps = 3;
+            for (int i = 0; i < refinement_steps; ++i) t = p - probability_offset(t, right);
+            return right ? std::fma(t, lower - upper, upper) : std::fma(t, upper - lower, lower);
+        }
 
         // У правой границы работаем с вероятностью превышения, у левой — с обычной.
         const bool right = lower_z_ >= 0. || (upper_z_ > 0. && score > 0.);
@@ -349,14 +400,30 @@ public:
     }
 
 private:
-    double truncated_score(double value, double z) const {
+    // На узком интервале считаем долю t от ширины, чтобы не вычитать почти равные вероятности.
+    // Интеграл квадратичного приближения плотности даёт P(t) = t + поправка.
+    double probability_offset(double t, bool right) const {
+        const double slope = right ? -slope_ : slope_;
+        return t * (1. - t) * (slope / 2. + curvature_ * (1. - 2. * t) / 12.) / (1. + curvature_ / 24.);
+    }
+
+    double truncated_score(double value) const {
         // Конечной границе даём конечный балл с запасом. Свободный хвост не ограничиваем.
         constexpr double min_boundary_magnitude = 8.;
         constexpr double boundary_margin = 1.;
         const double low_score = (std::min)(-min_boundary_magnitude, lower_z_ - boundary_margin);
         const double high_score = (std::max)(min_boundary_magnitude, upper_z_ + boundary_margin);
-        if (value <= lower || z <= lower_z_) return low_score;
-        if (value >= upper || z >= upper_z_) return high_score;
+        if (value <= lower) return low_score;
+        if (value >= upper) return high_score;
+        if (narrow_) {
+            const bool right = upper - value < value - lower;
+            const double t = (right ? upper - value : value - lower) / (upper - lower);
+            const double q = StandardNormal::quantile(t + probability_offset(t, right));
+            return std::clamp(right ? -q : q, low_score, high_score);
+        }
+        const double z = (value - mean_) / sd_;
+        if (z <= lower_z_) return low_score;
+        if (z >= upper_z_) return high_score;
 
         // Выбираем меньшую вероятность, чтобы сохранить точность возле обеих границ.
         const double left = StandardNormal::probability(lower_z_, z);
@@ -439,7 +506,7 @@ private:
                 ++end;
             }
             values_.push_back(data[anchor]);
-            ranks_.push_back((static_cast<double>(first) + static_cast<double>(end)) / (2. * data.size()));
+            ranks_.push_back((static_cast<double>(first) + static_cast<double>(end)) / (2. * static_cast<double>(data.size())));
             first = end;
         }
     }
@@ -470,6 +537,13 @@ private:
         require(lower < upper, "Для усечённого нормального распределения нижняя граница должна быть меньше верхней");
         lower_z_ = (lower - mean_) / sd_;
         upper_z_ = (upper - mean_) / sd_;
+        const double width = (upper - lower) / sd_;
+        if (StandardNormal::narrow(lower_z_, width)) {
+            narrow_ = true;
+            slope_ = (lower_z_ + width / 2.) * width;
+            curvature_ = slope_ * slope_ - width * width;
+            return;
+        }
         lower_tail_ = StandardNormal::cdf(lower_z_);
         upper_tail_ = StandardNormal::cdf(-upper_z_);
         mass_ = StandardNormal::probability(lower_z_, upper_z_);

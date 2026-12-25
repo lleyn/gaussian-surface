@@ -13,6 +13,7 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -429,62 +430,81 @@ class Neighborhood {
     neighbor_search::Position<3> target_{};
     neighbor_search::Candidates candidates_;
     std::vector<Offset> offsets_;
-    std::vector<Vector> positions_;
+    bool use_offsets_ = false;
     double slack_ = 0.;
 
 public:
     Neighborhood(const Grid& grid, const Ellipsoid& search, const std::vector<int>& regions,
                  const std::vector<double>& known)
         : grid_(grid), regions_(regions), frame_(search) {
-        if constexpr (std::is_same_v<Search, DefaultSearch>)
-            prepare_offsets(search);
+        // Запас нужен только для отбора кандидатов по округлённым координатам.
+        const Vector extent = last_indices(grid_).cast<double>().cwiseProduct(to_eigen(grid_.spacing));
+        const double scale = extent.maxCoeff() / to_eigen(search.ranges).minCoeff();
+        slack_ = 256 * std::numeric_limits<double>::epsilon() * (1 + scale);
+        if constexpr (std::is_same_v<Search, DefaultSearch>) {
+            // Для предельных размеров проверяем координаты каждого узла при построении дерева.
+            if (extent.maxCoeff() <= (std::numeric_limits<double>::max)() / 3.) prepare_offsets();
+            if (use_offsets_) return;
+        }
 
         for (std::size_t cell = 0; cell < known.size(); ++cell) {
             const int region = region_of(regions, cell);
             if (region < 0) continue;
-            const auto p = position(cell);
+            const auto p = normalized(coordinates(grid_, cell));
             require(p.allFinite(), "SGS: Размер сетки превышает допустимый диапазон координат поиска");
-            if (!positions_.empty()) positions_[cell] = p;
-            else trees_[region].add({p.x(), p.y(), p.z()}, cell, std::isfinite(known[cell]));
+            trees_[region].add({p.x(), p.y(), p.z()}, cell, std::isfinite(known[cell]));
         }
         for (auto& domain : trees_) domain.second.build();
     }
 
     void mark(std::size_t cell) {
-        if (positions_.empty()) trees_.at(region_of(regions_, cell)).activate(target_, cell);
+        if (!use_offsets_) trees_.at(region_of(regions_, cell)).activate(target_, cell);
     }
 
     void nearest(std::size_t cell, std::size_t cap, const std::vector<double>& known,
                  std::vector<std::size_t>& out) {
-        candidates_.clear();
-        if (!positions_.empty()) {
-            scan_offsets(cell, cap, known);
-        } else {
-            const auto p = position(cell);
-            target_ = {p.x(), p.y(), p.z()};
-            const auto region = region_of(regions_, cell);
-            const auto& tree = trees_.at(region);
-            tree.nearest(target_, {cap, search_radius}, candidates_);
-            if constexpr (!std::is_same_v<Search, DefaultSearch>) {
-                for (const auto& [key, id] : candidates_)
+        out.clear();
+        if (!cap) return;
+        if (use_offsets_) {
+            scan_offsets(cell, cap, known, out);
+            return;
+        }
+        const auto origin = coordinates(grid_, cell);
+        const auto p = normalized(origin);
+        target_ = {p.x(), p.y(), p.z()};
+        const auto region = region_of(regions_, cell);
+        const auto& tree = trees_.at(region);
+
+        // Перепроверяем расстояния по разности индексов, как в таблице смещений.
+        // Если граница отсечения проходит через группу равных расстояний, расширяем запрос.
+        auto count = cap < known.size() ? cap + 1 : known.size();
+        for (;;) {
+            candidates_.clear();
+            tree.nearest(target_, {count, search_radius + slack_}, candidates_);
+            for (auto& [key, id] : candidates_) {
+                if constexpr (!std::is_same_v<Search, DefaultSearch>)
                     require(key >= 0. && id < known.size() && std::isfinite(known[id]) &&
                             region_of(regions_, id) == region, "SGS: Внешний поиск вернул неверного соседа");
+                key = squared_length(normalized(coordinates(grid_, id) - origin));
             }
+            std::sort(candidates_.begin(), candidates_.end());
+            if (candidates_.size() < count || count == known.size()) break;
+            const double cutoff = (std::min)(search_radius, std::sqrt(candidates_[cap - 1].first));
+            if (std::sqrt(candidates_.back().first) > cutoff + 2 * slack_) break;
+            count += (std::min)(count, known.size() - count);
         }
-
-        // При равном расстоянии приоритет у меньшего индекса.
-        std::sort(candidates_.begin(), candidates_.end());
-        out.resize((std::min)(cap, candidates_.size()));
-        for (std::size_t i = 0; i < out.size(); ++i) out[i] = candidates_[i].second;
+        for (const auto& [key, id] : candidates_) {
+            if (key > search_limit || out.size() == cap) break;
+            out.push_back(id);
+        }
     }
 
 private:
-    Vector position(std::size_t cell) const {
-        const Vector lag = coordinates(grid_, cell).cast<double>().cwiseProduct(to_eigen(grid_.spacing));
-        return frame_.normalize(lag);
+    Vector normalized(const Index3& delta) const {
+        return frame_.normalize(delta.cast<double>().cwiseProduct(to_eigen(grid_.spacing)));
     }
 
-    void prepare_offsets(const Ellipsoid& search) {
+    void prepare_offsets() {
         if (!regions_.empty()) {
             const int first = regions_.front();
             if (first < 0 || !std::all_of(regions_.begin(), regions_.end(), [first](int id) { return id == first; }))
@@ -492,10 +512,6 @@ private:
         }
         const Vector step = to_eigen(grid_.spacing);
         const Vector last = last_indices(grid_).cast<double>();
-        const double shortest = to_eigen(search.ranges).minCoeff();
-        if (shortest < (std::numeric_limits<double>::min)()) return;
-        const double scale = last.cwiseProduct(step).maxCoeff() / shortest;
-        slack_ = 256 * std::numeric_limits<double>::epsilon() * (1 + scale);
         if (slack_ > 1e-4) return;
 
         const Vector bounds = (frame_.bounds() * (1 + slack_)).cwiseQuotient(step);
@@ -506,32 +522,28 @@ private:
             for (int y = -r.y(); y <= r.y(); ++y)
                 for (int x = -r.x(); x <= r.x(); ++x) {
                     if (!x && !y && !z) continue;
-                    const Vector lag = Vector(x, y, z).cwiseProduct(step);
-                    const double d2 = squared_length(frame_.normalize(lag));
-                    if (d2 <= search_limit + slack_) offsets_.push_back({x, y, z, d2});
+                    const double d2 = squared_length(normalized(Index3(x, y, z)));
+                    if (d2 <= search_limit) offsets_.push_back({x, y, z, d2});
                 }
         std::sort(offsets_.begin(), offsets_.end(), [](const Offset& a, const Offset& b) {
-            return a.distance2 < b.distance2;
+            // При равном расстоянии первым идёт меньший линейный индекс.
+            return std::tie(a.distance2, a.z, a.y, a.x) < std::tie(b.distance2, b.z, b.y, b.x);
         });
-        positions_.resize(grid_.size());
+        use_offsets_ = true;
     }
 
-    // Перепроверяем расстояния по координатам узлов для одинакового порядка с KD-деревом.
-    void scan_offsets(std::size_t cell, std::size_t cap, const std::vector<double>& known) {
+    void scan_offsets(std::size_t cell, std::size_t cap, const std::vector<double>& known,
+                      std::vector<std::size_t>& out) const {
         const auto origin = coordinates(grid_, cell);
-        double cutoff = search_limit + slack_;
         for (const auto& offset : offsets_) {
-            if (offset.distance2 > cutoff) break;
             const auto x = std::size_t(origin.x() + offset.x);
             const auto y = std::size_t(origin.y() + offset.y);
             const auto z = std::size_t(origin.z() + offset.z);
             if (x >= grid_.nx || y >= grid_.ny || z >= grid_.nz) continue;
             const auto other = x + grid_.nx * (y + grid_.ny * z);
             if (!std::isfinite(known[other])) continue;
-            const double d2 = squared_length(positions_[cell] - positions_[other]);
-            if (d2 > search_limit) continue;
-            candidates_.emplace_back(d2, other);
-            if (candidates_.size() == cap) cutoff = offset.distance2 + 2 * slack_;
+            out.push_back(other);
+            if (out.size() == cap) break;
         }
     }
 };
@@ -553,7 +565,7 @@ public:
         if ((lag.array().abs() > radius_.array()).any()) return compute(lag);
         const Index3 index = lag + radius_;
         const auto slot = index.x() + width_.x() * (index.y() + width_.y() * index.z());
-        auto& value = table_[slot];
+        auto& value = table_[std::size_t(slot)];
         if (value < 0) value = compute(lag);
         return value;
     }
@@ -609,19 +621,20 @@ private:
     // R — корреляции между соседями, r — с целью, d — отклонения соседей от центра.
     void assemble(Block R, Block rhs, const Index3& target, const std::vector<std::size_t>& neighbors,
                   const std::vector<double>& known, double center) {
-        const auto n = R.rows();
-        for (Eigen::Index j = 0; j < n; ++j)
+        const auto n = neighbors.size();
+        for (std::size_t j = 0; j < n; ++j)
             locations_[j] = coordinates(grid_, neighbors[j]);
 
         // Для разложения Холецкого достаточно нижнего треугольника R.
         auto r = rhs.col(Target);
         auto d = rhs.col(Residual);
-        for (Eigen::Index j = 0; j < n; ++j) {
-            R(j, j) = 1.;
-            for (Eigen::Index i = j + 1; i < n; ++i)
-                R(i, j) = correlation_(locations_[i] - locations_[j]);
-            r[j] = correlation_(locations_[j] - target);
-            d[j] = known[neighbors[j]] - center;
+        for (std::size_t j = 0; j < n; ++j) {
+            const auto column = Eigen::Index(j);
+            R(column, column) = 1.;
+            for (std::size_t i = j + 1; i < n; ++i)
+                R(Eigen::Index(i), column) = correlation_(locations_[i] - locations_[j]);
+            r[column] = correlation_(locations_[j] - target);
+            d[column] = known[neighbors[j]] - center;
         }
         if (ordinary_) rhs.col(Constant).setOnes();
     }
@@ -770,11 +783,18 @@ public:
 private:
     template<class Search>
     void simulate_path(const Model& model, GaussianMoments prior, const std::vector<double>& secondary) {
-        Neighborhood<Search> search(grid_, options_.search, regions_, values_);
         std::optional<Colocated> colocated;
         if (options_.colocated_cokriging)
             colocated.emplace(options_, prior, secondary, values_, regions_);
 
+        // Обратное преобразование даст одну и ту же отметку при любом балле.
+        if (scores_ && scores_->constant()) {
+            (void)Frame(options_.search);
+            for (auto cell : path_) values_[cell] = 0.;
+            return;
+        }
+
+        Neighborhood<Search> search(grid_, options_.search, regions_, values_);
         std::mt19937_64 rng(options_.seed);
         std::normal_distribution<double> normal;
         std::shuffle(path_.begin(), path_.end(), rng);
@@ -797,9 +817,12 @@ private:
             require(std::isfinite(datum.value) && (!transform_ || transform_->contains(datum.value)),
                     "SGS: Заданное значение должно быть конечным и попадать в диапазон преобразования");
             double& value = values_[datum.cell];
-            if (std::isnan(value)) value = datum.value;
-            else require(precision::almost_equal(value, datum.value), "SGS: В одной ячейке заданы разные значения");
+            value = std::isnan(value) ? datum.value : (std::min)(value, datum.value);
         }
+        // Сравниваем всю группу с минимумом. Цепочка попарно близких значений не скроет конфликт.
+        for (const auto& datum : hard)
+            require(precision::almost_equal(values_[datum.cell], datum.value),
+                    "SGS: В одной ячейке заданы разные значения");
     }
 
     // Свободные ячейки образуют путь. Каждая контрольная ячейка даёт одно отклонение от базы.
@@ -854,9 +877,10 @@ private:
             if (!std::isfinite(value))
                 throw std::overflow_error("SGS: Переполнение при обратном преобразовании значений");
         }
-        // Как и при загрузке, для повторной ячейки оставляем первое наблюдение.
-        for (auto it = hard.rbegin(); it != hard.rend(); ++it)
-            values_[it->cell] = it->value;
+        // После преобразований возвращаем исходный минимум каждой контрольной ячейки.
+        for (const auto& datum : hard) values_[datum.cell] = datum.value;
+        for (const auto& datum : hard)
+            values_[datum.cell] = (std::min)(values_[datum.cell], datum.value);
     }
 };
 
@@ -914,17 +938,25 @@ struct WeightedMean {
 inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid& grid, const std::vector<SurfacePoint>& points) {
     SurfaceCells result{cell_centers(grid), {}};
     const auto step = result.layer.spacing;
-    std::map<std::size_t, WeightedMean> cells;
+    std::vector<std::tuple<std::size_t, double, double>> samples;
+    samples.reserve(points.size());
     for (const auto& p : points) {
         require(std::isfinite(p.value) && std::isfinite(p.weight) && p.weight >= 0,
                 "SGS: Отметка точки должна быть конечным числом, а вес — конечным и неотрицательным");
         const auto x = cell_index(p.x, grid.minx, grid.maxx, step.x, grid.nx);
         const auto y = cell_index(p.y, grid.miny, grid.maxy, step.y, grid.ny);
-        if (p.weight > 0) cells[y * grid.nx + x].add(p.value, p.weight);
+        if (p.weight > 0) samples.emplace_back(y * grid.nx + x, p.value, p.weight);
     }
-    result.hard.reserve(cells.size());
-    for (const auto& [index, cell] : cells)
-        result.hard.push_back({index, static_cast<double>(cell.mean)});
+    std::sort(samples.begin(), samples.end());
+    WeightedMean cell;
+    for (const auto& [index, value, weight] : samples) {
+        if (result.hard.empty() || result.hard.back().cell != index) {
+            result.hard.push_back({index, 0.});
+            cell = {};
+        }
+        cell.add(value, weight);
+        result.hard.back().value = static_cast<double>(cell.mean);
+    }
     return result;
 }
 
