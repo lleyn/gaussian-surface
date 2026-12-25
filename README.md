@@ -28,7 +28,9 @@ SGS и GRFS используют [общий поиск соседей](docs/nei
 находятся в [sgs_clean_struct.h](include/gaussian_surface/sgs_clean_struct.h) и
 [grfs_clean_struct.h](include/gaussian_surface/grfs_clean_struct.h). Имена `sgs.h`,
 `surface_grfs.h`, `*_clean.h` и `*_no_comments.h` сохранены для подключения этих же реализаций.
-Для C++17 нужны заголовки Eigen 3.4 с модулем `unsupported/Eigen/SpecialFunctions`, для GRFS также модули `Eigen/Cholesky`, `Eigen/SparseCholesky`, заголовок `pocketfft.h` и поддержка потоков.
+Для SGS нужны C++17 и стандартные модули Eigen 3.4 `Eigen/Core` и `Eigen/Cholesky`.
+Для GRFS дополнительно нужны `Eigen/SparseCholesky`, заголовок `pocketfft.h` и поддержка потоков.
+Общий заголовок `surface_statistics.h` использует только стандартную библиотеку C++17.
 Цели CMake `gaussian_surface::sgs` и `gaussian_surface::grfs` передают зависимости автоматически.
 
 В этой ветке обе версии GRFS подключают [grfs_core.h](include/gaussian_surface/grfs_core.h).
@@ -301,8 +303,8 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Для автономной сборки передайте в `GAUSSIAN_SURFACE_EIGEN_DIR` путь к Eigen с каталогами
-`Eigen` и `unsupported/Eigen`, а в `GAUSSIAN_SURFACE_POCKETFFT_DIR` — путь к `pocketfft.h`.
+Для автономной сборки в `GAUSSIAN_SURFACE_EIGEN_DIR` укажите каталог, содержащий
+`Eigen/Core` (например, `/usr/include/eigen3`), а в `GAUSSIAN_SURFACE_POCKETFFT_DIR` — каталог с `pocketfft.h`.
 Все модули подключают `#include <pocketfft.h>`. Поддерживается и оригинальный каталог
 [закреплённой ревизии PocketFFT](docs/grfs-clean-pocketfft.md). CMake копирует исходный
 заголовок под именем `pocketfft.h` в `build/pocketfft/include`, сохраняя содержимое и лицензию.

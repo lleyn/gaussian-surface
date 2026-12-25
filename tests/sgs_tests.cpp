@@ -537,6 +537,29 @@ void check_colocated() {
     check(std::isfinite(masked[2]) && std::isnan(masked[3]), "Inactive secondary cell was used");
 }
 
+// Проверяем квантиль независимо через функцию распределения из стандартной библиотеки.
+void check_normal_quantiles() {
+    using gaussian_surface::marginal::ScoreTransform;
+    sgs::Options o;
+    o.distribution = sgs::Distribution::empirical;
+    const ScoreTransform ranks(o, {10., 20., 30., 40., 50.});
+    for (int i = 0; i < 5; ++i) {
+        const double z = ranks.forward(10. * (i + 1));
+        close(0.5 * std::erfc(-z / std::sqrt(2.)), (i + 0.5) / 5., 1.e-15, "Эмпирический ранг");
+    }
+    check(ranks.forward(30.) == 0., "Квантиль медианы");
+
+    // У нормального распределения с нижней границей 0 вероятность правого хвоста удваивается.
+    o.distribution = sgs::Distribution::normal;
+    o.minimum = 0.;
+    const ScoreTransform positive(o, {});
+    for (double z : {0., 0.6, 0.62, 7.5, 7.6, 20., 35.}) {
+        const double x = positive.inverse(z);
+        const double ratio = std::erfc(x / std::sqrt(2.)) / std::erfc(z / std::sqrt(2.));
+        close(ratio, 0.5, 1.e-12, "Вероятность в хвосте усечённого распределения");
+    }
+}
+
 void check_normal_tails() {
     using gaussian_surface::marginal::ScoreTransform;
     sgs::Options o;
@@ -571,6 +594,7 @@ void check_normal_tails() {
 
 int main() {
     try {
+        check_normal_quantiles();
         check_normal_tails();
 #ifdef SGS_TEST_COMPACT
         check_local_kriging();
