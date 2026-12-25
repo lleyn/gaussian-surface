@@ -39,8 +39,7 @@ struct Grid {
 
 // Допуск учитывает округление x0 + i * шаг, но остаётся малой долей шага.
 inline double snap_to_edge(double x, double first, double last, double step) {
-    const double scale = (std::max)(std::abs(first), std::abs(last));
-    const double tolerance = (std::min)(step * 1.e-7, 4. * std::numeric_limits<double>::epsilon() * scale);
+    const double tolerance = gaussian_surface::precision::coordinate_tolerance(first, last, step);
     if (std::abs(x - first) <= tolerance) return first;
     if (std::abs(x - last) <= tolerance) return last;
     return x;
@@ -124,6 +123,7 @@ inline std::size_t cache_size_bytes(const Grid& g, std::size_t points, const Opt
 namespace detail {
 
 namespace constants = gaussian_surface::constants;
+namespace precision = gaussian_surface::precision;
 using gaussian_surface::marginal::ScoreTransform;
 using gaussian_surface::marginal::require;
 using Values = std::vector<double>;
@@ -324,38 +324,57 @@ struct ObservationOperator {
     }
 };
 
-struct AxisLocation { std::size_t lo, hi; double fraction; };
+inline double axis_tolerance(double first, double step, std::size_t n) {
+    return precision::coordinate_tolerance(first, std::fma(double(n - 1), step, first), step);
+}
+
+struct AxisLocation { std::size_t lo, hi; double fraction, coordinate; };
 
 inline AxisLocation locate(double value, double first, double step, std::size_t n) {
     const double last = std::fma(static_cast<double>(n - 1), step, first);
+    value = snap_to_edge(value, first, last, step);
     require(value >= first && value <= last, "GRFS: Точка находится за пределами сетки");
-    if (value == last) return {n - 1, n - 1, 0};
+    if (value >= last) return {n - 1, n - 1, 0., last};
     const double pos = (value - first) / step;
     const auto nearest = (std::min)(static_cast<std::size_t>(std::round(pos)), n - 1);
-    if (value == std::fma(double(nearest), step, first)) return {nearest, nearest, 0};
+    const double node = std::fma(double(nearest), step, first);
+    if (std::abs(value - node) <= precision::coordinate_tolerance(first, last, step))
+        return {nearest, nearest, 0., node};
     const auto lo = (std::min)(static_cast<std::size_t>(pos), n - 2);
-    return {lo, lo + 1, std::clamp(pos - static_cast<double>(lo), 0., 1.)};
+    return {lo, lo + 1, std::clamp(pos - static_cast<double>(lo), 0., 1.), value};
+}
+
+// Строгий порядок ключей сохраняем. У межузловых точек проверяем обе координаты.
+using Columns = std::map<double, std::map<double, Constraint>>;
+
+inline bool repeated_point(const Columns& columns, Point p, double tx, double ty) {
+    bool found = false;
+    for (auto col = columns.lower_bound(p.x - tx); col != columns.end() && col->first - p.x <= tx; ++col) {
+        if (std::abs(col->first - p.x) > tx) continue;
+        const auto& rows = col->second;
+        for (auto row = rows.lower_bound(p.y - ty); row != rows.end() && row->first - p.y <= ty; ++row) {
+            if (std::abs(row->first - p.y) > ty) continue;
+            require(precision::almost_equal(row->second.target, p.value),
+                    "GRFS: В одной точке заданы разные значения");
+            found = true;
+        }
+    }
+    return found;
 }
 
 inline Observations prepare_points(const Grid& g, const std::vector<Point>& points, std::size_t limit) {
-    std::map<std::pair<double, double>, double> unique;
-    const auto xmax = std::fma(double(g.nx - 1), g.dx, g.x0);
-    const auto ymax = std::fma(double(g.ny - 1), g.dy, g.y0);
-    for (auto p : points) {
+    Columns columns;
+    std::size_t count = 0;
+    const double tx = axis_tolerance(g.x0, g.dx, g.nx);
+    const double ty = axis_tolerance(g.y0, g.dy, g.ny);
+    for (const auto& p : points) {
         require(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.value),
                 "GRFS: Данные наблюдения должны быть конечными числами");
-        p.x = snap_to_edge(p.x, g.x0, xmax, g.dx);
-        p.y = snap_to_edge(p.y, g.y0, ymax, g.dy);
-        const auto [it, inserted] = unique.emplace(std::make_pair(p.x, p.y), p.value);
-        require(inserted || it->second == p.value, "GRFS: В одной точке заданы разные значения");
-        if (unique.size() > limit) throw std::length_error("GRFS: Превышено допустимое число контрольных точек");
-    }
-    Observations result;
-    result.reserve(unique.size());
-    for (const auto& [xy, value] : unique) {
-        const auto x = locate(xy.first, g.x0, g.dx, g.nx);
-        const auto y = locate(xy.second, g.y0, g.dy, g.ny);
-        Constraint c{value, xy.first, xy.second};
+        const auto x = locate(p.x, g.x0, g.dx, g.nx);
+        const auto y = locate(p.y, g.y0, g.dy, g.ny);
+        if (repeated_point(columns, {x.coordinate, y.coordinate, p.value}, tx, ty)) continue;
+        if (++count > limit) throw std::length_error("GRFS: Превышено допустимое число контрольных точек");
+        Constraint c{p.value, x.coordinate, y.coordinate};
         auto add = [&](std::size_t i, std::size_t j, double weight) {
             if (weight > 0) c.nodes[c.count++] = {i, j, i + j * g.nx, weight};
         };
@@ -363,9 +382,27 @@ inline Observations prepare_points(const Grid& g, const std::vector<Point>& poin
         add(x.hi, y.lo, x.fraction * (1. - y.fraction));
         add(x.lo, y.hi, (1. - x.fraction) * y.fraction);
         add(x.hi, y.hi, x.fraction * y.fraction);
-        result.push_back(c);
+        columns[c.x].emplace(c.y, c);
     }
+    Observations result;
+    result.reserve(count);
+    for (const auto& column : columns)
+        for (const auto& row : column.second) result.push_back(row.second);
     return result;
+}
+
+// При вычитании тренда масштаб округления задают отметка и взвешенные узлы тренда.
+inline Values residual_errors(const Observations& points, const Values& trend) {
+    if (trend.empty()) return {};
+    Values errors;
+    errors.reserve(points.size());
+    for (const auto& p : points) {
+        double error = 0.;
+        for (const auto& node : p)
+            error += precision::roundoff * node.weight * std::abs(trend[node.index]);
+        errors.push_back((std::max)(error, precision::roundoff * std::abs(p.target)));
+    }
+    return errors;
 }
 
 inline Values quantities(const Observations& points, const Values& trend) {
@@ -979,11 +1016,13 @@ class Projection {
 public:
     void prepare(const Grid& g, const Observations& points, const Values& targets,
                  const std::optional<ScoreTransform>& bounds) {
-        // Координаты уже уникальны. Для точных узлов общих опор быть не может.
+        // Координаты уже приведены к узлам в locate. Проверяем, что опоры уникальны.
+        const double tx = axis_tolerance(g.x0, g.dx, g.nx);
+        const double ty = axis_tolerance(g.y0, g.dy, g.ny);
         if (std::all_of(points.begin(), points.end(), [&](const auto& p) {
             const auto& node = p.nodes[0];
-            return p.count == 1 && p.x == std::fma(double(node.x), g.dx, g.x0)
-                                && p.y == std::fma(double(node.y), g.dy, g.y0);
+            return p.count == 1 && std::abs(p.x - std::fma(double(node.x), g.dx, g.x0)) <= tx
+                                && std::abs(p.y - std::fma(double(node.y), g.dy, g.y0)) <= ty;
         })) return;
         const BoundConstraints limits(bounds ? &*bounds : nullptr);
         for (auto& ids : connected_groups(points)) {
@@ -1413,7 +1452,8 @@ public:
           points_(detail::prepare_points(grid_, points, options.max_control_points)),
           detrended_values_(options.distribution == Distribution::gaussian ? Values{} : detail::quantities(points_, trend_)),
           transform_(options.distribution == Distribution::gaussian ? std::nullopt
-                     : std::make_optional<detail::ScoreTransform>(options, detrended_values_)),
+                     : std::make_optional<detail::ScoreTransform>(options, detrended_values_,
+                           detail::residual_errors(points_, trend_))),
           plan_(grid_, covariance, points_, detrended_values_, transform_, options),
           mean_(options.mean.value_or(0.)) {
         if (!plan_.constant()) prepare_targets(options);

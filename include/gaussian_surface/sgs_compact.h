@@ -33,6 +33,7 @@ struct Vec3 {
 namespace detail {
 
 namespace constants = gaussian_surface::constants;
+namespace precision = gaussian_surface::precision;
 using gaussian_surface::marginal::require;
 
 inline bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
@@ -96,7 +97,9 @@ private:
     static std::size_t cell(double x, double first, double step, std::size_t count) {
         const double coordinate = (x - first) / step;
         double i = std::floor(coordinate);
-        if (coordinate - i >= 0.5) ++i;
+        const double middle = std::fma(i + 0.5, step, first);
+        const double tolerance = detail::precision::coordinate_tolerance(first, middle, step);
+        if (coordinate - i >= 0.5 || std::abs(x - middle) <= tolerance) ++i;
         if (!(i >= 0 && i < double(count)))
             throw std::out_of_range("SGS: Точка находится за пределами сетки");
         return static_cast<std::size_t>(i);
@@ -309,7 +312,7 @@ public:
         NormalScores table;
         std::vector<long double> mass;
         for (const auto& [value, weight] : rows) {
-            if (mass.empty() || value != table.values_.back()) {
+            if (mass.empty() || !detail::precision::almost_equal(value, table.values_.back())) {
                 table.values_.push_back(value);
                 mass.push_back(0.);
             }
@@ -320,11 +323,13 @@ public:
         return table;
     }
 
-    double forward(double value) const { return interpolate(value, values_, scores_); }
+    double forward(double value) const { return interpolate(value, values_, scores_, true); }
     double inverse(double score) const { return interpolate(score, scores_, values_); }
 
     bool contains(double value) const {
-        return !values_.empty() && value >= values_.front() && value <= values_.back();
+        return !values_.empty() && std::isfinite(value) &&
+               (value >= values_.front() || detail::precision::almost_equal(value, values_.front())) &&
+               (value <= values_.back() || detail::precision::almost_equal(value, values_.back()));
     }
 
 private:
@@ -370,7 +375,8 @@ private:
         return (x * 0.5 - a * 0.5) / (b * 0.5 - a * 0.5);
     }
 
-    static double interpolate(double x, const std::vector<double>& from, const std::vector<double>& to) {
+    static double interpolate(double x, const std::vector<double>& from, const std::vector<double>& to,
+                              bool match_samples = false) {
         detail::require(std::isfinite(x), "SGS: Для преобразования требуется конечное число");
         if (from.empty())
             throw std::logic_error("SGS: Таблица преобразования к нормальному распределению пуста");
@@ -379,7 +385,8 @@ private:
 
         const auto it = std::lower_bound(from.begin(), from.end(), x);
         const auto j = static_cast<std::size_t>(it - from.begin());
-        if (*it == x) return to[j];
+        if (match_samples && detail::precision::almost_equal(x, from[j - 1])) return to[j - 1];
+        if (*it == x || (match_samples && detail::precision::almost_equal(x, *it))) return to[j];
         const double t = fraction(x, from[j - 1], from[j]);
         return (1. - t) * to[j - 1] + t * to[j];
     }
@@ -790,8 +797,8 @@ private:
             require(std::isfinite(datum.value) && (!transform_ || transform_->contains(datum.value)),
                     "SGS: Заданное значение должно быть конечным и попадать в диапазон преобразования");
             double& value = values_[datum.cell];
-            require(std::isnan(value) || value == datum.value, "SGS: В одной ячейке заданы разные значения");
-            value = datum.value;
+            if (std::isnan(value)) value = datum.value;
+            else require(precision::almost_equal(value, datum.value), "SGS: В одной ячейке заданы разные значения");
         }
     }
 
@@ -799,8 +806,9 @@ private:
     GaussianMoments prepare_field(const std::vector<CellData>& hard, double sill) {
         place_controls(hard);
         const bool fit_scores = options_.distribution != Distribution::gaussian;
-        std::vector<double> samples;
+        std::vector<double> samples, errors;
         if (fit_scores) samples.reserve(hard.size());
+        if (fit_scores && base_) errors.reserve(hard.size());
         for (std::size_t cell = 0; cell < values_.size(); ++cell) {
             if (region_of(regions_, cell) < 0) continue;
             const double base = base_ ? (*base_)[cell] : 0.;
@@ -811,6 +819,8 @@ private:
                 path_.push_back(cell);
                 continue;
             }
+            if (fit_scores && base_)
+                errors.push_back(precision::roundoff * (std::max)(std::abs(value), std::abs(base)));
             if (base_) value -= base;
             if (!std::isfinite(value)) {
                 if (fit_scores)
@@ -824,10 +834,11 @@ private:
         if (!fit_scores) return {options_.mean, sill};
 
         // Для заданного распределения и контрольные, и новые значения храним в шкале N(0, 1).
-        scores_.emplace(options_, std::move(samples));
+        scores_.emplace(options_, samples, errors);
+        auto sample = samples.begin();
         for (double& value : values_) {
             if (std::isnan(value)) continue;
-            value = scores_->forward(value);
+            value = scores_->forward(*sample++);
             require(std::isfinite(value), "SGS: Переполнение при преобразовании к нормальному распределению");
         }
         return {0., 1.};
@@ -843,9 +854,9 @@ private:
             if (!std::isfinite(value))
                 throw std::overflow_error("SGS: Переполнение при обратном преобразовании значений");
         }
-        // Точные наблюдения копируем без потерь на прямом и обратном преобразованиях.
-        for (const auto& datum : hard)
-            values_[datum.cell] = datum.value;
+        // Как и при загрузке, для повторной ячейки оставляем первое наблюдение.
+        for (auto it = hard.rbegin(); it != hard.rend(); ++it)
+            values_[it->cell] = it->value;
     }
 };
 
@@ -866,12 +877,14 @@ inline Grid cell_centers(const SurfaceCellGrid& grid) {
 
 inline std::size_t cell_index(double coordinate, double minimum, double maximum, double step,
                               std::size_t count) {
-    if (!(coordinate >= minimum && coordinate <= maximum))
+    const double tolerance = precision::coordinate_tolerance(minimum, maximum, step);
+    if (!std::isfinite(coordinate) || minimum - coordinate > tolerance || coordinate - maximum > tolerance)
         throw std::out_of_range("SGS: Точка поверхности находится за пределами сетки");
     std::size_t first = 0, last = count;
     while (last - first > 1) {
         const std::size_t middle = first + (last - first) / 2;
-        if (coordinate < std::fma(double(middle), step, minimum))
+        // На общей границе (с учётом округления) выбираем ячейку с большим индексом.
+        if (std::fma(double(middle), step, minimum) - coordinate > tolerance)
             last = middle;
         else
             first = middle;

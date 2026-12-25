@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -27,6 +28,28 @@ inline constexpr double range_factor = 2.995732273553991; // −ln(0.05)
 inline constexpr double matern32_range_factor = 4.743864518390578;
 
 } // namespace gaussian_surface::constants
+
+namespace gaussian_surface::precision {
+
+// Несколько единиц округления для коротких цепочек операций с double.
+inline constexpr double roundoff = 4. * std::numeric_limits<double>::epsilon();
+
+// Абсолютный допуск после вычитания базы зависит от масштаба исходных отметок.
+// Без базы сохраняем различия и у свойств с очень маленькими значениями.
+inline bool almost_equal(double a, double b, double absolute_tolerance = 0.) {
+    if (!std::isfinite(a) || !std::isfinite(b)) return false;
+    const double scale = (std::max)(std::abs(a), std::abs(b));
+    return std::abs(a - b) <= (std::max)(absolute_tolerance, roundoff * scale);
+}
+
+// При больших координатах допуск всё равно ограничен малой долей шага.
+inline double coordinate_tolerance(double first, double last, double step) {
+    constexpr double max_step_fraction = 1.e-7;
+    const double scale = (std::max)({std::abs(first), std::abs(last), step});
+    return (std::min)(step * max_step_fraction, roundoff * scale);
+}
+
+} // namespace gaussian_surface::precision
 
 namespace gaussian_surface::marginal {
 
@@ -258,16 +281,39 @@ public:
     double upper = std::numeric_limits<double>::infinity();
 
     template<class Options>
-    ScoreTransform(const Options& opt, std::vector<double> data) {
+    ScoreTransform(const Options& opt, std::vector<double> data)
+        : ScoreTransform(opt, data, {}) {}
+
+    // Возвращаем уточнённые остатки в исходном порядке для кригинга и привязки точек.
+    template<class Options>
+    ScoreTransform(const Options& opt, std::vector<double>& data, const std::vector<double>& errors) {
+        require(errors.empty() || errors.size() == data.size(), "Число допусков не совпадает с числом наблюдений");
         const bool empirical = opt.distribution == Distribution::empirical;
         const bool relative = (opt.minimum && opt.minimum_relative) || (opt.maximum && opt.maximum_relative);
-        Statistics stats{};
-        if (empirical || relative || opt.estimate_normal) stats = statistics(data);
+        // Сначала уточняем остатки по известным ограничениям. От них зависят и проценты, и ранги.
+        if (opt.minimum && !opt.minimum_relative) lower = finite_bound(*opt.minimum);
+        if (opt.maximum && !opt.maximum_relative) upper = finite_bound(*opt.maximum);
+        require(lower <= upper, "Нижняя граница распределения выше верхней");
+        if (!empirical && !opt.estimate_normal) {
+            mean_ = std::optional<double>(opt.mean).value_or(0.);
+            sd_ = opt.standard_deviation;
+            require(std::isfinite(sd_) && sd_ >= 0., "Неверно задано стандартное отклонение");
+        }
+        normalize_samples(data, errors);
 
-        set_bounds(opt, stats, empirical);
-        check_bounds(data);
-        if (empirical) prepare_ranks(data);
-        else prepare_normal(opt, stats, data);
+        if (empirical || relative || opt.estimate_normal) {
+            const auto stats = statistics(data);
+            if (opt.minimum && opt.minimum_relative) lower = relative_bound(*opt.minimum, true, stats);
+            else if (empirical && !opt.minimum) lower = stats.minimum;
+            if (opt.maximum && opt.maximum_relative) upper = relative_bound(*opt.maximum, false, stats);
+            else if (empirical && !opt.maximum) upper = stats.maximum;
+            if (!empirical && opt.estimate_normal) {
+                mean_ = stats.mean;
+                sd_ = stats.standard_deviation;
+            }
+        }
+        if (empirical) prepare_ranks(data, errors);
+        else if (sd_ > 0. && (opt.minimum || opt.maximum)) prepare_truncation();
     }
 
     std::optional<double> constant() const {
@@ -309,8 +355,8 @@ private:
         constexpr double boundary_margin = 1.;
         const double low_score = (std::min)(-min_boundary_magnitude, lower_z_ - boundary_margin);
         const double high_score = (std::max)(min_boundary_magnitude, upper_z_ + boundary_margin);
-        if (value == lower || z <= lower_z_) return low_score;
-        if (value == upper || z >= upper_z_) return high_score;
+        if (value <= lower || z <= lower_z_) return low_score;
+        if (value >= upper || z >= upper_z_) return high_score;
 
         // Выбираем меньшую вероятность, чтобы сохранить точность возле обеих границ.
         const double left = StandardNormal::probability(lower_z_, z);
@@ -336,46 +382,73 @@ private:
         return std::isinf(x) ? x : x + std::log1p(std::exp(y - x));
     }
 
-    // Относительная граница расширяет весь исходный диапазон на заданный процент.
-    static double bound(double value, bool percent, bool low, const Statistics& stats) {
-        if (percent) {
-            require(value >= 0., "Процент расширения диапазона не может быть отрицательным");
-            const double margin = (stats.maximum - stats.minimum) * (value / 100.);
-            value = low ? stats.minimum - margin : stats.maximum + margin;
-        }
+    static double finite_bound(double value) {
         require(std::isfinite(value), "Неверно задана граница распределения");
         return value;
     }
 
-    template<class Options>
-    void set_bounds(const Options& opt, const Statistics& stats, bool empirical) {
-        if (opt.minimum) lower = bound(*opt.minimum, opt.minimum_relative, true, stats);
-        else if (empirical) lower = stats.minimum;
-        if (opt.maximum) upper = bound(*opt.maximum, opt.maximum_relative, false, stats);
-        else if (empirical) upper = stats.maximum;
+    // Относительная граница расширяет весь исходный диапазон на заданный процент.
+    static double relative_bound(double percent, bool low, const Statistics& stats) {
+        require(percent >= 0., "Процент расширения диапазона не может быть отрицательным");
+        const double margin = (stats.maximum - stats.minimum) * (percent / 100.);
+        return finite_bound(low ? stats.minimum - margin : stats.maximum + margin);
     }
 
-    void check_bounds(const std::vector<double>& data) const {
-        require(lower <= upper, "Нижняя граница распределения выше верхней");
-        for (double z : data)
-            require(z >= lower && z <= upper, "Значение наблюдения выходит за границы распределения");
+    void normalize_samples(std::vector<double>& data, const std::vector<double>& errors) {
+        if (sd_ == 0.) {
+            const double bounded = std::clamp(mean_, lower, upper);
+            require(precision::almost_equal(mean_, bounded), "При нулевом разбросе среднее выходит за заданные границы");
+            mean_ = bounded;
+        }
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            double& value = data[i];
+            const double tolerance = errors.empty() ? 0. : errors[i];
+            if (sd_ == 0.) {
+                require(precision::almost_equal(value, mean_, tolerance),
+                        "При нулевом стандартном отклонении значения контрольных точек должны совпадать со средним");
+                value = mean_;
+                continue;
+            }
+            const bool near_lower = precision::almost_equal(value, lower, tolerance);
+            const bool near_upper = precision::almost_equal(value, upper, tolerance);
+            if (near_lower && (!near_upper || value - lower <= upper - value)) value = lower;
+            else if (near_upper) value = upper;
+            require(std::isfinite(value) && value >= lower && value <= upper,
+                    "Значение наблюдения выходит за границы распределения");
+        }
     }
 
     // Для одинаковых значений берём середину занятого ими интервала вероятностей.
-    void prepare_ranks(std::vector<double>& data) {
-        std::sort(data.begin(), data.end());
+    void prepare_ranks(std::vector<double>& data, const std::vector<double>& errors) {
+        std::vector<std::size_t> order(data.size());
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        // При полном совпадении первым идёт наблюдение с меньшим допуском.
+        std::sort(order.begin(), order.end(), [&](auto i, auto j) {
+            if (data[i] == data[j] && !errors.empty()) return errors[i] < errors[j];
+            return data[i] < data[j];
+        });
         for (std::size_t first = 0; first < data.size();) {
+            // Сравниваем с началом группы, чтобы цепочка близких значений не слила разные отметки.
+            const auto anchor = order[first];
             std::size_t end = first + 1;
-            while (end < data.size() && data[end] == data[first]) ++end;
-            values_.push_back(data[first]);
+            while (end < data.size()) {
+                const auto i = order[end];
+                const double tolerance = errors.empty() ? 0. : (std::max)(errors[anchor], errors[i]);
+                if (!precision::almost_equal(data[i], data[anchor], tolerance)) break;
+                data[i] = data[anchor];
+                ++end;
+            }
+            values_.push_back(data[anchor]);
             ranks_.push_back((static_cast<double>(first) + static_cast<double>(end)) / (2. * data.size()));
             first = end;
         }
     }
 
     double empirical_score(double value) const {
-        const auto it = std::lower_bound(values_.begin(), values_.end(), value);
-        require(it != values_.end() && *it == value, "Для эмпирического преобразования нужно значение из выборки");
+        auto it = std::lower_bound(values_.begin(), values_.end(), value);
+        if (it != values_.begin() && precision::almost_equal(*(it - 1), value)) --it;
+        require(it != values_.end() && precision::almost_equal(*it, value),
+                "Для эмпирического преобразования нужно значение из выборки");
         return StandardNormal::quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
     }
 
@@ -390,22 +463,6 @@ private:
         const double right = i < values_.size() ? values_[i] : upper;
         const double fraction = (p - start) / (end - start);
         return std::clamp((1. - fraction) * left + fraction * right, lower, upper);
-    }
-
-    template<class Options>
-    void prepare_normal(const Options& opt, const Statistics& stats, const std::vector<double>& data) {
-        mean_ = opt.estimate_normal ? stats.mean : std::optional<double>(opt.mean).value_or(0.);
-        sd_ = opt.estimate_normal ? stats.standard_deviation : opt.standard_deviation;
-        require(std::isfinite(sd_) && sd_ >= 0., "Неверно задано стандартное отклонение");
-        if (sd_ == 0.) check_constant(data);
-        else if (opt.minimum || opt.maximum) prepare_truncation();
-    }
-
-    void check_constant(const std::vector<double>& data) const {
-        require(mean_ >= lower && mean_ <= upper, "При нулевом разбросе среднее выходит за заданные границы");
-        for (double z : data)
-            require(z == mean_,
-                    "При нулевом стандартном отклонении значения контрольных точек должны совпадать со средним");
     }
 
     void prepare_truncation() {
