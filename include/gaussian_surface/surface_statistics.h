@@ -1,11 +1,9 @@
 #ifndef GAUSSIAN_SURFACE_DISTRIBUTION_H
 #define GAUSSIAN_SURFACE_DISTRIBUTION_H
 
-// Статистика и преобразование значений для SGS и GRFS. Требуются C++17 и Eigen 3.4.
+// Статистика и преобразование значений для SGS и GRFS. Достаточно стандартной библиотеки C++17.
 // Прежнее имя защиты от повторного включения сохраняет совместимость
 // с заголовками, в которых этот код был встроен.
-
-#include <unsupported/Eigen/SpecialFunctions>
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +11,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace gaussian_surface::marginal {
@@ -168,7 +167,70 @@ public:
 
 private:
     static double cdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.)); }
-    static double quantile(double p) { return Eigen::numext::ndtri(p); }
+
+    // Схема Горнера. Коэффициенты идут от старшей степени к свободному члену.
+    template<std::size_t N>
+    static double polynomial(double x, const double (&coefficients)[N]) {
+        double value = coefficients[0];
+        for (std::size_t i = 1; i < N; ++i)
+            value = value * x + coefficients[i];
+        return value;
+    }
+
+    // Квантиль стандартной нормали. Коэффициенты приближений Стивена Мошье
+    // (Cephes, ndtri, https://netlib.org/cephes/doubldoc.html#ndtri).
+    static double quantile(double p) {
+        if (p == 0.) return -std::numeric_limits<double>::infinity();
+        if (p == 1.) return std::numeric_limits<double>::infinity();
+
+        // Вблизи медианы используем нечётную функцию от смещения p − 1/2.
+        constexpr double cutoff = 0.1353352832366127;  // exp(−2)
+        if (p > cutoff && p <= 1. - cutoff) {
+            constexpr double numerator[] = {
+                -59.96335010141079, 98.00107541859997, -56.67628574690703,
+                13.931260938727968, -1.2391658386738125};
+            constexpr double denominator[] = {
+                1., 1.9544885833814176, 4.676279128988815, 86.36024213908905,
+                -225.46268785411937, 200.26021238006066, -82.03722561683334,
+                15.90562251262117, -1.1833162112133};
+            constexpr double sqrt_two_pi = 2.5066282746310005;
+            const double t = p - 0.5;
+            const double t2 = t * t;
+            const double ratio = polynomial(t2, numerator) / polynomial(t2, denominator);
+            return sqrt_two_pi * (t + t * (t2 * ratio));
+        }
+
+        // Для обоих хвостов считаем расстояние до центра по меньшей вероятности.
+        const double x = std::sqrt(-2. * std::log(p < 0.5 ? p : 1. - p));
+        const double z = 1. / x;
+        const double distance = x - std::log(x) / x - z * tail_correction(z);
+        return std::copysign(distance, p - 0.5);
+    }
+
+    static double tail_correction(double z) {
+        // Для 2 ≤ x < 8 и x ≥ 8 используются разные коэффициенты.
+        if (z > 0.125) {
+            constexpr double numerator[] = {
+                4.0554489230596245, 31.525109459989388, 57.16281922464213,
+                44.08050738932008, 14.684956192885803, 2.1866330685079025,
+                -0.1402560791713545, -0.03504246268278482, -0.0008574567851546854};
+            constexpr double denominator[] = {
+                1., 15.779988325646675, 45.39076351288792, 41.317203825467204,
+                15.04253856929075, 2.504649462083094, -0.14218292285478779,
+                -0.03808064076915783, -0.0009332594808954574};
+            return polynomial(z, numerator) / polynomial(z, denominator);
+        }
+
+        constexpr double numerator[] = {
+            3.2377489177694603, 6.915228890689842, 3.9388102529247444, 1.3330346081580755,
+            0.20148538954917908, 0.012371663481782003, 0.00030158155350823543,
+            2.6580697468673755e-6, 6.239745391849833e-9};
+        constexpr double denominator[] = {
+            1., 6.02427039364742, 3.6798356385616087, 1.3770209948908133,
+            0.21623699359449663, 0.013420400608854318, 0.00032801446468212774,
+            2.8924786474538068e-06, 6.790194080099813e-9};
+        return polynomial(z, numerator) / polynomial(z, denominator);
+    }
 
     static double probability(double lo, double hi) {
         return lo >= 0. ? cdf(-lo) - cdf(-hi) : cdf(hi) - cdf(lo);
