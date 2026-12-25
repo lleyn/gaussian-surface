@@ -97,7 +97,7 @@ void rotated_exponential_joint_law() {
         const double angle = 35. * std::acos(-1.) / 180.;
         const double major = (x*std::sin(angle) + y*std::cos(angle))/6.;
         const double minor = (x*std::cos(angle) - y*std::sin(angle))/2.;
-        return 1.6 * std::exp(-std::log(20.) * std::hypot(major, minor));
+        return 1.6 * std::pow(0.05, std::hypot(major, minor));
     };
     auto cov_a = [&](Node p) {
         double out = 0;
@@ -746,6 +746,18 @@ void check_invalid() {
                "linearly dependent hard data");
 }
 
+// Самородок входит в дисперсию узла, но не в связь разных узлов.
+void practical_range() {
+    const Grid grid{5, 3, 0., 0., 1., 1.};
+    for (auto kernel : {Kernel::exponential, Kernel::gaussian, Kernel::matern32, Kernel::spherical}) {
+        const Covariance covariance{1., {{kernel, 3., 4., 2., 90.}}};
+        const detail::Model model(grid, covariance);
+        const double expected = kernel == Kernel::spherical ? 0. : 0.05 * 3. / 4.;
+        near(model.correlation(4, 0), expected, 1.e-14, "Дальность по главной оси");
+        near(model.correlation(0, 2), expected, 1.e-14, "Дальность по малой оси");
+    }
+}
+
 void projected_coordinates_and_long_ranges() {
     const Grid projected{5,1,1.e16,0,3,1};
     const double node_x = std::fma(1., projected.dx, projected.x0);
@@ -767,8 +779,9 @@ void projected_coordinates_and_long_ranges() {
     const Simulator low(square, nested, {{0,0,1}}, {}, zero_mean());
     const Simulator high(square, nested, {{0,0,2}}, {}, zero_mean());
     const auto a = low.generate(51), b = high.generate(51);
-    const double v = 4.743864518390578 / 4.;
-    near(b[1] - a[1], 0.3/20. + 0.5*(1.+v)*std::exp(-v), 1.e-12,
+    constexpr double matern32_range_factor = 4.743864518390578;
+    const double v = matern32_range_factor / 4.;
+    near(b[1] - a[1], 0.3*0.05 + 0.5*(1.+v)*std::exp(-v), 1.e-12,
          "nested Gaussian and Matern kriging response");
 }
 
@@ -893,6 +906,7 @@ int main() {
         sparse_constraints();
         optimized_embedding_and_cache();
         check_invalid();
+        practical_range();
         projected_coordinates_and_long_ranges();
         std::cout << "Surface GRFS checks passed\n";
     } catch (const std::exception& error) {

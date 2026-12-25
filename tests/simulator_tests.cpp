@@ -160,7 +160,6 @@ double analyticCovariance(const Surface& surface,
     const double alongMinor = -std::sin(angle) * dx + std::cos(angle) * dy;
     const double r = std::hypot(alongMajor / parameters.range,
                                 alongMinor / (parameters.range * parameters.anisotropyRatio));
-    constexpr double logTwenty = 2.995732273553991;
     double correlation = 0.0;
     switch (parameters.variogram) {
     case VariogramType::Matern32: {
@@ -169,10 +168,10 @@ double analyticCovariance(const Surface& surface,
         break;
     }
     case VariogramType::Exponential:
-        correlation = std::exp(-logTwenty * r);
+        correlation = std::pow(0.05, r);
         break;
     case VariogramType::Gaussian:
-        correlation = std::exp(-logTwenty * r * r);
+        correlation = std::pow(0.05, r * r);
         break;
     case VariogramType::Spherical:
         correlation = r < 1.0 ? 1.0 - 1.5 * r + 0.5 * r * r * r : 0.0;

@@ -14,6 +14,20 @@
 #include <utility>
 #include <vector>
 
+namespace gaussian_surface::constants {
+
+inline constexpr double pi = 3.141592653589793;
+inline constexpr double radians_per_degree = pi / 180.;
+inline constexpr double inverse_sqrt_two = 0.7071067811865476; // 1 / √2
+
+// На практической дальности (r = 1) остаётся 5 % структурной корреляции.
+// Для экспоненциальной и гауссовской моделей exp(−a) = 0.05.
+inline constexpr double range_factor = 2.995732273553991; // −ln(0.05)
+// Для модели Матерна 3/2 коэффициент a решает (1 + a) exp(−a) = 0.05.
+inline constexpr double matern32_range_factor = 4.743864518390578;
+
+} // namespace gaussian_surface::constants
+
 namespace gaussian_surface::marginal {
 
 // ────────────────────────────────────────────────────────────────────────
@@ -184,8 +198,8 @@ private:
         if (p == 1.) return std::numeric_limits<double>::infinity();
 
         // Вблизи медианы используем нечётную функцию от смещения p − 1/2.
-        constexpr double cutoff = 0.1353352832366127;  // exp(−2)
-        if (p > cutoff && p <= 1. - cutoff) {
+        constexpr double central_probability_cutoff = 0.1353352832366127;  // exp(−2)
+        if (p > central_probability_cutoff && p <= 1. - central_probability_cutoff) {
             constexpr double numerator[] = {
                 -59.96335010141079, 98.00107541859997, -56.67628574690703,
                 13.931260938727968, -1.2391658386738125};
@@ -209,7 +223,7 @@ private:
 
     static double tail_correction(double z) {
         // Для 2 ≤ x < 8 и x ≥ 8 используются разные коэффициенты.
-        if (z > 0.125) {
+        if (z > 1. / 8.) {
             constexpr double numerator[] = {
                 4.0554489230596245, 31.525109459989388, 57.16281922464213,
                 44.08050738932008, 14.684956192885803, 2.1866330685079025,
@@ -242,7 +256,8 @@ private:
         if (z >= -35.) return std::log(cdf(z));
         const double t = 1. / (z * z);
         const double correction = t * (-1. + t * (3. + t * (-15. + t * (105. - 945. * t))));
-        return -.5 * z * z - std::log(-z) - 0.9189385332046727 + std::log1p(correction);
+        constexpr double log_sqrt_two_pi = 0.9189385332046727; // ln(√(2π))
+        return -.5 * z * z - std::log(-z) - log_sqrt_two_pi + std::log1p(correction);
     }
 
     static double log_probability(double lo, double hi) {

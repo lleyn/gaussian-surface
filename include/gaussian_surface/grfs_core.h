@@ -123,6 +123,7 @@ inline std::size_t cache_size_bytes(const Grid& g, std::size_t points, const Opt
 
 namespace detail {
 
+namespace constants = gaussian_surface::constants;
 using gaussian_surface::marginal::ScoreTransform;
 using gaussian_surface::marginal::require;
 using Values = std::vector<double>;
@@ -180,7 +181,7 @@ class Anisotropy {
 
 public:
     explicit Anisotropy(const Structure& s) : ranges_(s.major_range, s.minor_range) {
-        const double angle = std::remainder(s.azimuth_deg, 360.) * 0.01745329251994329577;
+        const double angle = std::remainder(s.azimuth_deg, 360.) * constants::radians_per_degree;
         const double sine = std::sin(angle), cosine = std::cos(angle);
         axes_ << sine, cosine, cosine, -sine;
     }
@@ -255,17 +256,16 @@ public:
 
 private:
     static double kernel_value(Kernel kernel, double r2) {
-        constexpr double log20 = 2.9957322735539909934;
         switch (kernel) {
             case Kernel::spherical: {
                 if (r2 >= 1.) return 0.;
                 const double r = std::sqrt(r2);
                 return (1. - r) * (1. - r) * (1. + 0.5 * r);
             }
-            case Kernel::exponential: return std::exp(-log20 * std::sqrt(r2));
-            case Kernel::gaussian: return std::exp(-log20 * r2);
+            case Kernel::exponential: return std::exp(-constants::range_factor * std::sqrt(r2));
+            case Kernel::gaussian: return std::exp(-constants::range_factor * r2);
             case Kernel::matern32: {
-                const double v = 4.743864518390578 * std::sqrt(r2);
+                const double v = constants::matern32_range_factor * std::sqrt(r2);
                 return std::isfinite(v) ? (1. + v) * std::exp(-v) : 0.;
             }
         }
@@ -591,7 +591,6 @@ private:
         std::mt19937_64 rng(seed);
         std::normal_distribution<double> normal;
         freq.resize(amplitudes_.size());
-        constexpr double inv_sqrt2 = 0.70710678118654752440084436210485;
         for (std::size_t y = 0; y <= my_ / 2; ++y) {
             const auto mirror_y = y ? my_ - y : 0;
             const auto width = y == mirror_y ? columns() : mx_;
@@ -603,7 +602,9 @@ private:
                     freq[i] = a;
                 } else {
                     const double b = normal(rng) * amplitudes_[i];
-                    freq[i] = Complex(a * inv_sqrt2, (mirrored ? -b : b) * inv_sqrt2);
+                    // Делим дисперсию поровну между действительной и мнимой частями.
+                    freq[i] = Complex(a * constants::inverse_sqrt_two,
+                                      (mirrored ? -b : b) * constants::inverse_sqrt_two);
                     if (self_conjugate_x(x))
                         freq[mirror_y * columns() + x] = std::conj(freq[i]);
                 }

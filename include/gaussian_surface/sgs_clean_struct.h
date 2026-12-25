@@ -50,6 +50,7 @@ struct Vec3 {
 
 namespace detail {
 
+namespace constants = gaussian_surface::constants;
 using gaussian_surface::marginal::require;
 
 inline bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
@@ -244,7 +245,7 @@ public:
 
 private:
     static double radians(double degrees) {
-        return std::remainder(degrees, 360.0) * 0.01745329251994329577;
+        return std::remainder(degrees, 360.0) * constants::radians_per_degree;
     }
 
     // Азимут отсчитывается от оси Y к X. Затем учитываем наклон и поворот вокруг главной оси.
@@ -311,9 +312,8 @@ private:
     }
 
     static double kernel_value(Kernel kernel, double r2) {
-        constexpr double log20 = 2.9957322735539909934;
-        if (kernel == Kernel::gaussian) return std::exp(-log20 * r2);
-        if (kernel == Kernel::exponential) return std::exp(-log20 * std::sqrt(r2));
+        if (kernel == Kernel::gaussian) return std::exp(-constants::range_factor * r2);
+        if (kernel == Kernel::exponential) return std::exp(-constants::range_factor * std::sqrt(r2));
 
         // У сферической модели за границей эллипсоида связь исчезает.
         if (r2 >= 1.) return 0.;
@@ -429,7 +429,7 @@ private:
         double lo = -40, hi = 0;
         for (unsigned i = 0; i < 64; ++i) {
             const double mid = (lo + hi) * 0.5;
-            if (0.5 * std::erfc(-mid * 0.70710678118654752440) < p)
+            if (0.5 * std::erfc(-mid * gaussian_surface::constants::inverse_sqrt_two) < p)
                 lo = mid;
             else
                 hi = mid;

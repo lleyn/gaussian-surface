@@ -263,9 +263,9 @@ private:
 };
 
 inline constexpr double pi = 3.14159265358979323846;
-inline constexpr double logTwenty = 2.99573227355399099344;
-// Positive root of (1 + a) * exp(-a) = 0.05.
-inline constexpr double matern95 = 4.743864518390578;
+// При r = 1 у каждой из этих моделей остаётся 5 % структурной корреляции.
+inline constexpr double rangeFactor = 2.995732273553991; // −ln(0.05)
+inline constexpr double matern32RangeFactor = 4.743864518390578; // (1 + a) exp(−a) = 0.05
 inline constexpr double spectralTolerance = 1e-12;
 
 inline void validateCovariance(const CovarianceParameters& p) {
@@ -317,13 +317,13 @@ inline double structuredCorrelation(double r, VariogramType type) {
     }
     switch (type) {
     case VariogramType::Matern32: {
-        const double t = matern95 * r;
+        const double t = matern32RangeFactor * r;
         return std::isfinite(t) ? (1.0 + t) * std::exp(-t) : 0.0;
     }
     case VariogramType::Exponential:
-        return std::exp(-logTwenty * r);
+        return std::exp(-rangeFactor * r);
     case VariogramType::Gaussian:
-        return std::exp(-logTwenty * r * r);
+        return std::exp(-rangeFactor * r * r);
     case VariogramType::Spherical:
         // Equivalent to 1 - 1.5*r + 0.5*r^3, stable near the cutoff.
         return r < 1.0 ? (1.0 - r) * (1.0 - r) * (1.0 + 0.5 * r) : 0.0;
