@@ -105,13 +105,152 @@ inline double correlation(const std::vector<double>& x, const std::vector<double
 }
 
 // ────────────────────────────────────────────────────────────────────────
-// 3. Перевод значений в стандартную нормальную шкалу и обратно
+// 3. Стандартное нормальное распределение (среднее 0, разброс 1)
+// ────────────────────────────────────────────────────────────────────────
+
+class StandardNormal {
+public:
+    // Вероятность того, что случайное значение не превысит z.
+    static double cdf(double z) {
+        return 0.5 * std::erfc(-z / std::sqrt(2.));
+    }
+
+    // Квантиль — значение z для заданной вероятности p.
+    // Приближения и коэффициенты Стивена Мошье (Cephes, ndtri).
+    // https://netlib.org/cephes/doubldoc.html#ndtri
+    static double quantile(double p) {
+        if (p == 0.) return -std::numeric_limits<double>::infinity();
+        if (p == 1.) return std::numeric_limits<double>::infinity();
+
+        constexpr double central_probability_cutoff = 0.1353352832366127; // exp(−2)
+        if (p > central_probability_cutoff && p <= 1. - central_probability_cutoff)
+            return central_quantile(p);
+
+        // Оба хвоста симметричны. Расстояние до центра зависит от меньшей вероятности.
+        const double x = std::sqrt(-2. * std::log(p < 0.5 ? p : 1. - p));
+        const double z = 1. / x;
+        const double distance = x - std::log(x) / x - z * tail_correction(z);
+        return std::copysign(distance, p - 0.5);
+    }
+
+    static double logCdf(double z) {
+        // Справа от центра вероятность может округлиться до единицы.
+        if (z > 0.) return std::log1p(-cdf(-z));
+
+        // В дальнем левом хвосте переходим к ряду до того, как cdf округлится до нуля.
+        constexpr double series_cutoff = -35.;
+        if (z >= series_cutoff) return std::log(cdf(z));
+
+        // Коэффициенты ряда по 1/z² — произведения нечётных чисел с чередованием знака.
+        constexpr double tail_coefficients[] = {-945., 105., -15., 3., -1.};
+        constexpr double log_sqrt_two_pi = 0.9189385332046727; // ln(√(2π))
+        const double t = 1. / (z * z);
+        const double correction = t * polynomial(t, tail_coefficients);
+        return -.5 * z * z - std::log(-z) - log_sqrt_two_pi + std::log1p(correction);
+    }
+
+    // Обратная функция для logCdf. На входе ln(p), на выходе обычный квантиль.
+    static double logQuantile(double log_p) {
+        // Для p около единицы сохраняем малую разность 1 − p.
+        const double log_half = std::log(0.5);
+        if (log_p > log_half) return -quantile(-std::expm1(log_p));
+
+        // Ниже порога exp(log_p) может потерять точность или округлиться до нуля.
+        constexpr double direct_exp_cutoff = -680.;
+        if (log_p > direct_exp_cutoff) return quantile(std::exp(log_p));
+
+        // Если удвоение переполнит double, поправка уже меньше точности самого z.
+        if (log_p < -(std::numeric_limits<double>::max)() / 2.)
+            return -std::sqrt(-log_p) * std::sqrt(2.);
+
+        // Уточняем оценку методом Ньютона. В хвосте производная ln(Φ(z)) близка к −z − 1/z.
+        constexpr int newton_steps = 4;
+        double z = -std::sqrt(-2. * log_p);
+        for (int i = 0; i < newton_steps; ++i)
+            z -= (logCdf(z) - log_p) / (-z - 1. / z);
+        return z;
+    }
+
+    // Для положительных границ используем симметрию, чтобы не вычитать два числа около 1.
+    static double probability(double lo, double hi) {
+        return lo >= 0. ? cdf(-lo) - cdf(-hi) : cdf(hi) - cdf(lo);
+    }
+
+    static double logProbability(double lo, double hi) {
+        if (lo == hi) return -std::numeric_limits<double>::infinity();
+        const bool reflect = lo >= 0.;
+        const double high = logCdf(reflect ? -lo : hi);
+        const double low = logCdf(reflect ? -hi : lo);
+        return high + std::log(-std::expm1(low - high));
+    }
+
+private:
+    // Схема Горнера. Коэффициенты идут от старшей степени к свободному члену.
+    template<std::size_t N>
+    static double polynomial(double x, const double (&coefficients)[N]) {
+        double value = coefficients[0];
+        for (std::size_t i = 1; i < N; ++i)
+            value = value * x + coefficients[i];
+        return value;
+    }
+
+    // В центре распределения считаем поправку к линейной функции от p − 1/2.
+    static double central_quantile(double p) {
+        constexpr double central_numerator[] = {
+            -59.96335010141079, 98.00107541859997, -56.67628574690703,
+            13.931260938727968, -1.2391658386738125};
+        constexpr double central_denominator[] = {
+            1., 1.9544885833814176, 4.676279128988815, 86.36024213908905,
+            -225.46268785411937, 200.26021238006066, -82.03722561683334,
+            15.90562251262117, -1.1833162112133};
+        constexpr double sqrt_two_pi = 2.5066282746310005; // √(2π)
+        const double t = p - 0.5;
+        const double t2 = t * t;
+        const double ratio = polynomial(t2, central_numerator) / polynomial(t2, central_denominator);
+        return sqrt_two_pi * (t + t * (t2 * ratio));
+    }
+
+    static double tail_correction(double z) {
+        // Здесь z = 1/x. Первый набор коэффициентов работает при 2 ≤ x < 8.
+        constexpr double far_tail_cutoff = 1. / 8.;
+        if (z > far_tail_cutoff) {
+            constexpr double tail_numerator[] = {
+                4.0554489230596245, 31.525109459989388, 57.16281922464213,
+                44.08050738932008, 14.684956192885803, 2.1866330685079025,
+                -0.1402560791713545, -0.03504246268278482, -0.0008574567851546854};
+            constexpr double tail_denominator[] = {
+                1., 15.779988325646675, 45.39076351288792, 41.317203825467204,
+                15.04253856929075, 2.504649462083094, -0.14218292285478779,
+                -0.03808064076915783, -0.0009332594808954574};
+            return polynomial(z, tail_numerator) / polynomial(z, tail_denominator);
+        }
+
+        // Дальний хвост, x ≥ 8.
+        constexpr double far_tail_numerator[] = {
+            3.2377489177694603, 6.915228890689842, 3.9388102529247444, 1.3330346081580755,
+            0.20148538954917908, 0.012371663481782003, 0.00030158155350823543,
+            2.6580697468673755e-6, 6.239745391849833e-9};
+        constexpr double far_tail_denominator[] = {
+            1., 6.02427039364742, 3.6798356385616087, 1.3770209948908133,
+            0.21623699359449663, 0.013420400608854318, 0.00032801446468212774,
+            2.8924786474538068e-06, 6.790194080099813e-9};
+        return polynomial(z, far_tail_numerator) / polynomial(z, far_tail_denominator);
+    }
+};
+
+// ────────────────────────────────────────────────────────────────────────
+// 4. Перевод значений в стандартную нормальную шкалу и обратно
 // ────────────────────────────────────────────────────────────────────────
 
 class ScoreTransform {
+    // Для меньших вероятностей считаем отношения и суммы через логарифмы.
+    static constexpr double direct_probability_cutoff = 1.e-290;
+
     std::vector<double> values_, ranks_;
     double mean_ = 0., sd_ = 1.;
-    double a_ = 0., b_ = 0., left_ = 0., right_ = 0., mass_ = 1., log_mass_ = 0.;
+    double lower_z_ = 0., upper_z_ = 0.;        // Границы в стандартной шкале.
+    double lower_tail_ = 0., upper_tail_ = 0.;  // Вероятности за границами.
+    double mass_ = 1., log_mass_ = 0.;          // Вероятность внутри границ и её логарифм.
     bool truncated_ = false;
 
 public:
@@ -141,29 +280,7 @@ public:
         if (!values_.empty()) return empirical_score(value);
         if (sd_ == 0.) return 0.;
         const double z = (value - mean_) / sd_;
-        if (!truncated_) return z;
-
-        // Ограничиваем баллы со стороны конечных границ. Это сохраняет порядок
-        // значений, даже когда наблюдение и граница неразличимы по вероятности.
-        const double low_score = (std::min)(-8., a_ - 1.);
-        const double high_score = (std::max)(8., b_ + 1.);
-        if (value == lower || z <= a_) return low_score;
-        if (value == upper || z >= b_) return high_score;
-
-        // Берём меньшую из двух вероятностей, не вычитая близкие к единице числа.
-        const double left = probability(a_, z), right = probability(z, b_);
-        double result;
-        if ((std::min)(left, right) > 1.e-290) {
-            const double q = quantile((std::min)(left, right) / mass_);
-            result = left < right ? q : -q;
-        } else {
-            const double l = log_probability(a_, z), r = log_probability(z, b_);
-            if (l == -std::numeric_limits<double>::infinity()) return low_score;
-            if (r == -std::numeric_limits<double>::infinity()) return high_score;
-            const double q = log_quantile((std::min)(l, r) - log_mass_);
-            result = l < r ? q : -q;
-        }
-        return std::clamp(result, low_score, high_score);
+        return truncated_ ? truncated_score(value, z) : z;
     }
 
     double inverse(double score) const {
@@ -171,112 +288,52 @@ public:
         if (!truncated_) return mean_ + sd_ * score;
 
         // У правой границы работаем с вероятностью превышения, у левой — с обычной.
-        const bool right = a_ >= 0. || (b_ > 0. && score > 0.);
+        const bool right = lower_z_ >= 0. || (upper_z_ > 0. && score > 0.);
         const double u = right ? -score : score;
-        const double p = (right ? right_ : left_) + mass_ * cdf(u);
-        const double q = p > 1.e-290 ? quantile(p)
-            : log_quantile(log_sum(log_cdf(right ? -b_ : a_), log_mass_ + log_cdf(u)));
+        const double p = (right ? upper_tail_ : lower_tail_) + mass_ * StandardNormal::cdf(u);
+        double q;
+        if (p > direct_probability_cutoff) {
+            q = StandardNormal::quantile(p);
+        } else {
+            const double log_tail = StandardNormal::logCdf(right ? -upper_z_ : lower_z_);
+            const double log_offset = log_mass_ + StandardNormal::logCdf(u);
+            q = StandardNormal::logQuantile(log_sum(log_tail, log_offset));
+        }
         return std::clamp(mean_ + sd_ * (right ? -q : q), lower, upper);
     }
 
 private:
-    static double cdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.)); }
+    double truncated_score(double value, double z) const {
+        // Конечной границе даём конечный балл с запасом. Свободный хвост не ограничиваем.
+        constexpr double min_boundary_magnitude = 8.;
+        constexpr double boundary_margin = 1.;
+        const double low_score = (std::min)(-min_boundary_magnitude, lower_z_ - boundary_margin);
+        const double high_score = (std::max)(min_boundary_magnitude, upper_z_ + boundary_margin);
+        if (value == lower || z <= lower_z_) return low_score;
+        if (value == upper || z >= upper_z_) return high_score;
 
-    // Схема Горнера. Коэффициенты идут от старшей степени к свободному члену.
-    template<std::size_t N>
-    static double polynomial(double x, const double (&coefficients)[N]) {
-        double value = coefficients[0];
-        for (std::size_t i = 1; i < N; ++i)
-            value = value * x + coefficients[i];
-        return value;
-    }
-
-    // Квантиль стандартной нормали. Коэффициенты приближений Стивена Мошье
-    // (Cephes, ndtri, https://netlib.org/cephes/doubldoc.html#ndtri).
-    static double quantile(double p) {
-        if (p == 0.) return -std::numeric_limits<double>::infinity();
-        if (p == 1.) return std::numeric_limits<double>::infinity();
-
-        // Вблизи медианы используем нечётную функцию от смещения p − 1/2.
-        constexpr double central_probability_cutoff = 0.1353352832366127;  // exp(−2)
-        if (p > central_probability_cutoff && p <= 1. - central_probability_cutoff) {
-            constexpr double numerator[] = {
-                -59.96335010141079, 98.00107541859997, -56.67628574690703,
-                13.931260938727968, -1.2391658386738125};
-            constexpr double denominator[] = {
-                1., 1.9544885833814176, 4.676279128988815, 86.36024213908905,
-                -225.46268785411937, 200.26021238006066, -82.03722561683334,
-                15.90562251262117, -1.1833162112133};
-            constexpr double sqrt_two_pi = 2.5066282746310005;
-            const double t = p - 0.5;
-            const double t2 = t * t;
-            const double ratio = polynomial(t2, numerator) / polynomial(t2, denominator);
-            return sqrt_two_pi * (t + t * (t2 * ratio));
+        // Выбираем меньшую вероятность, чтобы сохранить точность возле обеих границ.
+        const double left = StandardNormal::probability(lower_z_, z);
+        const double right = StandardNormal::probability(z, upper_z_);
+        double result;
+        if ((std::min)(left, right) > direct_probability_cutoff) {
+            const double q = StandardNormal::quantile((std::min)(left, right) / mass_);
+            result = left < right ? q : -q;
+        } else {
+            const double log_left = StandardNormal::logProbability(lower_z_, z);
+            const double log_right = StandardNormal::logProbability(z, upper_z_);
+            if (log_left == -std::numeric_limits<double>::infinity()) return low_score;
+            if (log_right == -std::numeric_limits<double>::infinity()) return high_score;
+            const double q = StandardNormal::logQuantile((std::min)(log_left, log_right) - log_mass_);
+            result = log_left < log_right ? q : -q;
         }
-
-        // Для обоих хвостов считаем расстояние до центра по меньшей вероятности.
-        const double x = std::sqrt(-2. * std::log(p < 0.5 ? p : 1. - p));
-        const double z = 1. / x;
-        const double distance = x - std::log(x) / x - z * tail_correction(z);
-        return std::copysign(distance, p - 0.5);
+        return std::clamp(result, low_score, high_score);
     }
 
-    static double tail_correction(double z) {
-        // Для 2 ≤ x < 8 и x ≥ 8 используются разные коэффициенты.
-        if (z > 1. / 8.) {
-            constexpr double numerator[] = {
-                4.0554489230596245, 31.525109459989388, 57.16281922464213,
-                44.08050738932008, 14.684956192885803, 2.1866330685079025,
-                -0.1402560791713545, -0.03504246268278482, -0.0008574567851546854};
-            constexpr double denominator[] = {
-                1., 15.779988325646675, 45.39076351288792, 41.317203825467204,
-                15.04253856929075, 2.504649462083094, -0.14218292285478779,
-                -0.03808064076915783, -0.0009332594808954574};
-            return polynomial(z, numerator) / polynomial(z, denominator);
-        }
-
-        constexpr double numerator[] = {
-            3.2377489177694603, 6.915228890689842, 3.9388102529247444, 1.3330346081580755,
-            0.20148538954917908, 0.012371663481782003, 0.00030158155350823543,
-            2.6580697468673755e-6, 6.239745391849833e-9};
-        constexpr double denominator[] = {
-            1., 6.02427039364742, 3.6798356385616087, 1.3770209948908133,
-            0.21623699359449663, 0.013420400608854318, 0.00032801446468212774,
-            2.8924786474538068e-06, 6.790194080099813e-9};
-        return polynomial(z, numerator) / polynomial(z, denominator);
-    }
-
-    static double probability(double lo, double hi) {
-        return lo >= 0. ? cdf(-lo) - cdf(-hi) : cdf(hi) - cdf(lo);
-    }
-
-    // За пределами double храним логарифм вероятности. Для z < -35 используем
-    // асимптотическое разложение интеграла нормальной плотности.
-    static double log_cdf(double z) {
-        if (z >= -35.) return std::log(cdf(z));
-        const double t = 1. / (z * z);
-        const double correction = t * (-1. + t * (3. + t * (-15. + t * (105. - 945. * t))));
-        constexpr double log_sqrt_two_pi = 0.9189385332046727; // ln(√(2π))
-        return -.5 * z * z - std::log(-z) - log_sqrt_two_pi + std::log1p(correction);
-    }
-
-    static double log_probability(double lo, double hi) {
-        if (lo >= 0.) return log_probability(-hi, -lo);
-        const double high = log_cdf(hi);
-        return high + std::log(-std::expm1(log_cdf(lo) - high));
-    }
-
+    // ln(exp(x) + exp(y)) без потери обеих малых вероятностей.
     static double log_sum(double x, double y) {
         if (x < y) std::swap(x, y);
         return std::isinf(x) ? x : x + std::log1p(std::exp(y - x));
-    }
-
-    static double log_quantile(double log_p) {
-        if (log_p > -680.) return quantile(std::exp(log_p));
-        double z = -std::sqrt(-2. * log_p);
-        for (int i = 0; i < 4; ++i)
-            z -= (log_cdf(z) - log_p) / (-z - 1. / z);
-        return z;
     }
 
     // Относительная граница расширяет весь исходный диапазон на заданный процент.
@@ -319,12 +376,12 @@ private:
     double empirical_score(double value) const {
         const auto it = std::lower_bound(values_.begin(), values_.end(), value);
         require(it != values_.end() && *it == value, "Для эмпирического преобразования нужно значение из выборки");
-        return quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
+        return StandardNormal::quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
     }
 
     double empirical_value(double score) const {
         if (values_.size() == 1) return values_.front();
-        const double p = cdf(score);
+        const double p = StandardNormal::cdf(score);
         const auto it = std::lower_bound(ranks_.begin(), ranks_.end(), p);
         const auto i = static_cast<std::size_t>(it - ranks_.begin());
         const double start = i ? ranks_[i - 1] : 0.;
@@ -354,12 +411,13 @@ private:
     void prepare_truncation() {
         truncated_ = true;
         require(lower < upper, "Для усечённого нормального распределения нижняя граница должна быть меньше верхней");
-        a_ = (lower - mean_) / sd_;
-        b_ = (upper - mean_) / sd_;
-        left_ = cdf(a_);
-        right_ = cdf(-b_);
-        mass_ = probability(a_, b_);
-        log_mass_ = mass_ > 1.e-290 ? std::log(mass_) : log_probability(a_, b_);
+        lower_z_ = (lower - mean_) / sd_;
+        upper_z_ = (upper - mean_) / sd_;
+        lower_tail_ = StandardNormal::cdf(lower_z_);
+        upper_tail_ = StandardNormal::cdf(-upper_z_);
+        mass_ = StandardNormal::probability(lower_z_, upper_z_);
+        log_mass_ = mass_ > direct_probability_cutoff
+            ? std::log(mass_) : StandardNormal::logProbability(lower_z_, upper_z_);
         require(std::isfinite(log_mass_),
                 "Не хватает точности для расчёта вероятности в заданном интервале нормального распределения");
     }
