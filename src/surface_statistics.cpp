@@ -1,6 +1,7 @@
 #include <gaussian_surface/surface_statistics.h>
 
 #include <numeric>
+#include <string>
 #include <utility>
 
 namespace gaussian_surface::marginal {
