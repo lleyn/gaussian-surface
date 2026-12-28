@@ -96,15 +96,27 @@ private:
         const double resolution = magnitude - std::nextafter(magnitude, 0.0);
         detail::require(last > first && step >= resolution && double(count - 1) < detail::precision::half_step_limit,
                         "SGS: При таких координатах шаг сетки слишком мал, чтобы различить соседние узлы");
+        // Если шаг равен одному ULP, при переходе к более крупному разряду
+        // округление к чётному может склеить каждую вторую пару узлов.
+        if (step == resolution && count >= 3) {
+            const double previous = std::fma(double(count - 2), step, first);
+            const double before = std::fma(double(count - 3), step, first);
+            detail::require(before < previous && previous < last,
+                            "SGS: При округлении совпадают координаты соседних узлов");
+        }
     }
 
     // На середине между узлами выбираем узел с большим индексом.
     static std::size_t cell(double x, double first, double step, std::size_t count) {
         const double coordinate = (x - first) / step;
         double i = std::floor(coordinate);
-        const double middle = std::fma(i + 0.5, step, first);
-        const double tolerance = detail::precision::coordinate_tolerance(first, middle, step);
-        if (coordinate - i >= 0.5 || std::abs(x - middle) <= tolerance) ++i;
+        // Середина шага может округлиться к самому узлу. Точное совпадение
+        // с центром ячейки имеет приоритет над допуском на её границе.
+        if (x != std::fma(i, step, first)) {
+            const double middle = std::fma(i + 0.5, step, first);
+            const double tolerance = detail::precision::coordinate_tolerance(first, middle, step);
+            if (coordinate - i >= 0.5 || std::abs(x - middle) <= tolerance) ++i;
+        }
         if (!(i >= 0 && i < double(count)))
             throw std::out_of_range("SGS: Точка находится за пределами сетки");
         return static_cast<std::size_t>(i);
@@ -118,9 +130,9 @@ private:
 // 2. Эллипсоиды ковариации и поиска задаются независимо.
 struct Ellipsoid {
     Vec3 ranges{1, 1, 1};
-    double azimuth_deg = 0;
-    double dip_deg = 0;
-    double roll_deg = 0;
+    double azimuth_deg = 0; // От севера (+Y) к востоку (+X), в градусах.
+    double dip_deg = 0;     // Положительный наклон первой оси вниз, в градусах.
+    double roll_deg = 0;    // Поворот вокруг первой оси по правилу правой руки, в градусах.
 };
 
 enum class Kernel {
@@ -176,34 +188,34 @@ struct Options {
 
 // Номер ячейки в плоском массиве и точное значение в ней.
 struct CellData {
-    std::size_t cell;
-    double value;
+    std::size_t cell = 0;
+    double value = 0.;
 };
 
 // Сетка поверхности по координатам первого узла и шагам.
 struct SurfaceGrid {
-    std::size_t nx;
-    std::size_t ny;
-    double x0;
-    double y0;
-    double dx;
-    double dy;
+    std::size_t nx = 0;
+    std::size_t ny = 0;
+    double x0 = 0.;
+    double y0 = 0.;
+    double dx = 1.;
+    double dy = 1.;
 };
 
 // Сетка по внешним границам ячеек. Узлы моделирования находятся в их центрах.
 struct SurfaceCellGrid {
-    std::size_t nx;
-    std::size_t ny;
-    double minx;
-    double maxx;
-    double miny;
-    double maxy;
+    std::size_t nx = 0;
+    std::size_t ny = 0;
+    double minx = 0.;
+    double maxx = 0.;
+    double miny = 0.;
+    double maxy = 0.;
 };
 
 struct SurfacePoint {
-    double x;
-    double y;
-    double value;
+    double x = 0.;
+    double y = 0.;
+    double value = 0.;
     double weight = 1;  // Вес при усреднении в ячейке.
 };
 
@@ -543,11 +555,6 @@ private:
     }
 
     void prepare_offsets() {
-        if (!regions_.empty()) {
-            const int first = regions_.front();
-            if (first < 0 || !std::all_of(regions_.begin(), regions_.end(), [first](int id) { return id == first; }))
-                return;
-        }
         const Vector step = to_eigen(grid_.spacing);
         const Vector last = last_indices(grid_).cast<double>();
         if (slack_ > max_offset_slack) return;
@@ -555,6 +562,17 @@ private:
         const Vector bounds = (frame_.bounds() * (1 + slack_)).cwiseQuotient(step);
         const Vector radius = bounds.array().ceil().matrix().cwiseMin(last);
         if ((2 * radius.array() + 1).prod() > max_offset_box_size) return;
+
+        // В одной области можно использовать таблицу даже с маской.
+        // Неактивные узлы остаются NaN и отсеиваются в scan_offsets.
+        int active_region = -1;
+        for (const int id : regions_) {
+            if (id < 0) continue;
+            if (active_region >= 0 && id != active_region) return;
+            active_region = id;
+        }
+        if (!regions_.empty() && active_region < 0) return;
+
         const Eigen::Vector3i r = radius.cast<int>();
         for (int z = -r.z(); z <= r.z(); ++z)
             for (int y = -r.y(); y <= r.y(); ++y)
@@ -755,9 +773,16 @@ private:
 // 7. Уточнение по дополнительной карте, если оно включено.
 class Colocated {
     Statistics secondary_;
+    double reference_;
+    int exponent_;
     double rho_;
     double mean_;
     double scale_;
+
+    // В этой шкале даже разность двух предельных double не переполняется.
+    double offset(double value) const {
+        return std::ldexp(value, -exponent_) - reference_;
+    }
 
 public:
     Colocated(const Options& options, GaussianMoments prior, const std::vector<double>& secondary,
@@ -780,6 +805,13 @@ public:
                 secondary_pairs.push_back(secondary[i]);
             }
         }
+        // Среднее двух соседних double может лежать строго между ними.
+        // Храним среднее отклонение от опоры, не прибавляя её обратно.
+        require(!active.empty(), "SGS: В дополнительной сетке нет активных значений");
+        const auto bounds = std::minmax_element(active.begin(), active.end());
+        std::frexp((std::max)(std::abs(*bounds.first), std::abs(*bounds.second)), &exponent_);
+        reference_ = std::ldexp(std::clamp(0., *bounds.first, *bounds.second), -exponent_);
+        for (double& value : active) value = offset(value);
         secondary_ = gaussian_surface::marginal::statistics(active);
         require(secondary_.standard_deviation > 0, "SGS: Все значения дополнительной сетки одинаковы");
         if (options.estimate_correlation)
@@ -790,7 +822,7 @@ public:
 
     GaussianMoments condition(GaussianMoments prior, double secondary) const {
         if (rho_ == 0.) return prior;
-        const double y = (secondary - secondary_.mean) / secondary_.standard_deviation;
+        const double y = (offset(secondary) - secondary_.mean) / secondary_.standard_deviation;
         const double noise = std::fma(-rho_, rho_, 1.);
         if (noise == 0.) return {mean_ + scale_ * rho_ * y, 0.};
 
@@ -987,30 +1019,36 @@ inline std::size_t cell_index(double coordinate, double minimum, double maximum,
     return first;
 }
 
-// Масштабируем веса по самому большому из уже встреченных в ячейке.
-struct WeightedMean {
-    double max_weight = 0;
-    long double total = 0;
-    long double mean = 0;
+using SurfaceSample = std::tuple<std::size_t, double, double>; // Ячейка, отметка, вес.
 
-    void add(double value, double weight) {
-        if (weight > max_weight) {
-            total *= static_cast<long double>(max_weight) / weight;
-            max_weight = weight;
-        }
-        const long double scaled_weight = static_cast<long double>(weight) / max_weight;
-        const long double sum = total + scaled_weight;
-        const long double sample = value;
-        const long double combined = (total / sum) * mean + (scaled_weight / sum) * sample;
-        mean = std::clamp(combined, (std::min)(mean, sample), (std::max)(mean, sample));
-        total = sum;
+// Внутри ячейки отметки отсортированы. Делим на сумму весов только после
+// компенсации больших слагаемых разных знаков.
+inline double weighted_mean(const std::vector<SurfaceSample>& samples, std::size_t first,
+                            std::size_t end, double max_weight) {
+    const double low = std::get<1>(samples[first]);
+    const double high = std::get<1>(samples[end - 1]);
+    if (low == high) return low;
+
+    // Двоичное масштабирование защищает от переполнения произведений и сумм
+    // в том числе на платформах, где long double имеет диапазон double.
+    int value_exp, weight_exp;
+    std::frexp((std::max)(std::abs(low), std::abs(high)), &value_exp);
+    std::frexp(max_weight, &weight_exp);
+    gaussian_surface::marginal::detail::CompensatedSum numerator, denominator;
+    for (auto i = first; i < end; ++i) {
+        const auto value = std::ldexp(static_cast<long double>(std::get<1>(samples[i])), -value_exp);
+        const auto weight = std::ldexp(static_cast<long double>(std::get<2>(samples[i])), -weight_exp);
+        numerator.add(value * weight);
+        denominator.add(weight);
     }
-};
+    const auto mean = std::ldexp(numerator.value() / denominator.value(), value_exp);
+    return static_cast<double>(std::clamp<long double>(mean, low, high));
+}
 
 inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid& grid, const std::vector<SurfacePoint>& points) {
     SurfaceCells result{cell_centers(grid), {}};
     const auto step = result.layer.spacing;
-    std::vector<std::tuple<std::size_t, double, double>> samples;
+    std::vector<SurfaceSample> samples;
     samples.reserve(points.size());
     for (const auto& p : points) {
         require(std::isfinite(p.value) && std::isfinite(p.weight) && p.weight >= 0,
@@ -1020,14 +1058,16 @@ inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid& grid, const std
         if (p.weight > 0) samples.emplace_back(y * grid.nx + x, p.value, p.weight);
     }
     std::sort(samples.begin(), samples.end());
-    WeightedMean cell;
-    for (const auto& [index, value, weight] : samples) {
-        if (result.hard.empty() || result.hard.back().cell != index) {
-            result.hard.push_back({index, 0.});
-            cell = {};
+    for (std::size_t first = 0; first < samples.size();) {
+        const auto index = std::get<0>(samples[first]);
+        std::size_t end = first;
+        double max_weight = 0.;
+        while (end < samples.size() && std::get<0>(samples[end]) == index) {
+            max_weight = (std::max)(max_weight, std::get<2>(samples[end]));
+            ++end;
         }
-        cell.add(value, weight);
-        result.hard.back().value = static_cast<double>(cell.mean);
+        result.hard.push_back({index, weighted_mean(samples, first, end, max_weight)});
+        first = end;
     }
     return result;
 }

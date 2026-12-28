@@ -67,7 +67,7 @@ struct Structure {
     double partial_sill = 1.;
     double major_range = 1.;
     double minor_range = 1.;
-    double azimuth_deg = 0;
+    double azimuth_deg = 0; // От севера (+Y) к востоку (+X), в градусах.
 };
 
 struct Covariance {
@@ -96,7 +96,9 @@ struct Options {
     Kriging kriging = Kriging::simple;
     SearchMode search_mode = SearchMode::global;
     std::size_t max_neighbors = 12;
-    bool approximate_search = false;
+    bool approximate_search = false; // Только локальный поиск. По умолчанию поиск точный.
+    // 1 даёт полный отступ. При 0 задаётся периодическое поле, при 0 < factor < 1
+    // возможно наложение краёв. Фактический риск зависит от округления размеров FFT.
     double simulation_extent_factor = 1.;
 
     // gaussian берёт масштаб из ковариации, normal использует настройки ниже.
@@ -129,6 +131,9 @@ struct Diagnostics {
     std::size_t largest_group = 0;
     double clipped_fraction = 0.; // Доля модуля спектра, удалённая при обнулении отрицательных частот.
     bool fft_fallback = false;
+    // Отступ итоговой FFT-сетки меньше требуемого по модели хотя бы по одной оси.
+    // Не зависит от clipped_fraction. Нулевое обрезание спектра не исключает наложение.
+    bool periodic_aliasing_possible = false;
 };
 
 // Буферы можно повторно использовать в одном потоке. Каждый параллельный вызов требует свой набор.
@@ -138,10 +143,10 @@ struct Workspace {
 };
 
 struct PreparationInfo {
-    std::size_t embedding_nx;
-    std::size_t embedding_ny;
-    std::size_t control_points;
-    bool compact_correction;
+    std::size_t embedding_nx = 0;
+    std::size_t embedding_ny = 0;
+    std::size_t control_points = 0;
+    bool compact_correction = false;
 };
 
 namespace detail {
@@ -370,9 +375,9 @@ struct Constraint {
     }
 
     // Одинаковый запас на округление при проверке блока и всей поверхности.
-    double tolerance(const Values& field, double expected) const {
+    double tolerance(const Values& field, double expected, double resolution = 0.) const {
         constexpr double interpolation_roundoff = 64. * std::numeric_limits<double>::epsilon();
-        return interpolation_roundoff * interpolation_scale(field, expected);
+        return interpolation_roundoff * (std::max)(resolution, interpolation_scale(field, expected));
     }
 
     double residual(const Values& trend, double mean = 0.) const {
@@ -587,10 +592,16 @@ protected:
         if (const auto hw = std::thread::hardware_concurrency()) workers_ = (std::min)(workers_, std::size_t(hw));
     }
 
+    // Для конечной опоры достаточно отступа в радиус ядра. Для бесконечной
+    // защищаем все лаги от 0 до n − 1, включая обе ориентации при анизотропии.
+    static std::size_t required_padding(std::size_t n, bool compact, std::size_t radius) {
+        return compact ? (std::min)(n - 1, radius) : n - 1;
+    }
+
     static std::size_t initial_length(std::size_t n, bool compact, std::size_t radius, const Options& opt) {
         const double factor = opt.simulation_extent_factor;
         if (factor == 0 || n == 1) return n;
-        const auto base = compact ? (std::min)(n - 1, radius) : n - 1;
+        const auto base = required_padding(n, compact, radius);
         const double pad = std::ceil(factor * static_cast<double>(base));
         const auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
         if (!(pad < static_cast<double>(limit - n))) throw std::length_error("GRFS: Переполнение при расчёте размера расширенной сетки");
@@ -757,6 +768,11 @@ public:
     bool clipped() const { return clipped_; }
     double clipped_fraction() const { return clipped_fraction_; }
     bool fallback() const { return fallback_; }
+
+    bool periodic_aliasing_possible(const Model& model) const {
+        return mx_ - grid_x_ < required_padding(grid_x_, model.compact, model.radius_x) ||
+               my_ - grid_y_ < required_padding(grid_y_, model.compact, model.radius_y);
+    }
 
 private:
     // Обходим частоты в фиксированном порядке, чтобы повторять результат по seed.
@@ -1128,19 +1144,22 @@ class Projection {
             }
         }
 
-        // G λ = z − H x, затем x ← x + Hᵀ λ. Второй проход уточняет решение
-        // после обратного преобразования распределения.
-        void project(const Values& targets, Values& x, const BoundConstraints& bounds, bool refine) const {
+        // G λ = z − H x, затем x ← x + Hᵀ λ. Повторно используем разложение G.
+        void correct(const Vector& z, Values& x, int passes) const {
             const ObservationOperator H{rows};
-            Vector z(eigen_size(ids.size()));
-            for (std::size_t i = 0; i < ids.size(); ++i) z[Eigen::Index(i)] = targets[ids[i]];
-            for (int pass = 0; pass < (refine ? 2 : 1); ++pass) {
+            for (int pass = 0; pass < passes; ++pass) {
                 Vector lambda = z - H.apply(x);
                 G.solve(lambda);
                 H.addTranspose(x, lambda);
             }
+        }
+
+        void project(const Values& targets, Values& x, const BoundConstraints& bounds, bool refine) const {
+            Vector z(eigen_size(ids.size()));
+            for (std::size_t i = 0; i < ids.size(); ++i) z[Eigen::Index(i)] = targets[ids[i]];
+            correct(z, x, refine ? 2 : 1);
             if (refine) {
-                bounds.apply(H, G, x);
+                bounds.apply(ObservationOperator{rows}, G, x);
                 verify(z, x);
             }
         }
@@ -1200,6 +1219,49 @@ public:
         std::size_t n = singles_.empty() ? 0 : 1;
         for (const auto& block : blocks_) n = (std::max)(n, block.ids.size());
         return n;
+    }
+
+    // Уточняем только невязки округления в физических единицах. При вычитании
+    // почти равных полей их исходный масштаб может исчезнуть из результата.
+    // Этот порог разрешает поправку, но не заменяет строгую проверку в finalize.
+    void refine_gaussian(const Observations& points, Values& field, const Values& trend,
+                         double mean, double scale) const {
+        const auto needs_correction = [&](std::size_t id) {
+            const auto& p = points[id];
+            const double error = std::abs(p.evaluate(field) - p.target);
+            if (error <= p.tolerance(field, p.target)) return false;
+            const double base = trend.empty() ? std::abs(mean) : p.interpolation_scale(trend, p.target);
+            const double magnitude = (std::max)({base, scale, p.interpolation_scale(field, p.target)});
+            // При потере более половины значащих цифр уточнение ненадёжно.
+            if (!(error <= std::sqrt(std::numeric_limits<double>::epsilon()) * magnitude))
+                throw std::runtime_error("GRFS: Слишком большая невязка кригинга для численного уточнения");
+            return true;
+        };
+        const BoundConstraints unbounded(nullptr);
+        for (auto id : singles_)
+            if (needs_correction(id)) unbounded.bind_one(points[id], points[id].target, field, false);
+        for (const auto& block : blocks_) {
+            bool refine = false;
+            for (auto id : block.ids) refine |= needs_correction(id);
+            if (!refine) continue;
+            Values x;
+            x.reserve(block.nodes.size());
+            for (auto node : block.nodes) x.push_back(field[node]);
+            Vector z(eigen_size(block.ids.size()));
+            for (std::size_t i = 0; i < block.ids.size(); ++i) z[Eigen::Index(i)] = block.rows[i].target;
+            // У квадратной невырожденной H система Hx = 0 имеет единственное
+            // решение. Получаем его точно, не оставляя следов вычитания.
+            if (block.nodes.size() == block.ids.size() && z.isZero(0.)) {
+                std::fill(x.begin(), x.end(), 0.);
+            } else {
+                block.correct(z, x, 2);
+            }
+            if (!as_vector(x).allFinite())
+                throw std::overflow_error("GRFS: Переполнение при уточнении контрольных точек");
+            for (const auto& row : block.rows)
+                if (row.count == 1) x[row.nodes[0].index] = row.target;
+            for (std::size_t i = 0; i < x.size(); ++i) field[block.nodes[i]] = x[i];
+        }
     }
 
     void apply(const Observations& points, const Values& targets, Values& field,
@@ -1468,13 +1530,14 @@ public:
         if (diagnostics_.cache_bytes > options.max_cache_bytes)
             throw std::length_error("GRFS: Кэш кригинга превышает лимит max_cache_bytes, требуется байт: " +
                                     std::to_string(diagnostics_.cache_bytes));
-        if (local || transform) projection_.prepare(grid, points, detrended, transform);
+        projection_.prepare(grid, points, detrended, transform);
         diagnostics_.largest_group = projection_.largest_group();
 
         KernelTable C;
         spectral_.emplace(grid, model, options, C);
         diagnostics_.clipped_fraction = spectral_->clipped_fraction();
         diagnostics_.fft_fallback = spectral_->fallback();
+        diagnostics_.periodic_aliasing_possible = spectral_->periodic_aliasing_possible(model);
         if (local) {
             local_.emplace(grid, std::move(C), points, covariance, options);
             diagnostics_.correction = options.cache_local_weights ? Correction::cached : Correction::local;
@@ -1518,23 +1581,28 @@ public:
             if (points[i].count == 1) field[points[i].nodes[0].index] = detrended[i];
         projection_.apply(points, detrended, field, &transform);
     }
-};
 
-// Восстанавливаем абсолютные значения узлов после операций с большим масштабом.
-// Затем проверяем все уравнения, включая межузловые точки с общими опорами.
-inline void finalize(const Observations& points, Values& field, bool uniform) {
-    // Без тренда при нулевом разбросе все узлы заполнены одним значением.
-    const bool finite = uniform ? std::isfinite(field.front()) : as_vector(field).allFinite();
-    if (!finite)
-        throw std::overflow_error("GRFS: Переполнение при расчёте отметки поверхности");
-    for (const auto& p : points)
-        if (p.count == 1) field[p.nodes[0].index] = p.target;
-    for (const auto& p : points) {
-        const double tolerance = p.tolerance(field, p.target);
-        if (!(std::abs(p.evaluate(field) - p.target) <= tolerance))
-            throw std::runtime_error("GRFS: Отклонение от заданного значения в контрольной точке превышает допустимую погрешность");
+    // Восстанавливаем абсолютные значения узлов после операций с большим масштабом.
+    // Затем проверяем все уравнения, включая межузловые точки с общими опорами.
+    void finalize(const Observations& points, Values& field, const Values& trend, double mean, bool gaussian) const {
+        const bool uniform = constant() && trend.empty();
+        const bool finite = uniform ? std::isfinite(field.front()) : as_vector(field).allFinite();
+        if (!finite)
+            throw std::overflow_error("GRFS: Переполнение при расчёте отметки поверхности");
+        for (const auto& p : points)
+            if (p.count == 1) field[p.nodes[0].index] = p.target;
+        if (gaussian) projection_.refine_gaussian(points, field, trend, mean, scale_);
+        for (const auto& p : points) {
+            // При полном взаимном погашении слагаемых остаток уточнения имеет
+            // второй порядок по epsilon относительно исходного масштаба поля.
+            const double resolution = gaussian ? std::numeric_limits<double>::epsilon() * scale_ : 0.;
+            const double tolerance = p.tolerance(field, p.target, resolution);
+            const double error = std::abs(p.evaluate(field) - p.target);
+            if (!(std::isfinite(error) && error <= tolerance))
+                throw std::runtime_error("GRFS: Отклонение от заданного значения в контрольной точке превышает допустимую погрешность");
+        }
     }
-}
+};
 
 inline double observation_mean(const Observations& points) {
     const auto mean = gaussian_surface::marginal::compensated_mean(points, [](const Constraint& p) {
@@ -1648,7 +1716,7 @@ public:
         auto x = plan_.generate(grid_, points_, score_targets_, seed, work);
         if (!plan_.constant()) restore_values(x);
         else if (!trend_.empty()) detail::as_vector(x) += detail::as_vector(trend_);
-        detail::finalize(points_, x, plan_.constant() && trend_.empty());
+        plan_.finalize(points_, x, trend_, mean_, !transform_);
         return x;
     }
 };

@@ -18,7 +18,7 @@ using Position = std::array<double, D>;
 
 // Радиус задаётся в единицах координат. В приближённом режиме допустим запас 10 %.
 struct Query {
-    std::size_t count;
+    std::size_t count = 0;
     double radius = std::numeric_limits<double>::infinity();
     bool approximate = false;
 };

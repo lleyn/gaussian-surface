@@ -69,10 +69,10 @@ enum class Distribution {
 };
 
 struct Statistics {
-    double mean;
-    double standard_deviation;
-    double minimum;
-    double maximum;
+    double mean = 0.;
+    double standard_deviation = 0.;
+    double minimum = 0.;
+    double maximum = 0.;
 };
 
 inline void require(bool valid, const char* message) {
@@ -93,6 +93,22 @@ inline void validate(const Options& options) {
 // ────────────────────────────────────────────────────────────────────────
 
 // Компенсация Неймайера сохраняет малое слагаемое при сложении больших чисел разных знаков.
+namespace detail {
+class CompensatedSum {
+    long double sum_ = 0.;
+    long double correction_ = 0.;
+
+public:
+    void add(long double value) {
+        const auto next = sum_ + value;
+        correction_ += std::abs(sum_) >= std::abs(value) ? (sum_ - next) + value : (value - next) + sum_;
+        sum_ = next;
+    }
+
+    long double value() const { return sum_ + correction_; }
+};
+} // namespace detail
+
 template<class Range, class ValueOf>
 inline long double compensated_mean(const Range& data, ValueOf value_of) {
     require(!data.empty(), "Для расчёта среднего нужны наблюдения");
@@ -109,15 +125,9 @@ inline long double compensated_mean(const Range& data, ValueOf value_of) {
             }
     }
     const auto scale = std::ldexp(1.L, -shift);
-    long double sum = 0.;
-    long double correction = 0.;
-    for (const auto& item : data) {
-        const long double value = value_of(item) * scale;
-        const auto next = sum + value;
-        correction += std::abs(sum) >= std::abs(value) ? (sum - next) + value : (value - next) + sum;
-        sum = next;
-    }
-    return ((sum + correction) / count) / scale;
+    detail::CompensatedSum sum;
+    for (const auto& item : data) sum.add(value_of(item) * scale);
+    return (sum.value() / count) / scale;
 }
 
 // Считаем отклонения от первого значения, чтобы сохранить точность при больших отметках.
