@@ -195,8 +195,6 @@ form->setDistributionStatistics(stats.mean, stats.standard_deviation, stats.mini
   закона, автоматической оценки и относительных границ нужны наблюдения.
 - Если включён `getMinMax()`, метод обрезает итоговые отметки перед записью.
   Для усечения нормального закона задайте границы распределения.
-  Прогресс и отмена обрабатываются между этапами. Во время вызова генератора
-  текущие заголовки не предоставляют промежуточного обратного вызова.
 
 Внешнее приложение предоставляет `CalcSurface_OptionForm.h` с базовыми классами
 и объявление `DataModel`. Переносите `CalcSurface_OptionGaussForm.h`,
@@ -213,6 +211,44 @@ form->setDistributionStatistics(stats.mean, stats.standard_deviation, stats.mini
 |---|---|---|
 | [SGS](sgs.md#компактная-версия-sgs) | `sgs_compact.h` | `GAUSSIAN_SURFACE_USE_COMPACT_SGS` |
 | [GRFS](surface-grfs.md#компактная-версия-grfs) | `grfs_compact.h` | `GAUSSIAN_SURFACE_USE_COMPACT_GRFS` |
+
+#### Прогресс и отмена в CalculateGauss
+
+Один вызов запускает только выбранный метод. У каждого вызова своя шкала
+`pgp.progress(abort, percent)`. Проценты отражают этапы работы. Их длительность
+зависит от сетки, числа точек и модели.
+
+| Доля шкалы | SGS | GRFS |
+|---|---|---|
+| 0–10% | Проверка параметров и отбор точек | Проверка параметров и отбор точек |
+| 10–20% | Усреднение точек по ячейкам и подготовка базы | Начало подготовки ограничений и спектра |
+| 20–40% | Обход свободных активных ячеек | Подготовка спектра и системы кригинга |
+| 40–90% | Продолжение обхода по числу обработанных ячеек | Генерация поля, кригинг и восстановление отметок |
+| 90–95% | Ограничение итоговых отметок, если включено | То же |
+| 100% | Поверхность записана | Поверхность записана |
+
+В этой ветке `sgs::Options::progress` получает число готовых ячеек и длину
+маршрута. `surface_grfs::Options::progress` сообщает о подготовке плана,
+а `surface_grfs::Workspace::progress` о текущей реализации. Оба обработчика GRFS
+получают целые проценты своего этапа. Для коротких расчётов и постоянных полей
+часть отметок пропускается. Адаптер передаёт каждый процент не более одного раза.
+
+Обработчик `pgp` должен синхронно устанавливать `bool& abort` до возврата из
+сигнала. При работе в другом потоке передавайте в UI сам процент по значению,
+а запрос отмены считывайте из потокобезопасного флага в потоке расчёта.
+Отмена срабатывает на ближайшей отметке. Один вызов FFT или решателя
+может завершиться до следующей отметки.
+
+SGS и GRFS заполняют локальный `std::vector<double>&`. При отмене вплоть до
+95% метод выбрасывает `std::runtime_error("aborted")` и оставляет `surf` без
+изменений. После записи в `surf.buffer()` сигнал 100% только уведомляет об успехе.
+При ошибке подготовки, расчёта или записи он не отправляется.
+
+С [автономными заголовками compact-minimal-final](https://github.com/lleyn/gaussian-surface/tree/ca633eb5b89a11ecc6135379d65f01d47a6ffef6)
+можно использовать тот же файл `CalculateGauss`. Поместите `sgs_compact.h` и
+`grfs_compact.h` в путь поиска вместо обёрток `sgs.h` и `surface_grfs.h`.
+Эта версия поддерживает запись по ссылке. Без обработчиков внутри алгоритмов
+прогресс и отмена доступны на границах вызовов.
 
 #### Отдельное преобразование настроек
 
@@ -290,7 +326,8 @@ surface_grfs::Options grfsOptions(const GeoOperations::CalcSurface::OptionGaussD
 ```cpp
 // Ветка SGS
 auto opt = sgsOptions(data);
-const auto heights = sgs::simulate_surface_cells(cellGrid, base, weightedPoints, covariance, opt);
+std::vector<double> heights;
+sgs::simulate_surface_cells(cellGrid, base, weightedPoints, covariance, heights, opt);
 ```
 
 ```cpp
@@ -298,7 +335,8 @@ const auto heights = sgs::simulate_surface_cells(cellGrid, base, weightedPoints,
 const auto opt = grfsOptions(data);
 const auto seed = data.getSeedEnable() ? data.getSeed() : QRandomGenerator::global()->generate64();
 const surface_grfs::Simulator sim(nodeGrid, covariance, points, trend, opt);
-const auto heights = sim.generate(seed);
+std::vector<double> heights;
+sim.generate(seed, heights);
 ```
 
 При включённом `data.getMinMax()` приложение ограничивает абсолютные отметки результата значениями `getMinMax_Min()` и `getMinMax_Max()`. Границы распределения уже учтены алгоритмом.

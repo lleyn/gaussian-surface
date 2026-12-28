@@ -5,14 +5,16 @@
 
 namespace MathStructures {
 struct GeoSurface {
-    int countX() const { return 5; }
-    int countY() const { return 3; }
+    int nx = 5, ny = 3;
+    int countX() const { return nx; }
+    int countY() const { return ny; }
     double xMin() const { return 100.; }
     double yMin() const { return 200.; }
     double stepX() const { return 25.; }
     double stepY() const { return 10.; }
-    std::vector<double> values = std::vector<double>(15, -999.);
-    double* buffer() { return values.data(); }
+    std::vector<double> values = std::vector<double>(static_cast<std::size_t>(nx) * ny, -999.);
+    bool writable = true;
+    double* buffer() { return writable ? values.data() : nullptr; }
 };
 }
 
@@ -20,7 +22,9 @@ namespace GeoCalc::Solvers {
 struct ProgresSender {
     int last = -1;
     int cancelAt = -1;
+    std::vector<int> history;
     void progress(bool& abort, int percent) {
+        history.push_back(percent);
         last = percent;
         abort = percent == cancelAt;
     }

@@ -11,6 +11,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -87,6 +88,8 @@ struct Options {
     // Номер структуры для поиска в осях анизотропии. Без номера используем обычные XY.
     std::optional<std::size_t> search_structure;
     std::size_t max_cache_bytes = 512 * 1024 * 1024; // Только веса и индексы, без буферов FFT.
+    // Только подготовка симулятора, от 0 до 100. В плане обработчик не сохраняется.
+    std::function<void(int)> progress{};
 };
 
 enum class Correction { none, direct, fft, local, cached };
@@ -102,6 +105,8 @@ struct Diagnostics {
 struct Workspace {
     std::vector<std::complex<double>> frequencies;
     std::vector<double> rows;
+    // Синхронно в потоке generate, от 0 до 100. Исключение прерывает расчёт.
+    std::function<void(int)> progress{};
 };
 
 struct PreparationInfo {
@@ -130,6 +135,32 @@ using Values = std::vector<double>;
 using Indices = std::vector<std::size_t>;
 using Vector = Eigen::VectorXd;
 using Raster = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
+template<class Context>
+inline void report_progress(const Context& context, int percent) {
+    if (context.progress) context.progress(percent);
+}
+
+// Промежуточные отметки длинного этапа. Деление и вызов обработчика
+// выполняются не чаще раза на процент, конец этапа сообщает вызывающий код.
+class ProgressRange {
+    const std::function<void(int)>& progress_;
+    const int first_, span_;
+    const std::size_t count_, stride_;
+    std::size_t done_ = 0, next_;
+
+public:
+    ProgressRange(const std::function<void(int)>& progress, int first, int last, std::size_t count)
+        : progress_(progress), first_(first), span_(last - first), count_(count),
+          stride_(count ? 1 + (count - 1) / static_cast<std::size_t>(span_) : 0),
+          next_(progress ? stride_ : count) {}
+
+    void advance() {
+        if (++done_ != next_ || done_ >= count_) return;
+        next_ += stride_;
+        progress_(first_ + static_cast<int>(double(done_) * span_ / double(count_)));
+    }
+};
 
 // Представления буферов без копирования. В строке поверхности быстрее меняется X.
 inline Eigen::Map<Vector> as_vector(Values& data) { return {data.data(), Eigen::Index(data.size())}; }
@@ -546,10 +577,20 @@ public:
         if (mx_ > usable / my_)
             throw std::length_error("GRFS: Превышен лимит узлов расширенной сетки (max_embedding_nodes). Проверьте радиус влияния и геометрию сетки");
         bool try_regular = opt.optimize_fft_size;
+        // Число расширений заранее неизвестно. Для повторных попыток
+        // оставляем часть интервала до нормировки, не возвращаясь назад.
+        int percent = 15;
+        const auto advance = [&] {
+            if (percent >= 55) return;
+            percent += (std::max)(1, (55 - percent) / 4);
+            report_progress(opt, percent);
+        };
         for (;;) {
             fill_kernel(model, table.kernel_);
+            advance();
             Buffer freq;
             forward(table.kernel_, freq);
+            advance();
             if (spectrum_fits(freq, opt.simulation_extent_factor == 0)) {
                 normalize_spectrum(freq, table.kernel_);
                 table.mx_ = mx_;
@@ -587,10 +628,12 @@ public:
 
 private:
     // Обходим частоты в фиксированном порядке, чтобы повторять результат по seed.
-    void randomize(std::uint64_t seed, Buffer& freq) const {
+    void randomize(std::uint64_t seed, Workspace& work) const {
+        auto& freq = work.frequencies;
         std::mt19937_64 rng(seed);
         std::normal_distribution<double> normal;
         freq.resize(amplitudes_.size());
+        ProgressRange progress(work.progress, 0, 20, my_ / 2 + 1);
         for (std::size_t y = 0; y <= my_ / 2; ++y) {
             const auto mirror_y = y ? my_ - y : 0;
             const auto width = y == mirror_y ? columns() : mx_;
@@ -609,23 +652,24 @@ private:
                         freq[mirror_y * columns() + x] = std::conj(freq[i]);
                 }
             }
+            progress.advance();
         }
     }
 
 public:
-    Values sample(std::uint64_t seed, Workspace& work) const {
-        randomize(seed, work.frequencies);
-        Values result;
-        auto& field = grid_x_ == mx_ ? result : work.rows;
-        field.resize(mx_ * grid_y_);
-        inverse(work.frequencies, field, grid_y_, 1. / std::sqrt(static_cast<double>(mx_ * my_)));
-        if (grid_x_ == mx_) return result;
-        result.reserve(grid_x_ * grid_y_);
+    void sample(std::uint64_t seed, Values& field, Workspace& work) const {
+        randomize(seed, work);
+        report_progress(work, 20);
+        auto& rows = grid_x_ == mx_ ? field : work.rows;
+        rows.resize(mx_ * grid_y_);
+        inverse(work.frequencies, rows, grid_y_, 1. / std::sqrt(static_cast<double>(mx_ * my_)));
+        if (grid_x_ == mx_) return;
+        field.clear();
+        field.reserve(grid_x_ * grid_y_);
         for (std::size_t y = 0; y < grid_y_; ++y) {
-            const auto row = field.begin() + y * mx_;
-            result.insert(result.end(), row, row + grid_x_);
+            const auto row = rows.data() + y * mx_;
+            field.insert(field.end(), row, row + grid_x_);
         }
-        return result;
     }
 
     // C Hᵀ α через свёртку. Шаг строки расширенной сетки равен mx_.
@@ -635,10 +679,13 @@ public:
         H.scatter(alpha, [&](const SupportNode& node, double value) {
             impulses[node.y * mx_ + node.x] += value;
         });
+        report_progress(work, 45);
         auto& freq = work.frequencies;
         forward(impulses, freq);
+        report_progress(work, 60);
         Eigen::Map<Eigen::ArrayXcd> spectrum(freq.data(), freq.size());
         spectrum *= as_vector(amplitudes_).array().square();
+        report_progress(work, 65);
         inverse(freq, impulses, grid_y_, 1. / static_cast<double>(mx_ * my_));
         as_grid(field, grid_x_, grid_y_) += as_grid(impulses, mx_, grid_y_).leftCols(grid_x_);
     }
@@ -1113,8 +1160,10 @@ class LocalKriging {
     }
 
     template<class Id>
-    void cache_weights(const Grid& grid, const KernelTable& C, const Observations& points, std::vector<Id>& cache) {
+    void cache_weights(const Grid& grid, const KernelTable& C, const Observations& points,
+                       std::vector<Id>& cache, const Options& opt) {
         const auto count = grid.nx * grid.ny, n = query_.count;
+        ProgressRange progress(opt.progress, 65, 95, count);
         cache.reserve(count * n);
         cached_weights_.reserve(count * n);
         Vector weights(n);
@@ -1124,17 +1173,20 @@ class LocalKriging {
             work.K.solve_weights(weights);
             cache.insert(cache.end(), work.factored_ids.begin(), work.factored_ids.end());
             cached_weights_.insert(cached_weights_.end(), weights.data(), weights.data() + n);
+            progress.advance();
         });
     }
 
     template<class Id>
-    void apply_cache(const std::vector<Id>& cache, const Vector& residuals, Values& field) const {
+    void apply_cache(const std::vector<Id>& cache, const Vector& residuals, Values& field,
+                     ProgressRange& progress) const {
         std::size_t i = 0;
         for (auto& value : field) {
             double correction = 0.;
             for (std::size_t k = 0; k < query_.count; ++k, ++i)
                 correction += cached_weights_[i] * residuals[cache[i]];
             value += correction;
+            progress.advance();
         }
     }
 
@@ -1147,14 +1199,17 @@ public:
         if (opt.search_structure) metric_.emplace(covariance.structures[*opt.search_structure]);
         for (std::size_t i = 0; i < points.size(); ++i) search_.add(position(points[i].x, points[i].y), i, true);
         search_.build();
+        report_progress(opt, 65);
         if (!opt.cache_local_weights) C_ = std::move(C);
-        else if (points.size() <= 65536) cache_weights(grid, C, points, short_ids_);
-        else cache_weights(grid, C, points, wide_ids_);
+        else if (points.size() <= 65536) cache_weights(grid, C, points, short_ids_, opt);
+        else cache_weights(grid, C, points, wide_ids_, opt);
     }
 
-    void correct(const Grid& grid, const Observations& points, const Vector& residuals, Values& field) const {
-        if (!short_ids_.empty()) return apply_cache(short_ids_, residuals, field);
-        if (!wide_ids_.empty()) return apply_cache(wide_ids_, residuals, field);
+    void correct(const Grid& grid, const Observations& points, const Vector& residuals, Values& field,
+                 const Workspace& workspace) const {
+        ProgressRange progress(workspace.progress, 35, 80, field.size());
+        if (!short_ids_.empty()) return apply_cache(short_ids_, residuals, field, progress);
+        if (!wide_ids_.empty()) return apply_cache(wide_ids_, residuals, field, progress);
         const auto n = query_.count;
         const auto& C = C_;
         Vector alpha(n);
@@ -1168,6 +1223,7 @@ public:
             for (std::size_t k = 0; k < n; ++k)
                 correction += alpha[k] * C.covariance(x, y, points[work.factored_ids[k]]);
             field[y * grid.nx + x] += correction;
+            progress.advance();
         });
     }
 };
@@ -1207,8 +1263,17 @@ public:
     void correct(const Grid& g, const Spectral& spectral, const ObservationOperator& H,
                  Vector& alpha, Values& x, Workspace& work) const {
         const double offset = K_.solve_residuals(alpha);
+        report_progress(work, 40);
         if (direct()) {
-            H.scatter(alpha, [&](const SupportNode& node, double value) { add_node(g, node, value, x); });
+            std::size_t sources = 0;
+            if (work.progress) {
+                for (const auto& row : H.rows) sources += row.count;
+            }
+            ProgressRange progress(work.progress, 40, 85, sources);
+            H.scatter(alpha, [&](const SupportNode& node, double value) {
+                add_node(g, node, value, x);
+                progress.advance();
+            });
         } else {
             spectral.add_correction(x, H, alpha, work);
         }
@@ -1242,6 +1307,7 @@ class FieldPlan {
 public:
     FieldPlan(const Grid& grid, const Covariance& covariance, const Observations& points,
               const Values& detrended, const std::optional<ScoreTransform>& transform, const Options& options) {
+        report_progress(options, 0);
         const Model model(grid, covariance);
         scale_ = std::sqrt(model.sill);
         if (options.search_structure)
@@ -1255,13 +1321,16 @@ public:
         if (diagnostics_.cache_bytes > options.max_cache_bytes)
             throw std::length_error("GRFS: Кэш кригинга превышает лимит max_cache_bytes, требуется байт: " +
                                     std::to_string(diagnostics_.cache_bytes));
+        report_progress(options, 5);
         if (local || transform) projection_.prepare(grid, points, detrended, transform);
         diagnostics_.largest_group = projection_.largest_group();
 
         KernelTable C;
+        report_progress(options, 15);
         spectral_.emplace(grid, model, options, C);
         diagnostics_.clipped_fraction = spectral_->clipped_fraction();
         diagnostics_.fft_fallback = spectral_->fallback();
+        report_progress(options, 60);
         if (local) {
             local_.emplace(grid, std::move(C), points, covariance, options);
             diagnostics_.correction = options.cache_local_weights ? Correction::cached : Correction::local;
@@ -1271,6 +1340,7 @@ public:
             diagnostics_.correction = global_.direct() ? Correction::direct : Correction::fft;
             diagnostics_.neighbors = points.size();
         }
+        report_progress(options, 95);
     }
 
     double scale() const { return scale_; }
@@ -1282,21 +1352,28 @@ public:
     bool constant() const { return constant_.has_value(); }
 
     // x — поле узлов, z — наблюдения в той же гауссовой шкале.
-    Values generate(const Grid& grid, const Observations& points, const Values& z,
-                    std::uint64_t seed, Workspace& work) const {
-        if (constant_) return Values(grid.nx * grid.ny, *constant_);
-        auto x = spectral_->sample(seed, work);
-        if (points.empty()) return x;
-
-        const ObservationOperator H{points};
-        Vector residuals = as_vector(z) - H.apply(x);
-        if (local_) {
-            local_->correct(grid, points, residuals, x);
-            projection_.apply(points, z, x);
+    void generate(const Grid& grid, const Observations& points, const Values& z,
+                  std::uint64_t seed, Values& x, Workspace& work) const {
+        require(&x != &work.rows, "GRFS: Выходной массив не должен совпадать с рабочим буфером");
+        report_progress(work, 0);
+        if (constant_) {
+            x.assign(grid.nx * grid.ny, *constant_);
         } else {
-            global_.correct(grid, *spectral_, H, residuals, x, work);
+            spectral_->sample(seed, x, work);
+            if (!points.empty()) {
+                const ObservationOperator H{points};
+                Vector residuals = as_vector(z) - H.apply(x);
+                report_progress(work, 35);
+                if (local_) {
+                    local_->correct(grid, points, residuals, x, work);
+                    report_progress(work, 80);
+                    projection_.apply(points, z, x);
+                } else {
+                    global_.correct(grid, *spectral_, H, residuals, x, work);
+                }
+            }
         }
-        return x;
+        report_progress(work, 85);
     }
 
     void restore_observations(const Observations& points, const Values& detrended, Values& field,
@@ -1307,9 +1384,20 @@ public:
     }
 };
 
+inline void inverse_transform(Values& field, const ScoreTransform& transform, const Workspace& work) {
+    ProgressRange progress(work.progress, 85, 95, field.size());
+    for (double& value : field) {
+        if (!std::isfinite(value))
+            throw std::overflow_error("GRFS: Переполнение при расчёте нормализованного значения");
+        value = transform.inverse(value);
+        progress.advance();
+    }
+}
+
 // Восстанавливаем абсолютные значения узлов после операций с большим масштабом.
 // Затем проверяем все уравнения, включая межузловые точки с общими опорами.
-inline void finalize(const Observations& points, Values& field, bool uniform) {
+inline void finalize(const Observations& points, Values& field, bool uniform, const Workspace& work) {
+    report_progress(work, 95);
     // Без тренда при нулевом разбросе все узлы заполнены одним значением.
     const bool finite = uniform ? std::isfinite(field.front()) : as_vector(field).allFinite();
     if (!finite)
@@ -1321,6 +1409,7 @@ inline void finalize(const Observations& points, Values& field, bool uniform) {
         if (!(std::abs(p.evaluate(field) - p.target) <= tolerance))
             throw std::runtime_error("GRFS: Отклонение от заданного значения в контрольной точке превышает допустимую погрешность");
     }
+    report_progress(work, 100);
 }
 
 // Масштабируем слагаемые, чтобы не переполнить сумму больших отметок.

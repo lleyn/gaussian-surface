@@ -834,6 +834,42 @@ void regression_tails() {
     check(exact[0] == 1., "Потеря точной отметки на большом масштабе");
 }
 
+void output_and_progress() {
+    const Grid grid{16, 16};
+    const Covariance model{.1, {{Kernel::spherical, .9, 4., 4.}}};
+    const Simulator sim(grid, model, {{2.5, 3., 1.}}, {}, zero_mean());
+    Workspace work;
+    std::vector<double> out(1);
+    out.reserve(grid.nx * grid.ny);
+    const auto* storage = out.data();
+    for (std::uint64_t seed : {17u, 42u}) {
+        sim.generate(seed, out, work);
+        check(out.data() == storage && out == sim.generate(seed), "Буфер GRFS с Workspace");
+        out.clear();
+        sim.generate(seed, out);
+        check(out.data() == storage && out == sim.generate(seed, work), "Буфер GRFS без Workspace");
+    }
+
+    // После исключения повторно используем и поле, и рабочие буферы FFT.
+    struct Cancelled {};
+    work.progress = [](int percent) {
+        if (percent > 0 && percent < 100) throw Cancelled{};
+    };
+    try {
+        sim.generate(73, out, work);
+        throw std::runtime_error("GRFS не прервался на промежуточном шаге");
+    } catch (const Cancelled&) {}
+    int last = -1;
+    work.progress = [&](int percent) {
+        check((last < 0 ? percent == 0 : percent >= last) && percent <= 100, "Неверный прогресс GRFS");
+        last = percent;
+    };
+    sim.generate(73, out, work);
+    check(last == 100 && out.data() == storage && out == sim.generate(73), "Повтор GRFS после остановки");
+    work.progress = {};
+    must_throw([&]{ sim.generate(73, work.rows, work); }, "GRFS принял Workspace::rows как out");
+}
+
 void fft_and_local_controls() {
     Options o = zero_mean();
     o.max_embedding_nodes = 65536;
@@ -887,6 +923,7 @@ int main() {
     try {
         bounded_groups();
         regression_tails();
+        output_and_progress();
         fft_and_local_controls();
         white_noise_off_grid();
         rotated_exponential_joint_law();

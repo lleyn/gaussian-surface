@@ -48,7 +48,7 @@ class BasicSimulator {
         }
     }
 
-    void restore_values(Values& field) const {
+    void restore_values(Values& field, const Workspace& work) const {
         if (!transform_) {
             if (trend_.empty() && mean_ == 0. && plan_.scale() == 1.) return;
             auto values = detail::as_vector(field);
@@ -56,10 +56,7 @@ class BasicSimulator {
             else values = plan_.scale() * values + detail::as_vector(trend_);
             return;
         }
-        for (double& value : field) {
-            if (!std::isfinite(value)) throw std::overflow_error("GRFS: Переполнение при расчёте нормализованного значения");
-            value = transform_->inverse(value);
-        }
+        detail::inverse_transform(field, *transform_, work);
         plan_.restore_observations(points_, detrended_values_, field, *transform_);
         if (!trend_.empty()) detail::as_vector(field) += detail::as_vector(trend_);
     }
@@ -75,10 +72,24 @@ public:
           plan_(grid_, covariance, points_, detrended_values_, transform_, options),
           mean_(options.mean.value_or(0.)) {
         if (!plan_.constant()) prepare_targets(options);
+        detail::report_progress(options, 100);
     }
 
     PreparationInfo info() const { return plan_.info(points_.size()); }
     Diagnostics diagnostics() const { return plan_.diagnostics(); }
+
+    // Буфер out можно использовать повторно. При исключении он может быть заполнен частично.
+    void generate(std::uint64_t seed, Values& out, Workspace& work) const {
+        plan_.generate(grid_, points_, score_targets_, seed, out, work);
+        if (!plan_.constant()) restore_values(out, work);
+        else if (!trend_.empty()) detail::as_vector(out) += detail::as_vector(trend_);
+        detail::finalize(points_, out, plan_.constant() && trend_.empty(), work);
+    }
+
+    void generate(std::uint64_t seed, Values& out) const {
+        Workspace work;
+        generate(seed, out, work);
+    }
 
     Values generate(std::uint64_t seed) const {
         Workspace work;
@@ -86,12 +97,9 @@ public:
     }
 
     Values generate(std::uint64_t seed, Workspace& work) const {
-        // Сначала x и z находятся в одной шкале. В конце проверяем исходные отметки.
-        auto x = plan_.generate(grid_, points_, score_targets_, seed, work);
-        if (!plan_.constant()) restore_values(x);
-        else if (!trend_.empty()) detail::as_vector(x) += detail::as_vector(trend_);
-        detail::finalize(points_, x, plan_.constant() && trend_.empty());
-        return x;
+        Values field;
+        generate(seed, field, work);
+        return field;
     }
 };
 

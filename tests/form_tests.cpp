@@ -708,10 +708,43 @@ void externalCalcSurface() {
     Anizotropy axes;
     SourceTableModel source;
     DataModel model{&source, &axes, data};
+    // Проверяем отмену в каждой реально достижимой точке, включая расчёт и запись.
+    const auto runWithCancellation = [&] {
+        progress = {};
+        model.calculateGauss(surf, progress);
+        const auto ticks = progress.history;
+        check(ticks.size() >= 4 && ticks.front() == 0 && ticks[ticks.size() - 2] == 95 && ticks.back() == 100,
+              "Wrong CalcSurface progress endpoints");
+        for (std::size_t i = 1; i < ticks.size(); ++i)
+            check(ticks[i] > ticks[i - 1], "CalcSurface progress repeated or went backwards");
+        const auto hasTick = [&](int from, int to) {
+            return std::any_of(ticks.begin(), ticks.end(), [&](int n) { return n > from && n < to; });
+        };
+        if (data->getMethod() == Data::Method::SGS)
+            check(hasTick(20, 90), "No progress on the SGS path");
+        else
+            check(hasTick(10, 40) && hasTick(40, 90), "No GRFS preparation or generation progress");
+
+        const auto expected = surf.values;
+        std::fill(surf.values.begin(), surf.values.end(), -999.);
+        const auto before = surf.values;
+        for (int tick : ticks) {
+            progress.history.clear();
+            progress.cancelAt = tick;
+            bool aborted = false;
+            try { model.calculateGauss(surf, progress); }
+            catch (const std::runtime_error& e) { aborted = std::string(e.what()) == "aborted"; }
+            check(progress.last == tick && aborted == (tick < 100), "Wrong CalcSurface cancellation point");
+            check(surf.values == (aborted ? before : expected), "CalcSurface changed the wrong surface");
+        }
+        check(progress.history == ticks, "CalcSurface progress changed on retry");
+        progress = {};
+    };
+
     source.points = {{115, 200, 10, 1}, {125, 200, 14, 3}, {200, 220, 19, 1},
                      {150, 210, 999, 0}, {99, 200, -999, 1}};
-    model.calculateGauss(surf, progress);
-    check(progress.last == 100 && surf.values[1] == 13 && surf.values[14] == 19,
+    runWithCancellation();
+    check(surf.values[1] == 13 && surf.values[14] == 19,
           "CalcSurface SGS origin, edge, weight or storage order");
     auto settings = data->settings();
     settings.minorRange = 35.;
@@ -729,7 +762,7 @@ void externalCalcSurface() {
     data->setApproximateSearch(true);
     data->setSimulationExtentFactor(2.);
     source.points = {{112.5, 205, 10, 1}, {std::nextafter(200., 201.), 220, 16, 1}, {175, 200, 12, 1}};
-    model.calculateGauss(surf, progress);
+    runWithCancellation();
     settings = data->settings();
     settings.minorRange = 35.;
     settings.azimuth = 30.;
@@ -747,6 +780,48 @@ void externalCalcSurface() {
     check(progress.last == 100, "CalcSurface did not finish after clipping");
     for (std::size_t i = 0; i < saved.size(); ++i)
         check(surf.values[i] == std::clamp(saved[i], 11., 14.), "CalcSurface range changed the simulation");
+    data->setMinMax(false);
+    const auto clipped = surf.values;
+    progress = {};
+    surf.writable = false;
+    bool failed = false;
+    try { model.calculateGauss(surf, progress); }
+    catch (const std::runtime_error&) { failed = true; }
+    check(failed && progress.last == 95 && surf.values == clipped, "CalcSurface reported a failed write as done");
+    surf.writable = true;
+
+    // Ошибка подготовки плана не означает успешного завершения расчёта.
+    progress = {};
+    const auto limit = data->getMaxEmbeddingNodes();
+    data->setMaxEmbeddingNodes(1);
+    failed = false;
+    try { model.calculateGauss(surf, progress); }
+    catch (const std::length_error&) { failed = true; }
+    check(failed && progress.last < 100 && surf.values == clipped, "CalcSurface committed a failed calculation");
+    data->setMaxEmbeddingNodes(limit);
+    // На большой сетке число сигналов ограничено шкалой, включая пропущенные
+    // точки и поэтапную обрезку. Никакой записи до последнего подтверждения.
+    MathStructures::GeoSurface large{128, 64};
+    source.points.insert(source.points.end(), 4096, {99., 200., 0., 1.});
+    data->setMinMax(true);
+    for (auto method : {Data::Method::SGS, Data::Method::GRFS}) {
+        data->setMethod(method);
+        progress = {};
+        progress.cancelAt = 92;
+        bool aborted = false;
+        try { model.calculateGauss(large, progress); } catch (const std::runtime_error& e) {
+            aborted = std::string(e.what()) == "aborted";
+        }
+        check(aborted && progress.last == 92 && large.values == std::vector<double>(8192, -999.),
+              "CalcSurface committed a partially clipped field");
+        const auto& ticks = progress.history;
+        check(ticks.size() > 25 && ticks.size() <= 93 && ticks.front() == 0,
+              "CalcSurface progress does not scale with the grid");
+        for (std::size_t i = 1; i < ticks.size(); ++i)
+            check(ticks[i] > ticks[i - 1], "Non-monotone progress on a large surface");
+        check(std::any_of(ticks.begin(), ticks.end(), [](int n) { return n > 2 && n < 10; }),
+              "No progress while skipping out-of-grid samples");
+    }
     data->setMinMax(false);
     source.points.clear();
     data->setDistribution(Data::Distribution::NORMAL);

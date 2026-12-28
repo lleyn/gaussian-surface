@@ -239,6 +239,65 @@ void check_surface_cells() {
                  "zero-width surface accepted");
 }
 
+void check_output_and_progress() {
+    using namespace sgs;
+    const Grid volume{16, 8, 2};
+    const SurfaceCellGrid cells{16, 16, 0., 16., 0., 16.};
+    const std::vector<SurfacePoint> points{{.25, .5, 10., 1.}, {.75, .5, 14., 3.}};
+    std::vector<CellData> hard{{1, -1.}};
+    const auto centers = prepare_surface_cells(cells, points, hard);
+    check(centers.nx == cells.nx && centers.ny == cells.ny && centers.x0 == .5 && centers.y0 == .5 &&
+          centers.dx == 1. && centers.dy == 1., "Сетка центров SGS");
+    check(hard.size() == 1 && hard[0].cell == 0 && hard[0].value == 13., "Подготовка точек SGS");
+    const Covariance model{.1, {{Kernel::spherical, .9, {{4., 4., 1.}}}}};
+    std::vector<double> base(volume.size(), 10.), out(1);
+    out.reserve(base.size());
+    const auto* storage = out.data();
+    Options options;
+    for (std::uint64_t seed : {17u, 42u}) {
+        options.seed = seed;
+        simulate(volume, model, out, options, hard);
+        check(out.data() == storage && out == simulate(volume, model, options, hard), "Буфер объёма SGS");
+        simulate_surface(centers, base, model, out, options, hard);
+        check(out.data() == storage && out == simulate_surface(centers, base, model, options, hard),
+              "Буфер поверхности SGS");
+        out.clear();
+        simulate_surface_cells(cells, base, points, model, out, options);
+        check(out.data() == storage && out == simulate_surface_cells(cells, base, points, model, options),
+              "Буфер ячеек SGS");
+    }
+
+    // Прерываем незавершённый путь и повторяем расчёт в том же буфере.
+    options.seed = 73;
+    const auto expected = simulate_surface_cells(cells, base, points, model, options);
+    struct Cancelled {};
+    options.progress = [](std::size_t done, std::size_t total) {
+        if (done && done < total) throw Cancelled{};
+    };
+    try {
+        simulate_surface_cells(cells, base, points, model, out, options);
+        throw std::runtime_error("SGS не прервался на промежуточном шаге");
+    } catch (const Cancelled&) {}
+    std::size_t last = 0;
+    options.progress = [&](std::size_t done, std::size_t total) {
+        check(total == base.size() - hard.size() && last <= done && done <= total, "Неверный прогресс SGS");
+        last = done;
+    };
+    simulate_surface_cells(cells, base, points, model, out, options);
+    check(last == base.size() - hard.size() && out.data() == storage && out == expected,
+          "Повтор SGS после остановки");
+
+    expect_error([&]{ simulate_surface(centers, base, model, base); }, "SGS принял base как out");
+    options.progress = {};
+    options.colocated_cokriging = true;
+    std::vector<double> secondary(volume.size(), 0.);
+    secondary.front() = 1.;
+    expect_error([&]{ simulate(volume, model, secondary, options, {}, {}, nullptr, secondary); },
+                 "SGS принял secondary как out");
+    check(base == std::vector<double>(volume.size(), 10.) && secondary.at(0) == 1.,
+          "SGS изменил входные данные до проверки буферов");
+}
+
 void check_covariance_and_search() {
     const sgs::Covariance nested{0.1, {
         {sgs::Kernel::exponential, 0.4, {{4, 2, 1}, 90, 0, 0}},
@@ -603,6 +662,7 @@ int main() {
         check_grid_and_domains();
         check_surface_grid();
         check_surface_cells();
+        check_output_and_progress();
         check_surface_distribution();
         check_colocated();
         check_covariance_and_search();

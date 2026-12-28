@@ -100,7 +100,8 @@ std::vector<double> SurfaceSimulationSettings::generateSgs(
     options.search = {{searchMajor, searchMinor, 1}, searchAzimuth};
     options.max_neighbors = maxNeighbors;
     const sgs::Covariance covariance{nugget, {{sgsKernel, partialSill, {{majorRange, minorRange, 1}, azimuth}}}};
-    auto result = sgs::simulate_surface_cells(grid, base, points, covariance, options, regions);
+    std::vector<double> result;
+    sgs::simulate_surface_cells(grid, base, points, covariance, result, options, regions);
     clampElevations(*this, result);
     return result;
 }
@@ -122,7 +123,8 @@ std::vector<double> SurfaceSimulationSettings::generateGrfs(
     options.max_control_points = maxControlPoints;
     const surface_grfs::Covariance covariance{nugget, {{grfsKernel, partialSill, majorRange, minorRange, azimuth}}};
     const surface_grfs::Simulator simulator(grid, covariance, points, std::move(trend), options);
-    auto result = simulator.generate(currentSeed);
+    std::vector<double> result;
+    simulator.generate(currentSeed, result);
     clampElevations(*this, result);
     return result;
 }

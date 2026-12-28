@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -153,6 +154,10 @@ struct Options {
     bool colocated_cokriging = false;
     double correlation_coefficient = 0.8;
     bool estimate_correlation = false;
+
+    // Обработано и всего свободных активных ячеек. До 200 синхронных вызовов за расчёт.
+    // Исключение из обработчика прерывает расчёт. При пустом маршруте вызовов нет.
+    std::function<void(std::size_t, std::size_t)> progress{};
 };
 
 // Номер ячейки в плоском массиве и точное значение в ней.
@@ -730,14 +735,14 @@ class Simulation {
     const std::vector<int>& regions_;
     const NormalScores* transform_;
     const std::vector<double>* base_;
-    std::vector<double> values_;
+    std::vector<double>& values_;
     std::vector<std::size_t> path_;
     std::optional<gaussian_surface::marginal::ScoreTransform> scores_;
 
 public:
     Simulation(const Grid& grid, const Options& options, const std::vector<int>& regions,
-               const NormalScores* transform, const std::vector<double>* base)
-        : grid_(grid), options_(options), regions_(regions), transform_(transform), base_(base) {
+               const NormalScores* transform, const std::vector<double>* base, std::vector<double>& out)
+        : grid_(grid), options_(options), regions_(regions), transform_(transform), base_(base), values_(out) {
         const auto count = grid_.size();
         require(!base_ || base_->size() == count, "SGS: Размер базовой поверхности не совпадает с размером сетки");
         require(regions_.empty() || regions_.size() == count,
@@ -751,13 +756,14 @@ public:
     }
 
     template<class Search>
-    std::vector<double> run(const Covariance& covariance, const std::vector<CellData>& hard,
-                            const std::vector<double>& secondary) && {
+    void run(const Covariance& covariance, const std::vector<CellData>& hard,
+             const std::vector<double>& secondary) && {
+        require(&values_ != base_ && &values_ != &secondary,
+                "SGS: Выходной массив не должен совпадать с базовой или дополнительной картой");
         const Model model(covariance);
         const auto prior = prepare_field(hard, model.sill);
         simulate_path<Search>(model, prior, secondary);
         restore_values(hard);
-        return std::move(values_);
     }
 
 private:
@@ -773,12 +779,21 @@ private:
         std::shuffle(path_.begin(), path_.end(), rng);
         LocalKriging kriging(grid_, model, prior, options_.kriging);
         std::vector<std::size_t> neighbors;
-        for (const auto cell : path_) {
+        const auto total = path_.size();
+        constexpr std::size_t max_updates = 200;
+        const auto interval = total / max_updates + (total % max_updates != 0);
+        auto next = interval;
+        for (std::size_t i = 0; i < total; ++i) {
+            const auto cell = path_[i];
             search.nearest(cell, options_.max_neighbors, values_, neighbors);
             auto moments = kriging.condition(cell, neighbors, values_);
             if (colocated) moments = colocated->condition(moments, secondary[cell]);
             values_[cell] = moments.sample(normal(rng));
             search.mark(cell);
+            if ((i + 1 == next || i + 1 == total) && options_.progress) {
+                options_.progress(i + 1, total);
+                next += interval;
+            }
         }
     }
 
@@ -850,11 +865,6 @@ private:
 };
 
 // 9. Взвешенные точки. Внешний максимум принадлежит последней ячейке.
-struct SurfaceCells {
-    Grid layer;
-    std::vector<CellData> hard;
-};
-
 inline Grid cell_centers(const SurfaceCellGrid& grid) {
     require(grid.nx && grid.ny, "SGS: Число ячеек поверхности по каждой оси должно быть положительным");
     const double dx = (grid.maxx - grid.minx) / double(grid.nx);
@@ -898,59 +908,85 @@ struct WeightedMean {
     }
 };
 
-inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid& grid, const std::vector<SurfacePoint>& points) {
-    SurfaceCells result{cell_centers(grid), {}};
-    const auto step = result.layer.spacing;
-    std::map<std::size_t, WeightedMean> cells;
-    for (const auto& p : points) {
-        require(std::isfinite(p.value) && std::isfinite(p.weight) && p.weight >= 0,
-                "SGS: Отметка точки должна быть конечным числом, а вес — конечным и неотрицательным");
-        const auto x = cell_index(p.x, grid.minx, grid.maxx, step.x, grid.nx);
-        const auto y = cell_index(p.y, grid.miny, grid.maxy, step.y, grid.ny);
-        if (p.weight > 0) cells[y * grid.nx + x].add(p.value, p.weight);
-    }
-    result.hard.reserve(cells.size());
-    for (const auto& [index, cell] : cells)
-        result.hard.push_back({index, static_cast<double>(cell.mean)});
-    return result;
-}
-
 } // namespace detail
 
+// Для нескольких реализаций достаточно один раз сгруппировать точки и передавать
+// полученную сетку центров и контрольные значения hard в simulate_surface.
+inline SurfaceGrid prepare_surface_cells(const SurfaceCellGrid& grid, const std::vector<SurfacePoint>& points,
+                                         std::vector<CellData>& hard) {
+    const auto layer = detail::cell_centers(grid);
+    std::map<std::size_t, detail::WeightedMean> cells;
+    for (const auto& p : points) {
+        detail::require(std::isfinite(p.value) && std::isfinite(p.weight) && p.weight >= 0,
+                        "SGS: Отметка точки должна быть конечным числом, а вес — конечным и неотрицательным");
+        const auto x = detail::cell_index(p.x, grid.minx, grid.maxx, layer.spacing.x, grid.nx);
+        const auto y = detail::cell_index(p.y, grid.miny, grid.maxy, layer.spacing.y, grid.ny);
+        if (p.weight > 0) cells[y * grid.nx + x].add(p.value, p.weight);
+    }
+    hard.clear();
+    hard.reserve(cells.size());
+    for (const auto& [index, cell] : cells)
+        hard.push_back({index, static_cast<double>(cell.mean)});
+    return {grid.nx, grid.ny, layer.origin.x, layer.origin.y, layer.spacing.x, layer.spacing.y};
+}
+
 // 10. Функции запуска. Отрицательный номер области исключает ячейку из расчёта.
+// out служит рабочим полем, не должен совпадать с base или secondary.
+// При исключении его содержимое может быть частично обновлено.
+template<class Search = DefaultSearch>
+inline void simulate(const Grid& grid, const Covariance& covariance, std::vector<double>& out,
+                     const Options& options = {}, const std::vector<CellData>& hard = {},
+                     const std::vector<int>& regions = {}, const NormalScores* transform = nullptr,
+                     const std::vector<double>& secondary = {}) {
+    grid.validate();
+    detail::Simulation(grid, options, regions, transform, nullptr, out).run<Search>(covariance, hard, secondary);
+}
+
 template<class Search = DefaultSearch>
 inline std::vector<double> simulate(const Grid& grid, const Covariance& covariance,
                                     const Options& options = {}, const std::vector<CellData>& hard = {},
                                     const std::vector<int>& regions = {},
                                     const NormalScores* transform = nullptr,
                                     const std::vector<double>& secondary = {}) {
-    grid.validate();
-    return detail::Simulation(grid, options, regions, transform, nullptr).run<Search>(covariance, hard, secondary);
+    std::vector<double> out;
+    simulate<Search>(grid, covariance, out, options, hard, regions, transform, secondary);
+    return out;
 }
 
 // Поверхность по узлам. Моделируются отклонения от базы, результат содержит полные отметки.
+template<class Search = DefaultSearch>
+inline void simulate_surface(const SurfaceGrid& grid, const std::vector<double>& base,
+                             const Covariance& covariance, std::vector<double>& out,
+                             const Options& options = {}, const std::vector<CellData>& hard = {},
+                             const std::vector<int>& regions = {}, const std::vector<double>& secondary = {}) {
+    const Grid layer{grid.nx, grid.ny, 1, {grid.x0, grid.y0, 0}, {grid.dx, grid.dy, 1}};
+    layer.validate();
+    detail::Simulation(layer, options, regions, nullptr, &base, out).run<Search>(covariance, hard, secondary);
+}
+
 template<class Search = DefaultSearch>
 inline std::vector<double> simulate_surface(const SurfaceGrid& grid, const std::vector<double>& base,
                                             const Covariance& covariance, const Options& options = {},
                                             const std::vector<CellData>& hard = {},
                                             const std::vector<int>& regions = {},
                                             const std::vector<double>& secondary = {}) {
-    const Grid layer{grid.nx, grid.ny, 1, {grid.x0, grid.y0, 0}, {grid.dx, grid.dy, 1}};
-    layer.validate();
-    return detail::Simulation(layer, options, regions, nullptr, &base).run<Search>(covariance, hard, secondary);
+    std::vector<double> out;
+    simulate_surface<Search>(grid, base, covariance, out, options, hard, regions, secondary);
+    return out;
 }
 
 // Статистика отклонений контрольных значений от базы без запуска моделирования.
 inline Statistics estimate_statistics(const SurfaceCellGrid& grid, const std::vector<double>& base,
                                       const std::vector<SurfacePoint>& points, const std::vector<int>& regions = {}) {
-    const auto cells = detail::prepare_surface_cells(grid, points);
+    std::vector<CellData> hard;
+    prepare_surface_cells(grid, points, hard);
     detail::require(base.size() == grid.nx * grid.ny,
                     "SGS: Размер базовой поверхности не совпадает с размером сетки");
     detail::require(regions.empty() || regions.size() == base.size(),
                     "SGS: Размер массива областей не совпадает с размером сетки");
     std::vector<double> samples;
-    samples.reserve(cells.hard.size());
-    for (const auto& datum : cells.hard) {
+    samples.reserve(hard.size());
+    for (const auto& datum : hard) {
         detail::require(regions.empty() || regions[datum.cell] >= 0,
                         "SGS: Контрольная точка попала в неактивную ячейку");
         const double value = datum.value - base[datum.cell];
@@ -964,6 +1000,17 @@ inline Statistics estimate_statistics(const SurfaceCellGrid& grid, const std::ve
 // Поверхность по ячейкам. Точки задаются как (x, y, value, weight).
 // Результат идёт по строкам слева направо, снизу вверх. Номер ячейки равен iy * nx + ix.
 template<class Search = DefaultSearch>
+inline void simulate_surface_cells(const SurfaceCellGrid& grid, const std::vector<double>& base,
+                                   const std::vector<SurfacePoint>& points, const Covariance& covariance,
+                                   std::vector<double>& out, const Options& options = {},
+                                   const std::vector<int>& regions = {},
+                                   const std::vector<double>& secondary = {}) {
+    std::vector<CellData> hard;
+    const auto layer = prepare_surface_cells(grid, points, hard);
+    simulate_surface<Search>(layer, base, covariance, out, options, hard, regions, secondary);
+}
+
+template<class Search = DefaultSearch>
 inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid& grid,
                                                   const std::vector<double>& base,
                                                   const std::vector<SurfacePoint>& points,
@@ -971,9 +1018,9 @@ inline std::vector<double> simulate_surface_cells(const SurfaceCellGrid& grid,
                                                   const Options& options = {},
                                                   const std::vector<int>& regions = {},
                                                   const std::vector<double>& secondary = {}) {
-    const auto cells = detail::prepare_surface_cells(grid, points);
-    return detail::Simulation(cells.layer, options, regions, nullptr, &base)
-        .run<Search>(covariance, cells.hard, secondary);
+    std::vector<double> out;
+    simulate_surface_cells<Search>(grid, base, points, covariance, out, options, regions, secondary);
+    return out;
 }
 
 } // namespace compact

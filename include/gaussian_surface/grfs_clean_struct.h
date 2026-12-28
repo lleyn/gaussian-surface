@@ -18,23 +18,35 @@ public:
           plan_(grid_, covariance, points_, detrended_values_, transform_, options),
           mean_(choose_mean(options)) {
         if (!plan_.constant()) prepare_targets();
+        detail::report_progress(options, 100);
     }
 
     PreparationInfo info() const { return plan_.info(points_.size()); }
     Diagnostics diagnostics() const { return plan_.diagnostics(); }
 
-    // Основной ход расчёта. Результат идёт по строкам слева направо, снизу вверх.
+    // Результат идёт по строкам слева направо, снизу вверх. Буфер out можно
+    // использовать повторно. При исключении он может быть заполнен частично.
+    void generate(std::uint64_t seed, std::vector<double>& out, Workspace& work) const {
+        plan_.generate(grid_, points_, score_targets_, seed, out, work);
+        if (!plan_.constant()) restore_values(out, work);
+        else if (!trend_.empty())
+            for (std::size_t i = 0; i < out.size(); ++i) out[i] += trend_[i];
+        detail::finalize(points_, out, plan_.constant() && trend_.empty(), work);
+    }
+
+    void generate(std::uint64_t seed, std::vector<double>& out) const {
+        Workspace work;
+        generate(seed, out, work);
+    }
+
     std::vector<double> generate(std::uint64_t seed) const {
         Workspace work;
         return generate(seed, work);
     }
 
     std::vector<double> generate(std::uint64_t seed, Workspace& work) const {
-        auto field = plan_.generate(grid_, points_, score_targets_, seed, work);
-        if (!plan_.constant()) restore_values(field);
-        else if (!trend_.empty())
-            for (std::size_t i = 0; i < field.size(); ++i) field[i] += trend_[i];
-        detail::finalize(points_, field, plan_.constant() && trend_.empty());
+        std::vector<double> field;
+        generate(seed, field, work);
         return field;
     }
 
@@ -84,25 +96,17 @@ private:
     }
 
     // 2. Возвращаем значения в исходные единицы и восстанавливаем тренд.
-    void restore_values(std::vector<double>& field) const {
+    void restore_values(std::vector<double>& field, const Workspace& work) const {
         if (!transform_) {
             for (std::size_t i = 0; i < field.size(); ++i)
                 field[i] = field[i] * plan_.scale() + (trend_.empty() ? mean_ : trend_[i]);
             return;
         }
-        inverse_transform(field);
+        detail::inverse_transform(field, *transform_, work);
         restore_observations(field);
         if (!trend_.empty()) {
             for (std::size_t i = 0; i < field.size(); ++i)
                 field[i] += trend_[i];
-        }
-    }
-
-    void inverse_transform(std::vector<double>& field) const {
-        for (double& value : field) {
-            if (!std::isfinite(value))
-                throw std::overflow_error("GRFS: Переполнение при расчёте нормализованного значения");
-            value = transform_->inverse(value);
         }
     }
 
