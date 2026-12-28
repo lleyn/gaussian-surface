@@ -721,7 +721,7 @@ void externalCalcSurface() {
     // Четыре свободные ячейки. До завершения записи значение 100 недоступно.
     MathStructures::GeoSurface four{4, 1};
     model.calculateGauss(four, pgp);
-    check(history == std::vector<int>({0, 25, 50, 75, 99, 100}), "Wrong SGS progress per cell");
+    check(history == std::vector<int>({0, 24, 49, 74, 99, 100}), "Wrong SGS progress per cell");
 
     // Проверяем отмену в каждой реально достижимой точке, включая расчёт и запись.
     const auto runWithCancellation = [&] {
@@ -737,8 +737,12 @@ void externalCalcSurface() {
         };
         if (data->getMethod() == Data::Method::SGS)
             check(hasTick(0, 99), "No progress on the SGS path");
-        else
-            check(hasTick(0, 50) && hasTick(50, 99), "No GRFS preparation or generation progress");
+        else {
+            check(hasTick(0, 20) && hasTick(20, 99), "No GRFS preparation or generation progress");
+            // Конец подготовки и две отметки генерации (20% и 85%).
+            for (int tick : {20, 35, 87})
+                check(std::binary_search(ticks.begin(), ticks.end(), tick), "Wrong GRFS progress scale");
+        }
 
         const auto expected = surf.values;
         bool written = false;
@@ -779,11 +783,13 @@ void externalCalcSurface() {
     data->setMethod(Data::Method::GRFS);
     data->setGrfsModel(Data::GrfsModel::MATERN32);
     data->setGrfsKriging(Data::Kriging::ORDINARY);
+    data->setSimulationExtentFactor(2.);
+    source.points = {{112.5, 205, 10, 1}, {std::nextafter(200., 201.), 220, 16, 1}, {175, 200, 12, 1}};
+    data->setSearchMode(Data::SearchMode::GLOBAL);
+    runWithCancellation();
     data->setSearchMode(Data::SearchMode::LOCAL);
     data->setGrfsMaxNeighbors(2);
     data->setApproximateSearch(true);
-    data->setSimulationExtentFactor(2.);
-    source.points = {{112.5, 205, 10, 1}, {std::nextafter(200., 201.), 220, 16, 1}, {175, 200, 12, 1}};
     runWithCancellation();
     settings = data->settings();
     settings.minorRange = 35.;

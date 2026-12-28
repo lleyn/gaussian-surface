@@ -16,7 +16,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -158,25 +157,18 @@ namespace
 
 void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender &pgp)
 {
-    int last = -1;
-    const auto progress = [&pgp, &last](int percent)
+    int lastPercent = -1;
+    const auto progress = [&pgp, &lastPercent](int percent)
     {
-        if (percent <= last)
+        if (percent <= lastPercent)
             return;
-        last = percent;
+        lastPercent = percent;
         bool abort = false;
         emit pgp.progress(abort, percent);
         if (abort && percent < 100)
             throw std::runtime_error("aborted");
     };
     progress(0);
-
-    // 99% — поле готово к записи, 100% — запись завершена.
-    const auto sgsProgress = [&progress](std::size_t done, std::size_t total)
-    {
-        if (done < total)
-            progress((std::min)(98, static_cast<int>(100. * done / total)));
-    };
 
     const auto settings = optionGauss();
     if (!settings || !m_source)
@@ -265,7 +257,11 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
 
         auto options = makeSgsOptions(data, ratio, angle);
         options.seed = seed;
-        options.progress = std::cref(sgsProgress);
+        options.progress = [&progress](std::size_t done, std::size_t total)
+        {
+            if (total)
+                progress(static_cast<int>(99.0 * done / total));
+        };
 
         std::vector<sgs::CellData> hard;
         const auto layer = sgs::prepare_surface_cells(grid, sgsPoints, hard);
@@ -282,27 +278,11 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
         const grfs::Covariance covariance{nugget, {structure}};
 
         auto options = makeGrfsOptions(data);
-        const bool local = options.search_mode == grfs::SearchMode::local
-            && options.max_neighbors < grfsPoints.size();
-        const int planShare = local ? 20 : 60;
-        options.progress = [&progress, planShare](int p) { progress(planShare * p / 100); };
+        options.progress = [&progress](int p) { progress(20 * p / 100); };
         const grfs::Simulator sim(grid, covariance, grfsPoints, {}, options);
 
         grfs::Workspace work;
-        work.progress = [&progress, local, planShare](int p)
-        {
-            if (p == 100)
-                return;
-            // В GRFS локальный обход узлов занимает интервал 35–80% генерации.
-            if (local && p <= 35)
-                progress(planShare + 10 * p / 35);
-            else if (local && p <= 80)
-                progress(30 + 65 * (p - 35) / 45);
-            else if (local)
-                progress(95 + (p - 80) / 5);
-            else
-                progress(planShare + (100 - planShare) * p / 100);
-        };
+        work.progress = [&progress](int p) { progress(20 + 79 * p / 100); };
         sim.generate(seed, result, work);
     }
 
@@ -315,6 +295,7 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
             value = std::clamp(value, minZ, maxZ);
     }
 
+    // Для SGS без свободных ячеек обход может не вызвать обработчик.
     progress(99);
     writeSurface(surf.buffer(), result);
     progress(100);
