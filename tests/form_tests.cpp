@@ -10,6 +10,7 @@
 #include <QDoubleSpinBox>
 #include <QLabel>
 #include <QLineEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
@@ -704,15 +705,29 @@ void externalCalcSurface() {
     data->setModelFunction(ModelFunction::EXPONENTIAL);
 
     MathStructures::GeoSurface surf;
-    GeoCalc::Solvers::ProgresSender progress;
+    GeoCalc::Solvers::ProgresSender pgp;
+    QProgressBar bar;
+    bar.setRange(0, 100);
+    std::vector<int> history;
+    int cancelAt = -1;
+    QObject::connect(&pgp, &GeoCalc::Solvers::ProgresSender::progress, &bar, [&](bool& abort, int percent) {
+        bar.setValue(percent);
+        history.push_back(bar.value());
+        abort = percent == cancelAt;
+    });
     Anizotropy axes;
     SourceTableModel source;
     DataModel model{&source, &axes, data};
+    // Четыре свободные ячейки. До завершения записи значение 100 недоступно.
+    MathStructures::GeoSurface four{4, 1};
+    model.calculateGauss(four, pgp);
+    check(history == std::vector<int>({0, 25, 50, 75, 99, 100}), "Wrong SGS progress per cell");
+
     // Проверяем отмену в каждой реально достижимой точке, включая расчёт и запись.
     const auto runWithCancellation = [&] {
-        progress = {};
-        model.calculateGauss(surf, progress);
-        const auto ticks = progress.history;
+        history.clear();
+        model.calculateGauss(surf, pgp);
+        const auto ticks = history;
         check(ticks.size() >= 4 && ticks.front() == 0 && ticks[ticks.size() - 2] == 99 && ticks.back() == 100,
               "Wrong CalcSurface progress endpoints");
         for (std::size_t i = 1; i < ticks.size(); ++i)
@@ -726,19 +741,26 @@ void externalCalcSurface() {
             check(hasTick(0, 50) && hasTick(50, 99), "No GRFS preparation or generation progress");
 
         const auto expected = surf.values;
+        bool written = false;
+        const auto recording = QObject::connect(&pgp, &GeoCalc::Solvers::ProgresSender::progress, &bar,
+            [&](bool&, int percent) {
+                if (percent == 100) written = surf.values == expected;
+            });
         std::fill(surf.values.begin(), surf.values.end(), -999.);
         const auto before = surf.values;
         for (int tick : ticks) {
-            progress.history.clear();
-            progress.cancelAt = tick;
+            history.clear();
+            cancelAt = tick;
             bool aborted = false;
-            try { model.calculateGauss(surf, progress); }
+            try { model.calculateGauss(surf, pgp); }
             catch (const std::runtime_error& e) { aborted = std::string(e.what()) == "aborted"; }
-            check(progress.last == tick && aborted == (tick < 100), "Wrong CalcSurface cancellation point");
+            check(bar.value() == tick && aborted == (tick < 100), "Wrong CalcSurface cancellation point");
             check(surf.values == (aborted ? before : expected), "CalcSurface changed the wrong surface");
         }
-        check(progress.history == ticks, "CalcSurface progress changed on retry");
-        progress = {};
+        QObject::disconnect(recording);
+        check(written, "100% arrived before the surface was written");
+        check(history == ticks, "CalcSurface progress changed on retry");
+        cancelAt = -1;
     };
 
     source.points = {{115, 200, 10, 1}, {125, 200, 14, 3}, {200, 220, 19, 1},
@@ -776,28 +798,26 @@ void externalCalcSurface() {
     data->setMinMax_Min(11);
     data->setMinMax_Max(14);
     data->setMinMax(true);
-    model.calculateGauss(surf, progress);
-    check(progress.last == 100, "CalcSurface did not finish after clipping");
+    model.calculateGauss(surf, pgp);
+    check(bar.value() == 100, "CalcSurface did not finish after clipping");
     for (std::size_t i = 0; i < saved.size(); ++i)
         check(surf.values[i] == std::clamp(saved[i], 11., 14.), "CalcSurface range changed the simulation");
     data->setMinMax(false);
     const auto clipped = surf.values;
-    progress = {};
     surf.writable = false;
     bool failed = false;
-    try { model.calculateGauss(surf, progress); }
+    try { model.calculateGauss(surf, pgp); }
     catch (const std::runtime_error&) { failed = true; }
-    check(failed && progress.last == 99 && surf.values == clipped, "CalcSurface reported a failed write as done");
+    check(failed && bar.value() == 99 && surf.values == clipped, "CalcSurface reported a failed write as done");
     surf.writable = true;
 
     // Ошибка подготовки плана не означает успешного завершения расчёта.
-    progress = {};
     const auto limit = data->getMaxEmbeddingNodes();
     data->setMaxEmbeddingNodes(1);
     failed = false;
-    try { model.calculateGauss(surf, progress); }
+    try { model.calculateGauss(surf, pgp); }
     catch (const std::length_error&) { failed = true; }
-    check(failed && progress.last < 100 && surf.values == clipped, "CalcSurface committed a failed calculation");
+    check(failed && bar.value() < 100 && surf.values == clipped, "CalcSurface committed a failed calculation");
     data->setMaxEmbeddingNodes(limit);
     // Один сигнал на процент даже при большом числе ячеек.
     MathStructures::GeoSurface large{128, 64};
@@ -805,15 +825,15 @@ void externalCalcSurface() {
     data->setMinMax(true);
     for (auto method : {Data::Method::SGS, Data::Method::GRFS}) {
         data->setMethod(method);
-        progress = {};
-        progress.cancelAt = 99;
+        history.clear();
+        cancelAt = 99;
         bool aborted = false;
-        try { model.calculateGauss(large, progress); } catch (const std::runtime_error& e) {
+        try { model.calculateGauss(large, pgp); } catch (const std::runtime_error& e) {
             aborted = std::string(e.what()) == "aborted";
         }
-        check(aborted && progress.last == 99 && large.values == std::vector<double>(8192, -999.),
+        check(aborted && bar.value() == 99 && large.values == std::vector<double>(8192, -999.),
               "CalcSurface committed a cancelled field");
-        const auto& ticks = progress.history;
+        const auto& ticks = history;
         check(ticks.size() > 25 && ticks.size() <= 100 && ticks.front() == 0,
               "CalcSurface progress does not scale with the grid");
         for (std::size_t i = 1; i < ticks.size(); ++i)
@@ -826,15 +846,15 @@ void externalCalcSurface() {
     data->setStandardDeviation(0.);
     for (auto method : {Data::Method::SGS, Data::Method::GRFS}) {
         data->setMethod(method);
-        progress.cancelAt = 99;
+        cancelAt = 99;
         const auto before = surf.values;
         bool aborted = false;
-        try { model.calculateGauss(surf, progress); } catch (const std::runtime_error& e) {
+        try { model.calculateGauss(surf, pgp); } catch (const std::runtime_error& e) {
             aborted = std::string(e.what()) == "aborted";
         }
         check(aborted && surf.values == before, "CalcSurface wrote on cancellation");
-        progress.cancelAt = -1;
-        model.calculateGauss(surf, progress);
+        cancelAt = -1;
+        model.calculateGauss(surf, pgp);
         check(surf.values == std::vector<double>(15, 50.), "Unconditional normal mean or deviation lost");
     }
 }

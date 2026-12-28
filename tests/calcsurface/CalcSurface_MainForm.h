@@ -1,6 +1,7 @@
 #pragma once
 
 // Minimal host contracts for compiling the external calculateGauss example in form_tests.
+#include <QObject>
 #include <vector>
 
 namespace MathStructures {
@@ -19,15 +20,13 @@ struct GeoSurface {
 }
 
 namespace GeoCalc::Solvers {
-struct ProgresSender {
-    int last = -1;
-    int cancelAt = -1;
-    std::vector<int> history;
-    void progress(bool& abort, int percent) {
-        history.push_back(percent);
-        last = percent;
-        abort = percent == cancelAt;
-    }
+class ProgresSender : public QObject {
+    Q_OBJECT
+public:
+    explicit ProgresSender(QObject* parent = nullptr): QObject(parent) {}
+signals:
+    void progress(bool& abort, const int percent);
+    void get_progress(int& progress);
 };
 }
 
