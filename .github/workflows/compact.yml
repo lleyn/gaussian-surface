@@ -1,0 +1,22 @@
+name: Compact C++17
+on:
+  push:
+    branches: [compact-reworked]
+    paths-ignore: ["**/*.md"]
+  pull_request:
+    branches: [compact-reworked]
+    paths-ignore: ["**/*.md"]
+permissions:
+  contents: read
+
+jobs:
+  msvc:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cmake -S . -B build -A x64 -DCOMPACT_TEST_BUNDLES=ON -DCOMPACT_BUILD_BENCHMARKS=ON
+      - run: cmake --build build --config Release --parallel 2
+      - run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
