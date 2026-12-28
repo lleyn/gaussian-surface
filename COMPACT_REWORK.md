@@ -1,5 +1,7 @@
 # План доработки SGS и GRFS
 
+> Архив ветки [`compact-reworked`](https://github.com/lleyn/gaussian-surface/tree/13ead36b3a52343b4aea944724bfa664f57ee22e). Для `compact-minimal-final` см. [новый интерфейс и команды сборки](README.md).
+
 Ветка `compact-reworked`, исходная версия [`compact` на коммите `1f0b870`](https://github.com/lleyn/gaussian-surface/tree/1f0b8706944801550429a2ecfba8ae9ce08a3ff6).
 
 Каждый алгоритм реализован в одном заголовке C++17 — [SGS](include/gaussian_surface/sgs_compact.h) и [GRFS](include/gaussian_surface/grfs_compact.h). Зависимости от Qt нет. Исходники Eigen и PocketFFT сохранены без изменений. Прежние способы вызова доступны, проверки входных данных стали строже.
