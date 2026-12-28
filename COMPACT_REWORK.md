@@ -1,6 +1,6 @@
 # План доработки SGS и GRFS
 
-> Архив ветки [`compact-reworked`](https://github.com/lleyn/gaussian-surface/tree/13ead36b3a52343b4aea944724bfa664f57ee22e). Для `compact-minimal-final` см. [новый интерфейс и команды сборки](README.md).
+> Архив ветки [`compact-reworked`](https://github.com/lleyn/gaussian-surface/tree/13ead36b3a52343b4aea944724bfa664f57ee22e). Актуальные команды сборки и подключения библиотеки приведены в [README](README.md).
 
 Ветка `compact-reworked`, исходная версия [`compact` на коммите `1f0b870`](https://github.com/lleyn/gaussian-surface/tree/1f0b8706944801550429a2ecfba8ae9ce08a3ff6).
 

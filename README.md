@@ -1,17 +1,42 @@
 # Моделирование гауссовых поверхностей
 
-SGS последовательно моделирует значения в узлах или ячейках. GRFS готовит спектральную модель один раз и генерирует реализации для разных начальных значений генератора. Оба алгоритма требуют C++17 и Eigen. Для GRFS также нужен PocketFFT. Зависимости находятся в `include/`.
+SGS последовательно моделирует значения в узлах или ячейках. GRFS готовит спектральную модель один раз и генерирует реализации для разных начальных значений генератора.
 
-## Сборка
+Ветка `compact-minimal-split` основана на [`compact-minimal-final` · `71fbed2`](https://github.com/lleyn/gaussian-surface/tree/71fbed2507bef615cd69bf1c464a5dba6b849b62). Вычисления собраны в статическую библиотеку C++17 без Qt. Заголовки приложения больше не подключают Eigen и PocketFFT. Оба пакета поставляются в `include/` и нужны только для сборки библиотеки.
 
-```sh
-cmake -S . -B build
-cmake --build build --target compact_headers
+| Назначение | Публичный заголовок | Реализация |
+|---|---|---|
+| SGS | [sgs_compact.h](include/gaussian_surface/sgs_compact.h) | [sgs_compact.cpp](src/sgs_compact.cpp) |
+| GRFS | [grfs_compact.h](include/gaussian_surface/grfs_compact.h) | [grfs_compact.cpp](src/grfs_compact.cpp) |
+| Статистика и распределения | [surface_statistics.h](include/gaussian_surface/surface_statistics.h) | [surface_statistics.cpp](src/surface_statistics.cpp) |
+
+Шаблонное [дерево поиска](include/neighbor_search.h) поддерживает произвольную размерность. Для пользовательских индексов сохранены вызовы `sgs::simulate<Search>` и `surface_grfs::BasicSimulator<Search>`. Встроенное дерево используется напрямую. Общие детали геометрии и поиска находятся в `src/geometry.h` и `src/search_index.h`.
+
+## Подключение к приложению
+
+Если каталог библиотеки называется `gaussian-surface`, добавьте в CMake проекта следующие строки после создания цели `GeoOperations`.
+
+```cmake
+add_subdirectory(gaussian-surface)
+target_link_libraries(GeoOperations PRIVATE gaussian_surface::gaussian_surface)
 ```
 
-В `build/single_include/gaussian_surface/` появятся `sgs_compact.h` и `grfs_compact.h`. Каждый файл содержит алгоритм, статистику и поиск соседей. Можно взять только нужный файл. При совместном использовании берите оба из одной сборки.
+Для `CalculateGauss` доступны и короткие имена `"sgs_compact.h"` и `"grfs_compact.h"`. Уберите старые однофайловые версии из путей поиска, в том числе из каталога формы. Если у адаптера есть проверка `__has_include`, убедитесь, что она выбирает новые заголовки. Пересоберите приложение и библиотеку одним комплектом компилятора. Буферы `Workspace::residuals` и `Workspace::local.alpha` теперь имеют тип `std::vector<double>`. GRFS обращается к ним через `Eigen::Map` без копирования.
 
-Для сборки прямо из исходников подключите цель CMake `gaussian_surface` или добавьте `include/` в путь поиска заголовков. В Linux при сборке вручную укажите `-std=c++17 -pthread`.
+При ручной сборке сохраните каталоги `include/` и `src/`. Добавьте `include/` в путь поиска, а три файла `.cpp` из таблицы компилируйте по отдельности. Для коротких имён заголовков также укажите `include/gaussian_surface/`. В Linux пример ниже можно собрать так.
+
+```sh
+g++ -std=c++17 -O2 -Iinclude main.cpp src/sgs_compact.cpp src/grfs_compact.cpp src/surface_statistics.cpp -pthread -o example
+```
+
+Для MinGW с GCC CMake задаёт `-Wa,-mbig-obj`, для MSVC — `/bigobj`. Эти параметры действуют внутри библиотеки. CMake собирает алгоритмы по отдельности даже при включённом в приложении `CMAKE_UNITY_BUILD`.
+
+## Сборка библиотеки отдельно
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --target gaussian_surface
+```
 
 ## Передача поверхности по ссылке
 
@@ -86,14 +111,14 @@ void calculate(bool use_sgs, const std::atomic_bool& cancelled, void (*show)(int
 
 ## Внешние проверки
 
-По умолчанию собираются только заголовки. Чтобы проверить их, выполните
+По умолчанию собирается только библиотека. Для полного набора проверок выполните
 
 ```sh
-cmake -S . -B build/tests -DBUILD_TESTING=ON -DCOMPACT_TEST_BUNDLES=ON -DCOMPACT_EXTENDED_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build/tests -DBUILD_TESTING=ON -DCOMPACT_EXTENDED_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build/tests --config Release --parallel 2
 ctest --test-dir build/tests -C Release --output-on-failure --no-tests=error
 ```
 
-Тесты и программы измерения производительности находятся в [tests/](tests). Чтобы собрать программы замеров, добавьте `-DCOMPACT_BUILD_BENCHMARKS=ON`. Для проверки исходных заголовков отключите `COMPACT_TEST_BUNDLES`.
+Тесты и программы измерения производительности находятся в [tests/](tests). Чтобы собрать программы замеров, добавьте `-DCOMPACT_BUILD_BENCHMARKS=ON`.
 
 Изменения в проверках входов и сценарии численной устойчивости описаны в [STABILITY.md](STABILITY.md).

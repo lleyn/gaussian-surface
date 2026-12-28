@@ -1,6 +1,10 @@
 #include <gaussian_surface/grfs_compact.h>
 #include <gaussian_surface/sgs_compact.h>
 
+#if defined(EIGEN_WORLD_VERSION) || defined(POCKETFFT_HDRONLY_H)
+#error "The public SGS and GRFS headers must not include Eigen or PocketFFT"
+#endif
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -283,8 +287,8 @@ void check_aliasing() {
                                    "GRFS: принята запись поверх тренда");
     rejects<std::invalid_argument>([&] { borrowed.generate(3, trend, work); },
                                    "GRFS: принята запись поверх тренда с Workspace");
-    for (auto* buffer :
-         {&work.rows, &work.projection_nodes, &work.local.pair_covariance, &work.local.next_pairs}) {
+    for (auto* buffer : {&work.rows, &work.projection_nodes, &work.residuals, &work.local.alpha,
+                         &work.local.pair_covariance, &work.local.next_pairs}) {
         rejects<std::invalid_argument>([&] { borrowed.generate(3, *buffer, work); },
                                        "GRFS: принята запись поверх рабочего буфера");
         *buffer = trend;
