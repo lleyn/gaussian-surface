@@ -240,6 +240,16 @@ void check_failures() {
     } catch (const std::out_of_range&) {
     }
 
+    sgs::Options fixed;
+    fixed.distribution = sgs::Distribution::normal;
+    fixed.mean = 1.e308;
+    fixed.standard_deviation = 0.;
+    try {
+        sgs::simulate_surface({1, 1}, {1.e308}, {}, field, fixed);
+        throw std::runtime_error("SGS: принято несовместимое с базой постоянное смещение");
+    } catch (const std::invalid_argument&) {
+    }
+
     input.hard.clear();
     input.options.estimate_correlation = true;
     try {

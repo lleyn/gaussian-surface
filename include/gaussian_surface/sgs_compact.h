@@ -1053,11 +1053,14 @@ private:
         if (path_.empty()) {
             return;
         }
-        // Обратное преобразование даст одну и ту же отметку при любом балле.
-        if (scores_ && scores_->constant()) {
+        // Постоянное смещение сразу даёт итоговые отметки без обратного преобразования.
+        if (const auto offset = scores_ ? scores_->constant() : std::nullopt) {
             for (auto cell : path_) {
-                values_[cell] = 0.;
+                const double z = *offset + (base_ ? (*base_)[cell] : 0.);
+                require(std::isfinite(z), "SGS: Сумма базы и постоянного смещения вне диапазона double");
+                values_[cell] = z;
             }
+            path_.clear();
             return;
         }
 

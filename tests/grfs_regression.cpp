@@ -163,6 +163,8 @@ void check_copy_and_buffers() {
     using Simulator = grfs::BasicSimulator<NonCopyableTree>;
     static_assert(std::is_nothrow_copy_constructible_v<Simulator>);
     static_assert(std::is_nothrow_move_constructible_v<Simulator>);
+    static_assert(!std::is_constructible_v<Simulator, grfs::Grid, grfs::Covariance, std::vector<grfs::Point>,
+                                           const std::vector<double>&&>);
     const grfs::Grid grid{12, 16};
     const std::vector<grfs::Point> points{{2., 2., 1.}, {3., 1., 0.}, {6., 6., 3.}};
     grfs::Options options;
@@ -308,6 +310,16 @@ void check_aliasing() {
 void check_validation() {
     const grfs::Grid grid{8, 8};
     grfs::Options options;
+    options.distribution = grfs::Distribution::empirical;
+    rejects<std::invalid_argument>(
+        [&] { (void)grfs::Simulator({2, 1}, {}, {{.5, 0., 1.}}, {1.e16, 1.e16}, options); },
+        "GRFS: принята межузловая отметка, потерянная при вычитании тренда");
+    options.distribution = grfs::Distribution::normal;
+    options.mean = 1.e308;
+    options.standard_deviation = 0.;
+    rejects<std::invalid_argument>([&] { (void)grfs::Simulator({1, 1}, {}, {}, {1.e308}, options); },
+                                   "GRFS: принято несовместимое с трендом постоянное смещение");
+    options = {};
     options.minimum_relative = true;
     rejects<std::invalid_argument>([&] { (void)grfs::Simulator(grid, {}, {}, {}, options); },
                                    "GRFS: относительный минимум без границы");

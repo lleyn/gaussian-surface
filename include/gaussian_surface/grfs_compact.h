@@ -12,6 +12,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1043,7 +1044,7 @@ public:
 class BoundConstraints {
     // Пороги для решения с нормированными строками H. Оставляем запас
     // для двух проекций и игнорируем практически нулевые направления
-    // (длина ≤ 1e-12) при выборе шага. Финальная привязка проверяется отдельно.
+    // (длина ≤ 1e-12) при выборе шага.
     static constexpr double bound_tolerance = 1.e-13;
     static constexpr double min_multiplier_rate = 1.e-14;
     static constexpr double min_direction_norm_squared = 1.e-24;
@@ -1715,6 +1716,28 @@ template <class Search> class PreparedData {
     double scale_;
     double mean_;
 
+    // При нулевом разбросе отметки заданы входными данными и от seed не зависят.
+    void validate_constant(double offset) const {
+        for (double z : trend_) {
+            require(std::isfinite(z + offset),
+                    "GRFS: Сумма тренда и постоянного смещения вне диапазона double");
+        }
+        for (const auto& p : points_) {
+            if (p.count == 1) {
+                continue;
+            }
+            double value = 0.;
+            double scale = std::abs(p.target);
+            for (const auto& node : p) {
+                const double term = node.weight * (offset + (trend_.empty() ? 0. : trend_[node.index]));
+                value += term;
+                scale = (std::max)(scale, std::abs(term));
+            }
+            require(std::abs(value - p.target) <= 64. * std::numeric_limits<double>::epsilon() * scale,
+                    "GRFS: Межузловая отметка несовместима с трендом и постоянным смещением");
+        }
+    }
+
     void prepare_targets(const Options& opt) {
         if (!transform_ && trend_.empty() && !points_.empty() &&
             (!opt.mean || opt.kriging == Kriging::ordinary)) {
@@ -1791,6 +1814,7 @@ public:
             transform_.emplace(opt, detrended_, residual_errors(points_, trend_));
             constant_ = transform_->constant();
             if (constant_) {
+                validate_constant(*constant_);
                 return;
             }
         }
@@ -1857,11 +1881,8 @@ public:
 
     // Переданный по ссылке тренд должен оставаться неизменным и жить дольше всех копий плана.
     BasicSimulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points,
-                   const std::vector<double>& trend, const Options& options = {})
-        : prepared_(std::make_shared<const Prepared>(grid, covariance, points, options, &trend)) {}
-
-    BasicSimulator(Grid, const Covariance&, const std::vector<Point>&, const std::vector<double>&&,
-                   const Options& = {}) = delete;
+                   std::reference_wrapper<const std::vector<double>> trend, const Options& options = {})
+        : prepared_(std::make_shared<const Prepared>(grid, covariance, points, options, &trend.get())) {}
 
     void generate(std::uint64_t seed, std::vector<double>& field, Workspace& work) const {
         if (!prepared_) {
