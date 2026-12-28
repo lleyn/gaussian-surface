@@ -129,6 +129,10 @@ public:
         }
         // Если квадрат теряет точность, сравниваем сами длины. Формат ключа сохраняем.
         search_subtree<false>(target, query.count, query.radius, factor, out);
+        if (!out.empty() && std::isinf(out.front().first) &&
+            out.size() < nodes_[nodes_.size() / 2].active_count) {
+            select_distant(target, out);
+        }
         if constexpr (D != 2) {
             for (auto& candidate : out) {
                 candidate.first = length_key<D>(candidate.first);
@@ -305,6 +309,34 @@ private:
             length = std::hypot(length, a[d] - b[d]);
         }
         return length;
+    }
+
+    // Сюда попадаем только при неограниченном радиусе, когда даже длина
+    // k-го соседа больше DBL_MAX. Все конечные длины уже отобраны.
+    void select_distant(const Point& target, Candidates& out) const {
+        const auto count = out.size();
+        while (!out.empty() && std::isinf(out.front().first)) {
+            std::pop_heap(out.begin(), out.end());
+            out.pop_back();
+        }
+        Candidates distant;
+        // Масштабируем до вычитания. Даже противоположные координаты
+        // у границы double оставляют запас для многомерной нормы.
+        const double scale = std::ldexp(.25, -std::ilogb(std::sqrt(static_cast<double>(D))));
+        for (const auto& node : nodes_) {
+            if (!node.active || std::isfinite(distance(target, node.position))) {
+                continue;
+            }
+            double length = 0.;
+            for (std::size_t d = 0; d < D; ++d) {
+                length = std::hypot(length, target[d] * scale - node.position[d] * scale);
+            }
+            keep_nearest({length, node.id}, count - out.size(), distant);
+        }
+        for (const auto& candidate : distant) {
+            out.emplace_back(std::numeric_limits<double>::infinity(), candidate.second);
+        }
+        std::make_heap(out.begin(), out.end());
     }
 
     // Сначала обходим ближнюю половину. Её соседи могут сузить область поиска.

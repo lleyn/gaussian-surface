@@ -75,6 +75,23 @@ void check_observations() {
             check_binding({32, 32}, model, options, {{2.001, 2., 0.}}, 10000.);
         }
     }
+    // Верхняя граница фиксирует всю опору, включая четыре узла внутри ячейки.
+    for (double scale : {1., std::ldexp(1., -400)}) {
+        grfs::Options limits;
+        limits.distribution = grfs::Distribution::normal;
+        limits.minimum = -2. * scale;
+        limits.maximum = 0.;
+        limits.mean = -scale;
+        limits.standard_deviation = scale;
+        const grfs::Simulator single({2, 2}, {}, {{.25, .75, 0.}}, {}, limits);
+        const grfs::Simulator block({3, 1}, {}, {{.5, 0., 0.}, {1.5, 0., -scale}}, {}, limits);
+        for (std::uint64_t seed = 1; seed <= 8; ++seed) {
+            check(single.generate(seed) == std::vector<double>(4, 0.), "GRFS: опора на верхней границе");
+            const auto field = block.generate(seed);
+            check(field[0] == 0. && field[1] == 0. && std::abs(field[2] / scale + 2.) < 1.e-13,
+                  "GRFS: общая опора на верхней границе");
+        }
+    }
     try {
         grfs::Simulator invalid({2, 1}, {}, {{.5, 0., 0.}, {.5, 0., 1.}});
         throw std::runtime_error("GRFS: пропущен конфликт значений");

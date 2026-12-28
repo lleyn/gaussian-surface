@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cmake -S . -B build -A x64 -DCOMPACT_TEST_BUNDLES=ON -DCOMPACT_BUILD_BENCHMARKS=ON
+      - run: cmake -S . -B build -A x64 -DCOMPACT_TEST_BUNDLES=ON -DCOMPACT_BUILD_BENCHMARKS=ON -DCOMPACT_EXTENDED_TESTS=ON
       - name: Build and check project warnings
         shell: pwsh
         run: |
@@ -29,4 +29,12 @@ jobs:
               Write-Output "::warning::$($warning.Line)"
           }
           if ($warnings) { throw 'MSVC warnings in project code' }
-      - run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+      - name: Run regressions and full stability suite
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) {
+              Select-String -Path build/Testing/Temporary/LastTest.log -Pattern '^FAIL\s' |
+                  Select-Object -First 10 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+              exit 1
+          }

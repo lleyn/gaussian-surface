@@ -309,15 +309,22 @@ class Anisotropy {
 
 public:
     explicit Anisotropy(const Structure& s) : ranges_(s.major_range, s.minor_range) {
-        const double angle = std::remainder(s.azimuth_deg, 360.) * constants::radians_per_degree;
-        const double sine = std::sin(angle);
-        const double cosine = std::cos(angle);
+        const auto [sine, cosine] = gaussian_surface::detail::sincos_degrees(s.azimuth_deg);
         axes_ << sine, cosine, cosine, -sine;
     }
 
     Eigen::Vector2d normalized(double x, double y) const {
         // Делим после поворота. Обратная величина малой дальности может переполниться.
-        return (axes_ * Eigen::Vector2d(x, y)).cwiseQuotient(ranges_);
+        const Eigen::Vector2d lag(x, y);
+        if (lag.cwiseAbs().maxCoeff() > (std::numeric_limits<double>::max)() / 2.) {
+            Eigen::Vector2d result;
+            for (Eigen::Index i = 0; i < result.size(); ++i) {
+                result[i] =
+                    gaussian_surface::detail::normalized_sum(ranges_[i], axes_(i, 0) * x, axes_(i, 1) * y);
+            }
+            return result;
+        }
+        return (axes_ * lag).cwiseQuotient(ranges_);
     }
 
     double extent(int axis) const {
@@ -1178,9 +1185,12 @@ class BoundConstraints {
     Violation largest_violation(const Values& x) const {
         Violation worst;
         for (std::size_t i = 0; i < x.size(); ++i) {
-            const double delta = std::clamp(x[i], lower_, upper_) - x[i];
+            const double bound = std::clamp(x[i], lower_, upper_);
+            const double delta = bound - x[i];
             const double error = std::abs(delta);
-            if (error > worst.distance && error > bound_tolerance * (1. + std::abs(x[i]))) {
+            // При смене единиц порог должен меняться вместе с длиной шага.
+            const double scale = (std::max)(std::abs(x[i]), std::abs(bound));
+            if (error > worst.distance && error > bound_tolerance * scale) {
                 worst = {i, std::copysign(1., delta), error};
             }
         }
@@ -1273,6 +1283,20 @@ class BoundConstraints {
         }
     }
 
+    // Выпуклая комбинация достигает границы только при равенстве всех
+    // участвующих узлов этой границе. Убираем остаток округления проекции.
+    bool pin_boundary(const Constraint& p, double target, Values& field) const {
+        if (target != lower_ && target != upper_) {
+            return false;
+        }
+        for (const auto& node : p) {
+            if (node.weight > 0.) {
+                field[node.index] = target;
+            }
+        }
+        return true;
+    }
+
 public:
     explicit BoundConstraints(const ScoreTransform* bounds)
         : lower_(bounds ? bounds->lower : -std::numeric_limits<double>::infinity()),
@@ -1280,7 +1304,7 @@ public:
 
     bool limited() const noexcept { return std::isfinite(lower_) || std::isfinite(upper_); }
 
-    void apply(const ObservationOperator& H, const GramSystem& G, Values& x,
+    void apply(const ObservationOperator& H, const GramSystem& G, const Vector& z, Values& x,
                GenerationDiagnostics* report) const {
         if (!limited()) {
             return;
@@ -1289,11 +1313,17 @@ public:
         for (double& value : x) {
             value = std::clamp(value, lower_, upper_);
         }
+        for (std::size_t i = 0; i < H.rows.size(); ++i) {
+            pin_boundary(H.rows[i], z[static_cast<Eigen::Index>(i)], x);
+        }
     }
 
     // Одна точка. Распределяем ошибку между узлами, которым ещё можно двигаться.
     void bind_one(const Constraint& p, double target, Values& field, bool refine,
                   GenerationDiagnostics* report) const {
+        if (pin_boundary(p, target, field)) {
+            return;
+        }
         for (std::size_t pass = 0; pass < (refine ? p.count : 1); ++pass) {
             const double error = target - p.evaluate(field);
             // Останавливаем поправки на уровне одного шага double в масштабе опор.
@@ -1389,7 +1419,7 @@ class Projection {
             }
             correct(z, x, refine ? 2 : 1, report);
             if (refine) {
-                bounds.apply(ObservationOperator{rows}, G, x, report);
+                bounds.apply(ObservationOperator{rows}, G, z, x, report);
                 verify(z, x);
             }
         }

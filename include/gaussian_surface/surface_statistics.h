@@ -95,6 +95,34 @@ inline void validate_axis(std::size_t count, double first, double step, const ch
     }
 }
 
+// Сначала выделяем четверти оборота в градусах. Так на осях нет
+// остатка cos(π/2), который усиливается отношением полуосей.
+[[nodiscard]] inline std::pair<double, double> sincos_degrees(double degrees) noexcept {
+    int quadrant = 0;
+    const double radians = std::remquo(degrees, 90., &quadrant) * constants::radians_per_degree;
+    const double s = std::sin(radians);
+    const double c = std::cos(radians);
+    switch (static_cast<unsigned>(quadrant) % 4) {
+        case 1:
+            return {c, -s};
+        case 2:
+            return {-s, -c};
+        case 3:
+            return {-c, s};
+        default:
+            return {s, c};
+    }
+}
+
+// Только для экстремальных лагов. Масштабируем отдельную проекцию,
+// чтобы на другой оси сохранить субнормальные смещения и дальности.
+[[nodiscard]] inline double normalized_sum(double range, double x, double y, double z = 0.) noexcept {
+    if ((std::max)({std::abs(x), std::abs(y), std::abs(z)}) > (std::numeric_limits<double>::max)() / 4.) {
+        return ((x * .25 + y * .25 + z * .25) / range) * 4.;
+    }
+    return (x + y + z) / range;
+}
+
 // Обе модели задают дальность и ориентацию при нормировании лага.
 // Разные типы перечислений остаются частью существующего API.
 template <class Kernel> [[nodiscard]] inline double structured_correlation(Kernel kernel, double r2) {
@@ -411,16 +439,11 @@ public:
         }
 
         // При z = −35 вероятность ещё порядка 10⁻²⁶⁸. Дальше считаем логарифм по ряду.
-        constexpr double series_cutoff = -35.;
-        if (z >= series_cutoff) {
+        if (z >= -tail_cutoff) {
             return std::log(cdf(z));
         }
 
-        // Коэффициенты ряда по 1/z² — произведения нечётных чисел с чередованием знака.
-        constexpr double tail_coefficients[] = {-945., 105., -15., 3., -1.};
-        const double t = 1. / z / z;
-        const double correction = t * polynomial(t, tail_coefficients);
-        return -.5 * z * z - std::log(-z) - log_sqrt_two_pi + std::log1p(correction);
+        return -.5 * z * z - std::log(-z) - log_sqrt_two_pi + log_tail_factor(-z);
     }
 
     // Обратная функция для log_cdf. На входе ln(p), на выходе обычный квантиль.
@@ -488,6 +511,16 @@ public:
     [[nodiscard]] static double logProbability(double lo, double hi) { return log_probability(lo, hi); }
 
 private:
+    friend class ScoreTransform;
+    static constexpr double tail_cutoff = 35.;
+
+    // ln(x Φ(−x) / φ(x)) для x ≥ 35. Первый отброшенный член ≤ 4 × 10⁻¹⁷.
+    static double log_tail_factor(double x) {
+        constexpr double coefficients[] = {10395., -945., 105., -15., 3., -1.};
+        const double t = 1. / x / x;
+        return std::log1p(t * polynomial(t, coefficients));
+    }
+
     // Схема Горнера. Коэффициенты идут от старшей степени к свободному члену.
     template <std::size_t N> static double polynomial(double x, const double (&coefficients)[N]) {
         double value = coefficients[0];
@@ -582,6 +615,9 @@ class ScoreTransform {
     double log_mass_ = 0.;
     bool truncated_ = false;
     bool narrow_ = false;
+    // В далёком хвосте масса нормирована на вероятность за ближней границей.
+    double tail_start_ = 0.;
+    double log_tail_end_ = 0.;
     double slope_ = 0.;
     double curvature_ = 0.;
 
@@ -687,6 +723,9 @@ public:
         if (!truncated_) {
             return restore(score);
         }
+        if (std::isinf(score)) {
+            return score > 0. ? upper : lower;
+        }
         if (narrow_) {
             const bool right = score > 0.;
             const double p = StandardNormal::cdf(-std::abs(score));
@@ -697,6 +736,10 @@ public:
                 t = p - probability_offset(t, right);
             }
             return right ? std::fma(t, lower - upper, upper) : std::fma(t, upper - lower, lower);
+        }
+
+        if (tail_start_ > 0.) {
+            return tail_value(score);
         }
 
         // У правой границы работаем с вероятностью превышения, у левой — с обычной.
@@ -746,6 +789,54 @@ private:
         return t * (1. - t) * (slope / 2. + curvature_ * (1. - 2. * t) / 12.) / (1. + curvature_ / 24.);
     }
 
+    // ln(Φ(−a−v) / Φ(−a)), a ≥ 35. Храним расстояние v от ближнего
+    // края отдельно. Сами числа a и a+v могут совпасть после округления.
+    static double log_tail_ratio(double a, double v) {
+        return -v * (a + .5 * v) - std::log1p(v / a) +
+               (StandardNormal::log_tail_factor(a + v) - StandardNormal::log_tail_factor(a));
+    }
+
+    double tail_value(double score) const {
+        const bool right = lower_z_ > 0.;
+        const double u = right ? score : -score;
+        // R(v) = 1 − Φ(u) (1 − R(width)). Справа сохраняем малый остаток Φ(−u).
+        const double target = u <= 0. ? std::log1p(-StandardNormal::cdf(u) * mass_)
+                                      : log_sum(log_tail_end_, log_mass_ + StandardNormal::log_cdf(-u));
+        if (!std::isfinite(target)) {
+            return right ? upper : lower;
+        }
+        // Начинаем с решения a v + v²/2 = −target и уточняем по логарифму
+        // отношения хвостов. Производная равна −φ(a+v)/Φ(−a−v).
+        const double a = tail_start_;
+        double v = -target / (.5 * a + std::hypot(.5 * a, std::sqrt(-.5 * target)));
+        constexpr int refinement_steps = 3;
+        for (int i = 0; i < refinement_steps; ++i) {
+            const double x = a + v;
+            v += (log_tail_ratio(a, v) - target) * std::exp(StandardNormal::log_tail_factor(x)) / x;
+        }
+        const double value = right ? std::fma(sd_, v, lower) : std::fma(-sd_, v, upper);
+        return std::clamp(value, lower, upper);
+    }
+
+    double tail_score(double value) const {
+        const bool right = lower_z_ > 0.;
+        const double v = (right ? value - lower : upper - value) / sd_;
+        const double log_r = log_tail_ratio(tail_start_, v);
+        const double p = -std::expm1(log_r) / mass_;
+        double q;
+        if (p <= .5) {
+            q = StandardNormal::quantile(p);
+        } else if (std::isinf(log_r)) {
+            q = std::numeric_limits<double>::infinity();
+        } else {
+            // Отсчитываем остаток от самой точки, чтобы не вычитать близкие массы.
+            const double w = (right ? upper - value : value - lower) / sd_;
+            const double rest = -std::expm1(log_tail_ratio(tail_start_ + v, w));
+            q = -StandardNormal::log_quantile(log_r + std::log(rest) - log_mass_);
+        }
+        return right ? q : -q;
+    }
+
     double truncated_score(double value) const {
         // Конечной границе даём конечный балл с запасом. Свободный хвост не ограничиваем.
         constexpr double min_boundary_magnitude = 8.;
@@ -763,6 +854,9 @@ private:
             const double t = (right ? upper - value : value - lower) / (upper - lower);
             const double q = StandardNormal::quantile(t + probability_offset(t, right));
             return std::clamp(right ? -q : q, low_score, high_score);
+        }
+        if (tail_start_ > 0.) {
+            return std::clamp(tail_score(value), low_score, high_score);
         }
         const double z = standardize(value);
         if (z <= lower_z_) {
@@ -816,9 +910,14 @@ private:
             return endpoint;
         }
         const double range = stats.maximum - stats.minimum;
-        const double margin = std::isfinite(range)
-                                  ? range * (percent / 100.)
-                                  : (stats.maximum * 0.5 - stats.minimum * 0.5) * (percent / 50.);
+        // Деление субнормального процента на 100 может обнулить представимый
+        // отступ. Умножаем мантиссы, затем восстанавливаем общий порядок.
+        const bool halved = !std::isfinite(range);
+        const double span = halved ? stats.maximum * .5 - stats.minimum * .5 : range;
+        int span_exp = 0;
+        int percent_exp = 0;
+        const double product = std::frexp(span, &span_exp) * std::frexp(percent, &percent_exp);
+        const double margin = std::ldexp(product / 100., span_exp + percent_exp + (halved ? 1 : 0));
         const double bound = low ? endpoint - margin : endpoint + margin;
         if (!std::isfinite(bound)) {
             throw std::overflow_error("Распределение: переполнение относительной границы");
@@ -910,6 +1009,19 @@ private:
         const double end = i < ranks_.size() ? ranks_[i] : 1.;
         const double left = i ? values_[i - 1] : lower;
         const double right = i < values_.size() ? values_[i] : upper;
+        // Φ(Φ⁻¹(p)) может отличаться от ранга на несколько единиц округления.
+        // Вблизи узла проверяем сам балл, чтобы не переносить эту ошибку на
+        // интервал между сильно различающимися значениями выборки.
+        const auto at_rank = [p, score](double rank) {
+            constexpr double margin = 64. * std::numeric_limits<double>::epsilon();
+            return std::abs(p - rank) <= margin && score == StandardNormal::quantile(rank);
+        };
+        if (i && at_rank(start)) {
+            return left;
+        }
+        if (i < ranks_.size() && at_rank(end)) {
+            return right;
+        }
         const double fraction = (p - start) / (end - start);
         return std::clamp((1. - fraction) * left + fraction * right, lower, upper);
     }
@@ -925,6 +1037,14 @@ private:
             narrow_ = true;
             slope_ = (lower_z_ + width / 2.) * width;
             curvature_ = slope_ * slope_ - width * width;
+            return;
+        }
+        const double near_z = (std::max)(lower_z_, -upper_z_);
+        if (near_z >= StandardNormal::tail_cutoff && std::isfinite(near_z)) {
+            tail_start_ = near_z;
+            log_tail_end_ = log_tail_ratio(near_z, width);
+            mass_ = -std::expm1(log_tail_end_);
+            log_mass_ = std::log(mass_);
             return;
         }
         lower_tail_ = StandardNormal::cdf(lower_z_);

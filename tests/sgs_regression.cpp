@@ -279,6 +279,17 @@ void check_conditioning() {
     }
 }
 
+void check_axes() {
+    const double longest = (std::numeric_limits<double>::max)();
+    const double shortest = std::numeric_limits<double>::denorm_min();
+    for (double angle : {-450., -90., 90., 270., 450.}) {
+        const sgs::Covariance model{0., {{sgs::Kernel::gaussian, 1., {{longest, shortest, 1.}, angle}}}};
+        check(std::abs(model.value({longest, 0., 0.}) - .05) < 1.e-15, "SGS: поворот большой полуоси");
+        check(std::abs(model.value({longest, shortest, 0.}) - .0025) < 1.e-15,
+              "SGS: потеря малой компоненты при масштабировании");
+    }
+}
+
 void check_threads() {
     sgs::SimulationInput input;
     input.grid = {17, 19, 3};
@@ -304,5 +315,6 @@ void check_sgs() {
     check_diagnostics();
     check_failures();
     check_conditioning();
+    check_axes();
     check_threads();
 }

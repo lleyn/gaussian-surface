@@ -258,24 +258,24 @@ public:
         require(ranges_.allFinite() && ranges_.minCoeff() > 0 && std::isfinite(e.azimuth_deg) &&
                     std::isfinite(e.dip_deg) && std::isfinite(e.roll_deg),
                 "SGS: Неверно заданы полуоси или углы поворота эллипсоида");
-        const auto radians = [](double angle) {
-            return std::remainder(angle, 360.) * constants::radians_per_degree;
-        };
-        const double az = radians(e.azimuth_deg);
-        const double dip = radians(e.dip_deg);
-        const double roll = radians(e.roll_deg);
-        const double sa = std::sin(az);
-        const double ca = std::cos(az);
-        const double sd = std::sin(dip);
-        const double cd = std::cos(dip);
-        const double sr = std::sin(roll);
-        const double cr = std::cos(roll);
+        const auto [sa, ca] = gaussian_surface::detail::sincos_degrees(e.azimuth_deg);
+        const auto [sd, cd] = gaussian_surface::detail::sincos_degrees(e.dip_deg);
+        const auto [sr, cr] = gaussian_surface::detail::sincos_degrees(e.roll_deg);
         axes_ << sa * cd, ca * cd, -sd, -ca * cr + sa * sd * sr, sa * cr + ca * sd * sr, cd * sr,
             ca * sr + sa * sd * cr, -sa * sr + ca * sd * cr, cd * cr;
     }
 
     // После поворота и деления на полуоси эллипсоид превращается в единичный шар.
     Vector normalize(const Vector& lag) const {
+        // Даже для конечных компонент их сумма при повороте может переполниться.
+        if (lag.cwiseAbs().maxCoeff() > (std::numeric_limits<double>::max)() / 4.) {
+            Vector result;
+            for (Eigen::Index i = 0; i < result.size(); ++i) {
+                result[i] = gaussian_surface::detail::normalized_sum(
+                    ranges_[i], axes_(i, 0) * lag.x(), axes_(i, 1) * lag.y(), axes_(i, 2) * lag.z());
+            }
+            return result;
+        }
         const Vector local = axes_.col(0) * lag.x() + axes_.col(1) * lag.y() + axes_.col(2) * lag.z();
         return local.cwiseQuotient(ranges_);
     }
@@ -880,16 +880,37 @@ private:
         }
     }
 
-    // R = L Lᵀ. Решаем L u = r, L v = d и только для обычного кригинга L w = 1.
-    static void whiten(Block R, Block rhs, std::size_t cell) {
-        Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> chol(R);
-        // R имеет единичную диагональ. Поворотный элемент порядка n·epsilon
-        // неотличим от ошибки вычитания скалярного произведения при факторизации.
-        const double pivot_floor = static_cast<double>(R.rows()) * std::numeric_limits<double>::epsilon();
-        if (chol.info() != Eigen::Success || !(R.diagonal().minCoeff() > std::sqrt(pivot_floor))) {
+    static void check_pivot(bool valid, std::size_t cell) {
+        if (!valid) {
             throw std::runtime_error("SGS: вырожденная или плохо обусловленная матрица корреляций, ячейка " +
                                      std::to_string(cell));
         }
+    }
+
+    // R = L Lᵀ. Решаем L u = r, L v = d и только для обычного кригинга L w = 1.
+    static void whiten(Block R, Block rhs, std::size_t cell) {
+        // R имеет единичную диагональ. Поворотный элемент порядка n·epsilon
+        // неотличим от ошибки вычитания скалярного произведения при факторизации.
+        const double pivot_floor = static_cast<double>(R.rows()) * std::numeric_limits<double>::epsilon();
+        if (R.rows() == 2) {
+            // Собственные векторы (1, ±1) известны точно. При ρ ≈ 1 разность
+            // равных правых частей остаётся нулём до деления на малый корень.
+            const double rho = R(1, 0);
+            check_pivot((1. - rho) * (1. + rho) > pivot_floor, cell);
+            const double sum_scale = std::sqrt(.5 / (1. + rho));
+            const double diff_scale = std::sqrt(.5 / (1. - rho));
+            for (Eigen::Index j = 0; j < rhs.cols(); ++j) {
+                const double a = rhs(0, j);
+                const double b = rhs(1, j);
+                const double sum = a + b;
+                const double diff = a - b;
+                rhs(0, j) = std::isfinite(sum) ? sum * sum_scale : a * sum_scale + b * sum_scale;
+                rhs(1, j) = std::isfinite(diff) ? diff * diff_scale : a * diff_scale - b * diff_scale;
+            }
+            return;
+        }
+        Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> chol(R);
+        check_pivot(chol.info() == Eigen::Success && R.diagonal().minCoeff() > std::sqrt(pivot_floor), cell);
         for (Eigen::Index j = 0; j < rhs.cols(); ++j) {
             auto column = rhs.col(j);
             chol.matrixL().solveInPlace(column);

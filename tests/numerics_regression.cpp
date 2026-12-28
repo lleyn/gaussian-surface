@@ -117,6 +117,50 @@ void check_transforms() {
     rejects<std::invalid_argument>([&] { (void)marginal::ScoreTransform(opt, data, {0., nan_value}); });
 }
 
+void check_remote_tails() {
+    // При μ = ±10¹⁶, σ = 10⁸ и |x| ≤ 1 множитель exp(−x²/(2σ²))
+    // отличается от 1 не более чем на 5·10⁻¹⁷. Остаток интегрируется точно.
+    for (double sign : {-1., 1.}) {
+        Options opt;
+        opt.mean = sign * 1.e16;
+        opt.standard_deviation = 1.e8;
+        opt.minimum = -1.;
+        opt.maximum = 1.;
+        const marginal::ScoreTransform tail(opt, {});
+        for (double score : {-3., -1., 0., 1., 3.}) {
+            const double p = Normal::cdf(sign * score);
+            const double expected = sign * (std::log1p(p * std::expm1(2.)) - 1.);
+            check(std::abs(tail.inverse(score) - expected) < 2.e-14, "Квантиль на далёком интервале");
+            check(std::abs(tail.forward(expected) - score) < 2.e-12, "Балл на далёком интервале");
+        }
+        if (sign > 0.) {
+            opt.minimum.reset();
+        } else {
+            opt.maximum.reset();
+        }
+        const marginal::ScoreTransform one_sided(opt, {});
+        check(std::abs(one_sided.inverse(0.) - sign * (1. - std::log(2.))) < 2.e-14,
+              "Медиана при одностороннем усечении");
+        const double x = one_sided.inverse(-sign * 40.);
+        check(std::abs(one_sided.forward(x) + sign * 40.) < 1.e-12, "Исчезла малая вероятность хвоста");
+    }
+}
+
+void check_extreme_ranks() {
+    Options opt;
+    opt.distribution = marginal::Distribution::empirical;
+    const std::vector<double> data{-1.e100, -8., -8., 0., 2., 4., 8., 1.e100};
+    const marginal::ScoreTransform transform(opt, data);
+    for (double x : data) {
+        check(transform.inverse(transform.forward(x)) == x, "Изменилось значение табличного ранга");
+    }
+    check(transform.inverse(0.) == 1., "Нарушена интерполяция между рангами");
+    opt.maximum = smallest;
+    opt.maximum_relative = true;
+    const marginal::ScoreTransform relative(opt, {-largest, 0.});
+    check(relative.upper == (largest * smallest) / 100., "Малый отступ верхней границы");
+}
+
 void check_search() {
     using namespace neighbor_search;
     KdTree<2> tree;
@@ -155,6 +199,24 @@ void check_search() {
     }
     rejects<std::invalid_argument>([&] { tree.nearest_indices({nan_value, 0.}, {1}, candidates, ids); });
     rejects<std::invalid_argument>([&] { tree.nearest({0., 0.}, {1, -1.}, candidates); });
+    KdTree<3> distant;
+    distant.add({largest, largest, 0.}, 0);
+    distant.add({.5 * largest, 0., 0.}, 1);
+    distant.add({.5 * largest, 0., 0.}, 2);
+    distant.add({.25 * largest, 0., 0.}, 3, false);
+    distant.add({-largest, 1., 0.}, 4);
+    distant.build();
+    const Position<3> origin{-largest, 0., 0.};
+    distant.nearest(origin, {2}, candidates);
+    std::sort(candidates.begin(), candidates.end());
+    check(candidates == Candidates{{1., 4}, {infinity, 1}}, "Порядок расстояний за пределами double");
+    distant.activate({.25 * largest, 0., 0.}, 3);
+    distant.nearest_indices(origin, {2}, candidates, ids);
+    std::sort(ids.begin(), ids.end());
+    check(ids == std::vector<std::size_t>{3, 4}, "Активация далёкой точки");
+    distant.nearest(origin, {2, largest}, candidates);
+    check(candidates == Candidates{{1., 4}}, "Далёкая точка за пределами радиуса");
+
     KdTree<3> small;
     small.add({2.e-200, 0., 0.}, 0);
     small.add({1.e-200, 0., 0.}, 1);
@@ -171,6 +233,8 @@ int main() {
     try {
         check_statistics();
         check_transforms();
+        check_remote_tails();
+        check_extreme_ranks();
         check_search();
         std::cout << "NUMERICS OK\n";
         return 0;
