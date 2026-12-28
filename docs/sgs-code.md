@@ -417,7 +417,7 @@ z[1] = 100 + values[1]       = 99.295842360   после завершения п
 | Откуда берётся значение | Куда попадает |
 |---|---|
 | `surf.countX/Y`, `xMin/yMin` и шаги | `SurfaceCellGrid` с расширением на половину шага наружу с каждой стороны |
-| `m_source->extractDotValues()` | `points` после проверки границ узлов и пропуска нулевых весов |
+| `m_source->extractDotValues()` | `sgsPoints` после проверки границ узлов и пропуска нулевых весов |
 | `getModelFunction()` | `sgsKernel` переводит перечисление приложения в `sgs::Kernel` |
 | `getRadiusInfluence()` | Полуоси ковариации `{range, range × ratio, 1}` |
 | `getSearchRadius()` | Полуоси поиска `{radius, radius × ratio, 1}` |

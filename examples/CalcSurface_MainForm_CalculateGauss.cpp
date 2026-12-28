@@ -26,6 +26,8 @@ using namespace CalcSurface;
 using namespace GeoCalc;
 using namespace MathStructures;
 
+namespace grfs = surface_grfs;
+
 namespace
 {
     std::size_t checkedCount(quint64 value)
@@ -61,15 +63,15 @@ namespace
         }
     }
 
-    surface_grfs::Kernel grfsKernel(OptionGaussData::GrfsModel model)
+    grfs::Kernel grfsKernel(OptionGaussData::GrfsModel model)
     {
         using Model = OptionGaussData::GrfsModel;
         switch (model)
         {
-        case Model::SPHERICAL:   return surface_grfs::Kernel::spherical;
-        case Model::EXPONENTIAL: return surface_grfs::Kernel::exponential;
-        case Model::GAUSSIAN:    return surface_grfs::Kernel::gaussian;
-        case Model::MATERN32:    return surface_grfs::Kernel::matern32;
+        case Model::SPHERICAL:   return grfs::Kernel::spherical;
+        case Model::EXPONENTIAL: return grfs::Kernel::exponential;
+        case Model::GAUSSIAN:    return grfs::Kernel::gaussian;
+        case Model::MATERN32:    return grfs::Kernel::matern32;
         default: throw std::invalid_argument("Неизвестная модель вариограммы GRFS");
         }
     }
@@ -114,6 +116,42 @@ namespace
 
         options.minimum_relative = data.getMinimumMode() == BoundMode::RELATIVE;
         options.maximum_relative = data.getMaximumMode() == BoundMode::RELATIVE;
+    }
+
+    sgs::Options makeSgsOptions(const OptionGaussData &data, double ratio, double angle)
+    {
+        const double radius = data.getSearchRadius();
+        const bool ordinary = data.getKriging() == OptionGaussData::Kriging::ORDINARY;
+
+        sgs::Options options;
+        options.kriging = ordinary ? sgs::Kriging::ordinary : sgs::Kriging::simple;
+        options.mean = data.getResidualMean();
+        options.search = {{radius, radius * ratio, 1.}, angle};
+        options.max_neighbors = checkedCount(data.getMaxNeighbors());
+        setDistribution(data, options);
+        return options;
+    }
+
+    grfs::Options makeGrfsOptions(const OptionGaussData &data)
+    {
+        const bool ordinary = data.getGrfsKriging() == OptionGaussData::Kriging::ORDINARY;
+        const bool local = data.getSearchMode() == OptionGaussData::SearchMode::LOCAL;
+
+        grfs::Options options;
+        options.kriging = ordinary ? grfs::Kriging::ordinary : grfs::Kriging::simple;
+        options.search_mode = local ? grfs::SearchMode::local : grfs::SearchMode::global;
+        options.max_neighbors = checkedCount(data.getGrfsMaxNeighbors());
+        options.approximate_search = data.getApproximateSearch();
+        options.simulation_extent_factor = data.getSimulationExtentFactor();
+        options.fft_threads = checkedCount(data.getFftThreads());
+        options.max_embedding_nodes = checkedCount(data.getMaxEmbeddingNodes());
+        options.max_control_points = checkedCount(data.getMaxControlPoints());
+
+        const bool gaussian = data.getDistribution() == OptionGaussData::Distribution::GAUSSIAN;
+        if (gaussian && data.getMeanEnable())
+            options.mean = data.getMean();
+        setDistribution(data, options);
+        return options;
     }
 }
 
@@ -165,102 +203,84 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
     if (!(ratio > 0 && ratio <= 1) || !std::isfinite(angle))
         throw std::invalid_argument("Проверьте коэффициент и угол анизотропии");
 
-    const double range = data.getRadiusInfluence();
-    const quint64 seed = data.getSeedEnable() ? data.getSeed() : QRandomGenerator::global()->generate64();
     const bool useSgs = data.getMethod() == OptionGaussData::Method::SGS;
-    const bool minmax = data.getMinMax();
+    const quint64 seed = data.getSeedEnable()
+        ? data.getSeed()
+        : QRandomGenerator::global()->generate64();
+
+    const double range = data.getRadiusInfluence();
+    const double partialSill = data.getPartialSill();
+    const double nugget = data.getNugget();
+
+    const bool clampRange = data.getMinMax();
     const double minZ = data.getMinMax_Min(), maxZ = data.getMinMax_Max();
 
-    // Обходим источник ровно один раз.
-    const auto collectPoints = [&](auto append)
+    // За один проход заполняем только массив выбранного метода.
+    std::vector<sgs::SurfacePoint> sgsPoints;
+    std::vector<grfs::Point> grfsPoints;
+    std::size_t dropped = 0;
+    const auto &dots = m_source->extractDotValues();
+    for (const auto &dot : dots)
     {
-        const auto &dots = m_source->extractDotValues();
-        std::size_t dropped = 0;
-        for (const auto &dot : dots)
-        {
-            if (!std::isfinite(dot.x) || !std::isfinite(dot.y))
-                throw std::invalid_argument("Некорректные координаты контрольной точки");
-            const double x = surface_grfs::snap_to_edge(dot.x, minx, maxx, stepx);
-            const double y = surface_grfs::snap_to_edge(dot.y, miny, maxy, stepy);
-            if (x < minx || x > maxx || y < miny || y > maxy)
-                ++dropped;
-            else
-                append(x, y, dot);
-        }
-        if (dropped)
-            qInfo() << "Точек за границами поверхности" << dropped;
-    };
+        if (!std::isfinite(dot.x) || !std::isfinite(dot.y))
+            throw std::invalid_argument("Некорректные координаты контрольной точки");
 
-    // Хост получает результат только после последней возможности отмены.
+        const double x = grfs::snap_to_edge(dot.x, minx, maxx, stepx);
+        const double y = grfs::snap_to_edge(dot.y, miny, maxy, stepy);
+        if (x < minx || x > maxx || y < miny || y > maxy)
+        {
+            ++dropped;
+            continue;
+        }
+
+        if (!useSgs)
+            grfsPoints.push_back({x, y, dot.value});
+        else if (dot.weight != 0)
+            sgsPoints.push_back({x, y, dot.value, dot.weight});
+    }
+    if (dropped)
+        qInfo() << "Точек за границами поверхности" << dropped;
+
     std::vector<double> result;
     if (useSgs)
     {
         // Центры ячеек SGS совпадают с узлами GeoSurface.
-        const sgs::SurfaceCellGrid grid{nx, ny, minx - stepx / 2, maxx + stepx / 2,
-                                               miny - stepy / 2, maxy + stepy / 2};
+        const sgs::SurfaceCellGrid grid{
+            nx, ny,
+            minx - stepx / 2, maxx + stepx / 2,
+            miny - stepy / 2, maxy + stepy / 2
+        };
+        const auto kernel = sgsKernel(data.getModelFunction());
         const sgs::Ellipsoid geometry{{range, range * ratio, 1.}, angle};
-        const sgs::Covariance covariance{data.getNugget(), {
-            {sgsKernel(data.getModelFunction()), data.getPartialSill(), geometry}
-        }};
+        const sgs::Structure structure{kernel, partialSill, geometry};
+        const sgs::Covariance covariance{nugget, {structure}};
 
-        const double radius = data.getSearchRadius();
-        sgs::Options options;
+        auto options = makeSgsOptions(data, ratio, angle);
         options.seed = seed;
-        options.kriging = data.getKriging() == OptionGaussData::Kriging::ORDINARY
-            ? sgs::Kriging::ordinary : sgs::Kriging::simple;
-        options.mean = data.getResidualMean();
-        options.search = {{radius, radius * ratio, 1.}, angle};
-        options.max_neighbors = checkedCount(data.getMaxNeighbors());
-        setDistribution(data, options);
-
-        std::vector<sgs::SurfacePoint> points;
-        collectPoints([&](double x, double y, const auto &dot)
-        {
-            if (dot.weight != 0)
-                points.push_back({x, y, dot.value, dot.weight});
-        });
-
-        std::vector<sgs::CellData> hard;
-        const auto layer = sgs::prepare_surface_cells(grid, points, hard);
-        const double level = options.distribution == sgs::Distribution::gaussian ? meanElevation(hard) : 0.;
-        const std::vector<double> base(nx * ny, level);
         options.progress = [&](std::size_t done, std::size_t total)
         {
             progress(static_cast<int>(99. * done / total));
         };
+
+        std::vector<sgs::CellData> hard;
+        const auto layer = sgs::prepare_surface_cells(grid, sgsPoints, hard);
+        const bool gaussian = options.distribution == sgs::Distribution::gaussian;
+        const std::vector<double> base(nx * ny, gaussian ? meanElevation(hard) : 0.);
+
         sgs::simulate_surface(layer, base, covariance, result, options, hard);
     }
     else
     {
-        const surface_grfs::Grid grid{nx, ny, minx, miny, stepx, stepy};
-        const surface_grfs::Covariance covariance{data.getNugget(), {
-            {grfsKernel(data.getGrfsModel()), data.getPartialSill(), range, range * ratio, angle}
-        }};
+        const grfs::Grid grid{nx, ny, minx, miny, stepx, stepy};
+        const auto kernel = grfsKernel(data.getGrfsModel());
+        const grfs::Structure structure{kernel, partialSill, range, range * ratio, angle};
+        const grfs::Covariance covariance{nugget, {structure}};
 
-        surface_grfs::Options options;
-        options.kriging = data.getGrfsKriging() == OptionGaussData::Kriging::ORDINARY
-            ? surface_grfs::Kriging::ordinary : surface_grfs::Kriging::simple;
-        options.search_mode = data.getSearchMode() == OptionGaussData::SearchMode::LOCAL
-            ? surface_grfs::SearchMode::local : surface_grfs::SearchMode::global;
-        options.max_neighbors = checkedCount(data.getGrfsMaxNeighbors());
-        options.approximate_search = data.getApproximateSearch();
-        options.simulation_extent_factor = data.getSimulationExtentFactor();
-        options.fft_threads = checkedCount(data.getFftThreads());
-        options.max_embedding_nodes = checkedCount(data.getMaxEmbeddingNodes());
-        options.max_control_points = checkedCount(data.getMaxControlPoints());
-        if (data.getDistribution() == OptionGaussData::Distribution::GAUSSIAN && data.getMeanEnable())
-            options.mean = data.getMean();
-        setDistribution(data, options);
-
-        std::vector<surface_grfs::Point> points;
-        collectPoints([&](double x, double y, const auto &dot)
-        {
-            points.push_back({x, y, dot.value});
-        });
-
+        auto options = makeGrfsOptions(data);
         options.progress = [&](int p) { progress(p / 2); };
-        const surface_grfs::Simulator sim(grid, covariance, points, {}, options);
-        surface_grfs::Workspace work;
+        const grfs::Simulator sim(grid, covariance, grfsPoints, {}, options);
+
+        grfs::Workspace work;
         work.progress = [&](int p) { progress(50 + 49 * p / 100); };
         sim.generate(seed, result, work);
     }
@@ -268,9 +288,11 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
     if (result.size() != nx * ny)
         throw std::runtime_error("Размер результата не совпадает с сеткой поверхности");
 
-    if (minmax)
+    if (clampRange)
+    {
         for (double &value : result)
             value = std::clamp(value, minZ, maxZ);
+    }
 
     progress(99);
     writeSurface(surf.buffer(), result);
