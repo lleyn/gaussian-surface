@@ -1,7 +1,6 @@
 #include <gaussian_surface/sgs_compact.h>
 
 #include "geometry.h"
-#include "search_index.h"
 
 #include <Eigen/Cholesky>
 #include <Eigen/Core>
@@ -22,12 +21,9 @@
 #include <vector>
 
 namespace sgs {
-inline namespace compact {
 
-namespace detail {
+namespace {
 
-namespace constants = gaussian_surface::constants;
-namespace precision = gaussian_surface::precision;
 using gaussian_surface::marginal::require;
 
 inline bool finite(Vec3 v) noexcept {
@@ -40,18 +36,18 @@ inline std::size_t product(std::size_t a, std::size_t b) {
     }
     return a * b;
 }
-} // namespace detail
+} // namespace
 
 std::size_t Grid::size() const {
-    detail::require(nx && ny && nz, "SGS: Размеры сетки должны быть положительными");
-    return detail::product(detail::product(nx, ny), nz);
+    require(nx && ny && nz, "SGS: Размеры сетки должны быть положительными");
+    return product(product(nx, ny), nz);
 }
 
 void Grid::validate() const {
     size();
-    gaussian_surface::detail::validate_axis(nx, origin.x, spacing.x, "SGS");
-    gaussian_surface::detail::validate_axis(ny, origin.y, spacing.y, "SGS");
-    gaussian_surface::detail::validate_axis(nz, origin.z, spacing.z, "SGS");
+    gaussian_surface::validate_axis(nx, origin.x, spacing.x, "SGS");
+    gaussian_surface::validate_axis(ny, origin.y, spacing.y, "SGS");
+    gaussian_surface::validate_axis(nz, origin.z, spacing.z, "SGS");
 }
 
 std::size_t Grid::index(std::size_t i, std::size_t j, std::size_t k) const {
@@ -75,7 +71,7 @@ std::size_t Grid::cell(double x, double first, double step, std::size_t count) {
     // с центром ячейки имеет приоритет над допуском на её границе.
     if (x != std::fma(i, step, first)) {
         const double middle = std::fma(i + 0.5, step, first);
-        const double tolerance = detail::precision::coordinate_tolerance(first, middle, step);
+        const double tolerance = gaussian_surface::coordinate_tolerance(first, middle, step);
         if (coordinate - i >= 0.5 || std::abs(x - middle) <= tolerance) {
             ++i;
         }
@@ -90,7 +86,7 @@ std::size_t Grid::linear_index(std::size_t i, std::size_t j, std::size_t k) cons
     return i + nx * (j + ny * k);
 }
 
-namespace detail {
+namespace {
 
 // Поворот координат и расчёт ковариации.
 using Vector = Eigen::Vector3d;
@@ -112,9 +108,9 @@ public:
         require(ranges_.allFinite() && ranges_.minCoeff() > 0 && std::isfinite(e.azimuth_deg) &&
                     std::isfinite(e.dip_deg) && std::isfinite(e.roll_deg),
                 "SGS: Неверно заданы полуоси или углы поворота эллипсоида");
-        const auto [sa, ca] = gaussian_surface::detail::sincos_degrees(e.azimuth_deg);
-        const auto [sd, cd] = gaussian_surface::detail::sincos_degrees(e.dip_deg);
-        const auto [sr, cr] = gaussian_surface::detail::sincos_degrees(e.roll_deg);
+        const auto [sa, ca] = gaussian_surface::sincos_degrees(e.azimuth_deg);
+        const auto [sd, cd] = gaussian_surface::sincos_degrees(e.dip_deg);
+        const auto [sr, cr] = gaussian_surface::sincos_degrees(e.roll_deg);
         axes_ << sa * cd, ca * cd, -sd, -ca * cr + sa * sd * sr, sa * cr + ca * sd * sr, cd * sr,
             ca * sr + sa * sd * cr, -sa * sr + ca * sd * cr, cd * cr;
     }
@@ -125,8 +121,8 @@ public:
         if (lag.cwiseAbs().maxCoeff() > (std::numeric_limits<double>::max)() / 4.) {
             Vector result;
             for (Eigen::Index i = 0; i < result.size(); ++i) {
-                result[i] = gaussian_surface::detail::normalized_sum(
-                    ranges_[i], axes_(i, 0) * lag.x(), axes_(i, 1) * lag.y(), axes_(i, 2) * lag.z());
+                result[i] = gaussian_surface::normalized_sum(ranges_[i], axes_(i, 0) * lag.x(),
+                                                             axes_(i, 1) * lag.y(), axes_(i, 2) * lag.z());
             }
             return result;
         }
@@ -177,26 +173,25 @@ public:
         double result = 0.;
         for (const auto& term : terms_) {
             const double r2 = squared_length(term.frame.normalize(lag));
-            result += term.fraction * gaussian_surface::detail::structured_correlation(term.kernel, r2);
+            result += term.fraction * gaussian_surface::structured_correlation(term.kernel, r2);
         }
         return result;
     }
 };
 
-} // namespace detail
+} // namespace
 
 double Covariance::sill() const {
-    return detail::Model(*this).sill;
+    return Model(*this).sill;
 }
 
 double Covariance::value(Vec3 lag) const {
-    detail::require(detail::finite(lag), "SGS: Смещение для расчёта ковариации должно быть конечным");
-    const detail::Model prepared(*this);
-    return prepared.sill * prepared.correlation(detail::to_eigen(lag));
+    require(finite(lag), "SGS: Смещение для расчёта ковариации должно быть конечным");
+    const Model prepared(*this);
+    return prepared.sill * prepared.correlation(to_eigen(lag));
 }
 
 NormalScores NormalScores::fit(const std::vector<double>& values, const std::vector<double>& weights) {
-    using detail::require;
     require(weights.empty() || values.size() == weights.size(),
             "SGS: Число весов должно совпадать с числом значений");
     NormalScores table;
@@ -217,7 +212,7 @@ NormalScores NormalScores::fit(const std::vector<double>& values, const std::vec
         std::sort(rows.begin(), rows.end());
 
         for (const auto& [value, weight] : rows) {
-            if (mass.empty() || !detail::precision::almost_equal(value, table.values_.back())) {
+            if (mass.empty() || !gaussian_surface::almost_equal(value, table.values_.back())) {
                 table.values_.push_back(value);
                 mass.push_back(0.);
             }
@@ -240,8 +235,8 @@ double NormalScores::inverse(double score) const {
 
 bool NormalScores::contains(double value) const noexcept {
     return !values_.empty() && std::isfinite(value) &&
-           (value >= values_.front() || detail::precision::almost_equal(value, values_.front())) &&
-           (value <= values_.back() || detail::precision::almost_equal(value, values_.back()));
+           (value >= values_.front() || gaussian_surface::almost_equal(value, values_.front())) &&
+           (value <= values_.back() || gaussian_surface::almost_equal(value, values_.back()));
 }
 
 void NormalScores::calculate_scores(const std::vector<long double>& mass) {
@@ -284,7 +279,7 @@ double NormalScores::fraction(double x, double a, double b) {
 
 double NormalScores::interpolate(double x, const std::vector<double>& from, const std::vector<double>& to,
                                  bool match_samples) {
-    detail::require(std::isfinite(x), "SGS: Для преобразования требуется конечное число");
+    require(std::isfinite(x), "SGS: Для преобразования требуется конечное число");
     if (from.empty()) {
         throw std::logic_error("SGS: Таблица преобразования к нормальному распределению пуста");
     }
@@ -297,17 +292,17 @@ double NormalScores::interpolate(double x, const std::vector<double>& from, cons
 
     const auto it = std::lower_bound(from.begin(), from.end(), x);
     const auto j = static_cast<std::size_t>(it - from.begin());
-    if (match_samples && detail::precision::almost_equal(x, from[j - 1])) {
+    if (match_samples && gaussian_surface::almost_equal(x, from[j - 1])) {
         return to[j - 1];
     }
-    if (*it == x || (match_samples && detail::precision::almost_equal(x, *it))) {
+    if (*it == x || (match_samples && gaussian_surface::almost_equal(x, *it))) {
         return to[j];
     }
     const double t = fraction(x, from[j - 1], from[j]);
     return (1. - t) * to[j - 1] + t * to[j];
 }
 
-namespace detail {
+namespace {
 
 // Поиск соседей в единичном шаре после нормирования координат.
 // Запас на округление при повороте, нормировании и оценке длины в 3D.
@@ -434,15 +429,15 @@ class Neighborhood {
     const Grid& grid_;
     const std::vector<int>& regions_;
     const SearchPlan& plan_;
-    std::map<int, gaussian_surface::detail::SearchIndex<3>> trees_;
-    neighbor_search::Position<3> target_{};
-    neighbor_search::Candidates candidates_;
+    std::map<int, SearchIndex> trees_;
+    SearchIndex::Point target_{};
+    SearchIndex::Candidates candidates_;
     std::vector<Offset> offsets_;
     bool use_offsets_ = false;
 
 public:
     Neighborhood(const Grid& grid, const SearchPlan& plan, const std::vector<int>& regions,
-                 const std::vector<double>& known, SearchFactory factory)
+                 const std::vector<double>& known, SearchIndex::Factory factory)
         : grid_(grid), regions_(regions), plan_(plan) {
         if (!factory && plan.offset_box) {
             prepare_offsets();
@@ -491,26 +486,13 @@ public:
         const auto distance2 = [&](std::size_t id) {
             return squared_length(normalized(coordinates(grid_, id) - origin));
         };
-        if (!index.external) {
-            index.tree.nearest_refined(target_, cap, search_radius, plan_.slack, distance2, candidates_);
-            std::sort(candidates_.begin(), candidates_.end());
-        } else {
-            // Внешний поиск поддерживает только nearest. Запрашиваем всю окрестность
-            // за один раз, чтобы учесть равные расстояния на границе выборки.
-            candidates_.clear();
-            index.external->nearest(target_, {known.size(), search_radius + plan_.slack}, candidates_);
-            for (auto& [key, id] : candidates_) {
-                require(key >= 0. && id < known.size() && std::isfinite(known[id]) &&
-                            region_of(regions_, id) == region,
-                        "SGS: Внешний поиск вернул неверного соседа");
-                key = distance2(id);
-            }
-            const auto count = (std::min)(cap, candidates_.size());
-            const auto middle = candidates_.begin() + static_cast<std::ptrdiff_t>(count);
-            std::partial_sort(candidates_.begin(), middle, candidates_.end());
-        }
+        const auto valid = [&](std::size_t id) {
+            return std::isfinite(known[id]) && region_of(regions_, id) == region;
+        };
+        index.nearest_refined(target_, {cap, search_radius}, plan_.slack, known.size(), distance2, valid,
+                              candidates_);
         for (const auto& [key, id] : candidates_) {
-            if (key > search_limit || out.size() == cap) {
+            if (key > search_limit) {
                 break;
             }
             out.push_back({id, coordinates(grid_, id) - origin});
@@ -744,7 +726,7 @@ private:
         // Ошибка скалярного произведения растёт как n·epsilon. Запас учитывает
         // предшествующее решение треугольных систем и поправку обычного кригинга.
         const double tolerance =
-            precision::tolerance(1. + explained, 0., variance_roundoff * static_cast<double>(n));
+            gaussian_surface::tolerance(1. + explained, 0., variance_roundoff * static_cast<double>(n));
         if (!std::isfinite(relative) || relative < -tolerance) {
             throw std::runtime_error(
                 "SGS: Недопустимая условная дисперсия. Проверьте обусловленность матрицы ковариации");
@@ -879,7 +861,7 @@ public:
     }
 
     void run(const Covariance& covariance, const std::vector<CellData>& hard,
-             const std::vector<double>& secondary, SearchFactory factory) {
+             const std::vector<double>& secondary, SearchIndex::Factory factory) {
         require(&values_ != base_ && &values_ != &secondary,
                 "SGS: Выходной массив не должен совпадать с базовой или дополнительной картой");
         require(
@@ -915,7 +897,7 @@ private:
     }
 
     void simulate_path(const Model& model, GaussianMoments prior, const std::vector<double>& secondary,
-                       SearchFactory factory) {
+                       SearchIndex::Factory factory) {
         std::optional<Colocated> colocated;
         if (options_.colocated_cokriging) {
             colocated.emplace(options_, prior, secondary, values_, regions_, domains_.active,
@@ -979,7 +961,7 @@ private:
         }
         // Сравниваем всю группу с минимумом. Цепочка попарно близких значений не скроет конфликт.
         for (const auto& datum : hard) {
-            require(precision::almost_equal(values_[datum.cell], datum.value),
+            require(gaussian_surface::almost_equal(values_[datum.cell], datum.value),
                     "SGS: В одной ячейке заданы разные значения");
         }
         return controls;
@@ -1011,7 +993,7 @@ private:
                 continue;
             }
             if (fit_scores && base_) {
-                errors.push_back(precision::tolerance((std::max)(std::abs(value), std::abs(base))));
+                errors.push_back(gaussian_surface::tolerance((std::max)(std::abs(value), std::abs(base))));
             }
             if (base_) {
                 value -= base;
@@ -1084,7 +1066,7 @@ inline Grid cell_centers(const SurfaceCellGrid& grid) {
 
 inline std::size_t cell_index(double coordinate, double minimum, double maximum, double step,
                               std::size_t count) {
-    const double tolerance = precision::coordinate_tolerance(minimum, maximum, step);
+    const double tolerance = gaussian_surface::coordinate_tolerance(minimum, maximum, step);
     if (!std::isfinite(coordinate) || minimum - coordinate > tolerance || coordinate - maximum > tolerance) {
         throw std::out_of_range("SGS: Точка поверхности находится за пределами сетки");
     }
@@ -1119,7 +1101,7 @@ inline double weighted_mean(const std::vector<SurfaceSample>& samples, std::size
     int value_exp, weight_exp;
     std::frexp((std::max)(std::abs(low), std::abs(high)), &value_exp);
     std::frexp(max_weight, &weight_exp);
-    gaussian_surface::marginal::detail::CompensatedSum numerator, denominator;
+    gaussian_surface::marginal::CompensatedSum numerator, denominator;
     for (auto i = first; i < end; ++i) {
         const auto value = std::ldexp(static_cast<long double>(std::get<1>(samples[i])), -value_exp);
         const auto weight = std::ldexp(static_cast<long double>(std::get<2>(samples[i])), -weight_exp);
@@ -1130,27 +1112,27 @@ inline double weighted_mean(const std::vector<SurfaceSample>& samples, std::size
     return static_cast<double>(std::clamp<long double>(mean, low, high));
 }
 
+} // namespace
+
 void simulate_grid(const Grid& grid, const Covariance& covariance, std::vector<double>& out,
                    const Options& options, const std::vector<CellData>& hard, const std::vector<int>& regions,
                    const NormalScores* transform, const std::vector<double>* base,
-                   const std::vector<double>& secondary, SearchFactory factory) {
+                   const std::vector<double>& secondary, SearchIndex::Factory factory) {
     grid.validate();
     Simulation(grid, options, regions, transform, base, out).run(covariance, hard, secondary, factory);
 }
 
-} // namespace detail
-
 SurfaceGrid prepare_surface_cells(const SurfaceCellGrid& grid, const std::vector<SurfacePoint>& points,
                                   std::vector<CellData>& hard) {
-    const auto layer = detail::cell_centers(grid);
+    const auto layer = cell_centers(grid);
     const auto step = layer.spacing;
-    std::vector<detail::SurfaceSample> samples;
+    std::vector<SurfaceSample> samples;
     samples.reserve(points.size());
     for (const auto& p : points) {
-        detail::require(std::isfinite(p.value) && std::isfinite(p.weight) && p.weight >= 0,
-                        "SGS: Отметка точки должна быть конечным числом, а вес — конечным и неотрицательным");
-        const auto x = detail::cell_index(p.x, grid.minx, grid.maxx, step.x, grid.nx);
-        const auto y = detail::cell_index(p.y, grid.miny, grid.maxy, step.y, grid.ny);
+        require(std::isfinite(p.value) && std::isfinite(p.weight) && p.weight >= 0,
+                "SGS: Отметка точки должна быть конечным числом, а вес — конечным и неотрицательным");
+        const auto x = cell_index(p.x, grid.minx, grid.maxx, step.x, grid.nx);
+        const auto y = cell_index(p.y, grid.miny, grid.maxy, step.y, grid.ny);
         if (p.weight > 0) {
             samples.emplace_back(y * grid.nx + x, p.value, p.weight);
         }
@@ -1165,7 +1147,7 @@ SurfaceGrid prepare_surface_cells(const SurfaceCellGrid& grid, const std::vector
             max_weight = (std::max)(max_weight, std::get<2>(samples[end]));
             ++end;
         }
-        hard.push_back({index, detail::weighted_mean(samples, first, end, max_weight)});
+        hard.push_back({index, weighted_mean(samples, first, end, max_weight)});
         first = end;
     }
     return {grid.nx, grid.ny, layer.origin.x, layer.origin.y, step.x, step.y};
@@ -1175,23 +1157,21 @@ Statistics estimate_statistics(const SurfaceCellGrid& grid, const std::vector<do
                                const std::vector<SurfacePoint>& points, const std::vector<int>& regions) {
     std::vector<CellData> hard;
     prepare_surface_cells(grid, points, hard);
-    detail::require(base.size() == grid.nx * grid.ny,
-                    "SGS: Размер базовой поверхности не совпадает с размером сетки");
-    detail::require(regions.empty() || regions.size() == base.size(),
-                    "SGS: Размер массива областей не совпадает с размером сетки");
+    require(base.size() == grid.nx * grid.ny,
+            "SGS: Размер базовой поверхности не совпадает с размером сетки");
+    require(regions.empty() || regions.size() == base.size(),
+            "SGS: Размер массива областей не совпадает с размером сетки");
     std::vector<double> samples;
     samples.reserve(hard.size());
     for (const auto& datum : hard) {
-        detail::require(regions.empty() || regions[datum.cell] >= 0,
-                        "SGS: Контрольная точка попала в неактивную ячейку");
+        require(regions.empty() || regions[datum.cell] >= 0,
+                "SGS: Контрольная точка попала в неактивную ячейку");
         const double value = datum.value - base[datum.cell];
-        detail::require(
-            std::isfinite(value),
-            "SGS: Выборка для оценки распределения содержит бесконечное или неопределённое значение");
+        require(std::isfinite(value),
+                "SGS: Выборка для оценки распределения содержит бесконечное или неопределённое значение");
         samples.push_back(value);
     }
     return gaussian_surface::marginal::statistics(samples);
 }
 
-} // namespace compact
 } // namespace sgs

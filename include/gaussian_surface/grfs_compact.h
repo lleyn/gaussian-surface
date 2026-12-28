@@ -2,7 +2,7 @@
 
 // GRFS на прямоугольной сетке. C++17, Eigen и PocketFFT.
 // Однократная подготовка, затем независимые реализации по seed.
-#include "neighbor_search.h"
+#include "search_adapter.h"
 #include "surface_statistics.h"
 
 #include <complex>
@@ -15,9 +15,9 @@
 #include <vector>
 
 namespace surface_grfs {
-inline namespace compact {
 
-using DefaultSearch = neighbor_search::KdTree<2>;
+using SearchIndex = gaussian_surface::SearchAdapter<2>;
+using DefaultSearch = SearchIndex::Default;
 
 // Сетка и параметры. Индекс узла y * nx + x. Координаты отсчитываются
 // от узла (x0, y0) на восток и север. Шаг, дальности и координаты в одних единицах.
@@ -109,28 +109,24 @@ struct Options {
     std::function<void(int)> progress{};
 };
 
-namespace detail {
-
-// Данные одного обхода. Храним только буферы, результаты зависят от сетки
-// и последовательности наблюдений и пересчитываются при смене симулятора.
-struct LocalBuffers {
-    neighbor_search::Candidates found;
-    std::vector<std::size_t> selected_ids;
-    std::vector<std::size_t> factored_ids;
-    std::vector<std::size_t> old_index;
-    std::vector<double> pair_covariance;
-    std::vector<double> next_pairs;
-    std::vector<double> alpha;
-};
-
-} // namespace detail
-
 // Буферы можно повторно использовать в одном потоке. Каждый параллельный вызов требует свой набор.
 struct Workspace {
+    // Данные одного обхода. Храним только буферы, результаты зависят от сетки
+    // и последовательности наблюдений и пересчитываются при смене симулятора.
+    struct LocalBuffers {
+        SearchIndex::Candidates found;
+        std::vector<std::size_t> selected_ids;
+        std::vector<std::size_t> factored_ids;
+        std::vector<std::size_t> old_index;
+        std::vector<double> pair_covariance;
+        std::vector<double> next_pairs;
+        std::vector<double> alpha;
+    };
+
     std::vector<std::complex<double>> frequencies;
     std::vector<double> rows;
     std::vector<double> residuals{};
-    detail::LocalBuffers local{};
+    LocalBuffers local{};
     std::vector<double> projection_nodes{};
     // Только текущая реализация, 0..100. Исключение из обработчика прерывает расчёт.
     std::function<void(int)> progress{};
@@ -142,17 +138,13 @@ struct Workspace {
 Statistics estimate_statistics(const Grid& grid, const std::vector<Point>& points,
                                const std::vector<double>& trend = {}, const Options& options = {});
 
-namespace detail {
-
-using SearchFactory = gaussian_surface::detail::ExternalSearch<2>::Factory;
-class PreparedData;
-
 class SimulatorBase {
+    class PreparedData;
     std::shared_ptr<const PreparedData> prepared_;
 
 protected:
     SimulatorBase(Grid grid, const Covariance& covariance, const std::vector<Point>& points,
-                  const Options& options, SearchFactory factory, const std::vector<double>* borrowed,
+                  const Options& options, SearchIndex::Factory factory, const std::vector<double>* borrowed,
                   std::vector<double>&& owned = {});
 
 public:
@@ -160,15 +152,13 @@ public:
     void generate(std::uint64_t seed, std::vector<double>& field) const;
 };
 
-} // namespace detail
-
 // Копии симулятора используют один план. Для параллельных вызовов
 // нужны отдельные выходные векторы и рабочие буферы.
-template <class Search = DefaultSearch> class BasicSimulator : private detail::SimulatorBase {
-    static constexpr auto factory = gaussian_surface::detail::search_factory<2, Search>();
+template <class Search = DefaultSearch> class BasicSimulator : private SimulatorBase {
+    static constexpr auto factory = SearchIndex::factory<Search>();
 
 public:
-    using detail::SimulatorBase::generate;
+    using SimulatorBase::generate;
 
     // Временный или перемещённый тренд принадлежит плану.
     BasicSimulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points = {},
@@ -183,5 +173,4 @@ public:
 
 using Simulator = BasicSimulator<>;
 
-} // namespace compact
 } // namespace surface_grfs

@@ -2,7 +2,7 @@
 
 SGS последовательно моделирует значения в узлах или ячейках. GRFS готовит спектральную модель один раз и генерирует реализации для разных начальных значений генератора.
 
-Ветка `compact-minimal-split` основана на [`compact-minimal-final` · `71fbed2`](https://github.com/lleyn/gaussian-surface/tree/71fbed2507bef615cd69bf1c464a5dba6b849b62). Вычисления собраны в статическую библиотеку C++17 без Qt. Заголовки приложения больше не подключают Eigen и PocketFFT. Оба пакета поставляются в `include/` и нужны только для сборки библиотеки.
+Ветка `compact-universal-search` основана на [`compact-minimal-split` · `9a7d0ab`](https://github.com/lleyn/gaussian-surface/tree/9a7d0abb351fa21b83f80f8730df3006c06a9b55). Вычисления собраны в статическую библиотеку C++17 без Qt. Eigen и PocketFFT поставляются в `include/` и нужны только для сборки библиотеки.
 
 | Назначение | Публичный заголовок | Реализация |
 |---|---|---|
@@ -10,7 +10,36 @@ SGS последовательно моделирует значения в уз
 | GRFS | [grfs_compact.h](include/gaussian_surface/grfs_compact.h) | [grfs_compact.cpp](src/grfs_compact.cpp) |
 | Статистика и распределения | [surface_statistics.h](include/gaussian_surface/surface_statistics.h) | [surface_statistics.cpp](src/surface_statistics.cpp) |
 
-Шаблонное [дерево поиска](include/neighbor_search.h) поддерживает произвольную размерность. Для пользовательских индексов сохранены вызовы `sgs::simulate<Search>` и `surface_grfs::BasicSimulator<Search>`. Встроенное дерево используется напрямую. Общие детали геометрии и поиска находятся в `src/geometry.h` и `src/search_index.h`.
+## Самостоятельный поиск соседей
+
+Для другого проекта достаточно скопировать [`include/neighbor_search.h`](include/neighbor_search.h). Заголовок использует только стандартную библиотеку C++17. В CMake можно подключить цель `neighbor_search` через `target_link_libraries(my_target PRIVATE neighbor_search)`.
+
+```cpp
+#include <neighbor_search.h>
+
+int main() {
+    neighbor_search::KdTree<2> tree;
+    tree.add({0., 0.}, 17);
+    tree.add({2., 0.}, 23);
+    tree.build();
+
+    neighbor_search::Candidates found;
+    tree.nearest({0.5, 0.}, {1, 3.}, found);
+    return found.size() == 1 && found.front().second == 17 ? 0 : 1;
+}
+```
+
+`KdTree<D>` работает при любом целом `D > 0`. Запрос `{1, 3.}` выбирает одного соседа в радиусе 3. Каждая пара в результате содержит ключ расстояния и индекс точки. Порядок выдачи произвольный. Если нужны только индексы, используйте `nearest_indices`. Для поэтапного включения точек передайте `false` в третьем аргументе `add` и затем вызовите `activate` после построения дерева.
+
+## Как подключён поиск к SGS и GRFS
+
+В [`include/gaussian_surface/search_adapter.h`](include/gaussian_surface/search_adapter.h) собраны оба адаптера. SGS уточняет расстояния в координатах сетки и активирует смоделированные ячейки. GRFS получает упорядоченные индексы наблюдений для локального кригинга. Встроенное дерево вызывается напрямую.
+
+Для своего индекса используйте `sgs::simulate<Search>` или `surface_grfs::BasicSimulator<Search>`. Тип `Search` должен иметь конструктор без аргументов и методы `add(position, id, active)`, `build()`, `nearest(position, query, candidates) const`. Для SGS требуется также `activate(position, id)`. Размерность позиции равна 3 для SGS и 2 для GRFS. Наследование от `KdTree` не требуется.
+
+При переходе с `compact-minimal-split` замените `gaussian_surface/neighbor_search.h` и `src/search_index.h` одним `gaussian_surface/search_adapter.h`. Для самостоятельного поиска используйте `#include <neighbor_search.h>`. Заголовок [`src/geometry.h`](src/geometry.h) остаётся внутренним для обоих алгоритмов.
+
+Обычные вызовы `sgs::`, `surface_grfs::` и `gaussian_surface::marginal::statistics()` сохранены. Из явных имён `sgs::compact::` и `surface_grfs::compact::` уберите `compact::`. Константы и функции сравнения теперь доступны в `gaussian_surface::`. Пересоберите библиотеку и клиент вместе.
 
 ## Подключение к приложению
 

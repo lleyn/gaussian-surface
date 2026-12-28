@@ -156,11 +156,26 @@ template <class Error, class Operation> void rejects(Operation operation, const 
     throw std::runtime_error(message);
 }
 
-// Копия симулятора не должна копировать даже предоставленный извне индекс.
-struct NonCopyableTree : grfs::DefaultSearch {
+// Для GRFS достаточно add, build и nearest. Нет наследования, activate и копирования.
+struct NonCopyableTree {
+    using Position = neighbor_search::Position<2>;
+    neighbor_search::KdTree<2> tree;
+
     NonCopyableTree() = default;
     NonCopyableTree(const NonCopyableTree&) = delete;
     NonCopyableTree& operator=(const NonCopyableTree&) = delete;
+
+    void add(const Position& p, std::size_t id, bool active) { tree.add(p, id, active); }
+    void build() { tree.build(); }
+    void nearest(const Position& p, neighbor_search::Query query, neighbor_search::Candidates& out) const {
+        tree.nearest(p, query, out);
+    }
+};
+
+struct DuplicateTree : NonCopyableTree {
+    void nearest(const Position&, neighbor_search::Query query, neighbor_search::Candidates& out) const {
+        out.assign(query.count, neighbor_search::Candidate{0., 0});
+    }
 };
 
 void check_copy_and_buffers() {
@@ -176,6 +191,11 @@ void check_copy_and_buffers() {
     options.max_neighbors = 2;
     const Simulator local(grid, {}, points, {}, options);
     const auto reference = sample(local, 15);
+    check(reference == sample(grfs::Simulator(grid, {}, points, {}, options), 15),
+          "GRFS: внешний индекс изменил поле");
+    rejects<std::invalid_argument>(
+        [&] { sample(grfs::BasicSimulator<DuplicateTree>(grid, {}, points, {}, options), 15); },
+        "GRFS: принят повтор индекса соседа");
     auto copy = local;
     const auto moved = std::move(copy);
     std::vector<double> field;

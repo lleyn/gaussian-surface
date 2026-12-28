@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace gaussian_surface::constants {
+namespace gaussian_surface {
 
 inline constexpr double pi = 3.141592653589793;
 inline constexpr double radians_per_degree = pi / 180.;
@@ -21,10 +21,6 @@ inline constexpr double inverse_sqrt_two = 0.7071067811865476; // 1 / √2
 inline constexpr double range_factor = 2.995732273553991; // −ln(0.05)
 // Для модели Матерна 3/2 коэффициент a решает (1 + a) exp(−a) = 0.05.
 inline constexpr double matern32_range_factor = 4.743864518390578;
-
-} // namespace gaussian_surface::constants
-
-namespace gaussian_surface::precision {
 
 // Несколько единиц округления для коротких цепочек операций с double.
 inline constexpr double roundoff = 4. * std::numeric_limits<double>::epsilon();
@@ -55,7 +51,7 @@ inline double coordinate_tolerance(double first, double last, double step) noexc
     return (std::min)(step * max_step_fraction, tolerance(scale));
 }
 
-} // namespace gaussian_surface::precision
+} // namespace gaussian_surface
 
 namespace gaussian_surface::marginal {
 
@@ -103,7 +99,6 @@ template <class Options> inline void validate_simulation_options(const Options& 
 // ────────────────────────────────────────────────────────────────────────
 
 // Компенсация Неймайера сохраняет малое слагаемое при сложении больших чисел разных знаков.
-namespace detail {
 class CompensatedSum {
     long double sum_ = 0.;
     long double correction_ = 0.;
@@ -117,7 +112,6 @@ public:
 
     long double value() const noexcept { return sum_ + correction_; }
 };
-} // namespace detail
 
 template <class Range, class ValueOf>
 inline long double compensated_mean(const Range& data, ValueOf value_of) {
@@ -136,7 +130,7 @@ inline long double compensated_mean(const Range& data, ValueOf value_of) {
         }
     }
     const auto scale = std::ldexp(1., -shift);
-    detail::CompensatedSum sum;
+    CompensatedSum sum;
     for (const auto& item : data) {
         sum.add(static_cast<long double>(value_of(item)) * scale);
     }

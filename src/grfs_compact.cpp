@@ -1,7 +1,6 @@
 #include <gaussian_surface/grfs_compact.h>
 
 #include "geometry.h"
-#include "search_index.h"
 
 #include <Eigen/Cholesky>
 #include <Eigen/SparseCholesky>
@@ -26,10 +25,9 @@
 #include <vector>
 
 namespace surface_grfs {
-inline namespace compact {
 
 double snap_to_edge(double x, double first, double last, double step) noexcept {
-    const double tolerance = gaussian_surface::precision::coordinate_tolerance(first, last, step);
+    const double tolerance = gaussian_surface::coordinate_tolerance(first, last, step);
     if (std::abs(x - first) <= tolerance) {
         return first;
     }
@@ -44,7 +42,7 @@ bool Workspace::owns(const std::vector<double>& field) const noexcept {
            &field == &local.pair_covariance || &field == &local.next_pairs || &field == &local.alpha;
 }
 
-namespace detail {
+namespace {
 
 // Индексы идут с нуля, поэтому 16 бит хватает на 65 536 точек.
 constexpr bool can_use_short_ids(std::size_t count) noexcept {
@@ -52,8 +50,6 @@ constexpr bool can_use_short_ids(std::size_t count) noexcept {
     return count == 0 || count - 1 <= max_id;
 }
 
-namespace constants = gaussian_surface::constants;
-namespace precision = gaussian_surface::precision;
 using gaussian_surface::marginal::require;
 using gaussian_surface::marginal::ScoreTransform;
 using Values = std::vector<double>;
@@ -131,8 +127,8 @@ inline Grid validate_grid(Grid grid, const Options& options, const Values& trend
     if (grid.nx >= axis_limit || grid.ny >= axis_limit) {
         throw std::length_error("GRFS: Размер оси превышает диапазон индексов FFT");
     }
-    gaussian_surface::detail::validate_axis(grid.nx, grid.x0, grid.dx, "GRFS");
-    gaussian_surface::detail::validate_axis(grid.ny, grid.y0, grid.dy, "GRFS");
+    gaussian_surface::validate_axis(grid.nx, grid.x0, grid.dx, "GRFS");
+    gaussian_surface::validate_axis(grid.ny, grid.y0, grid.dy, "GRFS");
     if (grid.nx > options.max_embedding_nodes / grid.ny) {
         throw std::length_error("GRFS: Число узлов исходной сетки превышает лимит для расширенной сетки");
     }
@@ -152,7 +148,7 @@ class Anisotropy {
 
 public:
     explicit Anisotropy(const Structure& s) : ranges_(s.major_range, s.minor_range) {
-        const auto [sine, cosine] = gaussian_surface::detail::sincos_degrees(s.azimuth_deg);
+        const auto [sine, cosine] = gaussian_surface::sincos_degrees(s.azimuth_deg);
         axes_ << sine, cosine, cosine, -sine;
     }
 
@@ -162,8 +158,7 @@ public:
         if (lag.cwiseAbs().maxCoeff() > (std::numeric_limits<double>::max)() / 2.) {
             Eigen::Vector2d result;
             for (Eigen::Index i = 0; i < result.size(); ++i) {
-                result[i] =
-                    gaussian_surface::detail::normalized_sum(ranges_[i], axes_(i, 0) * x, axes_(i, 1) * y);
+                result[i] = gaussian_surface::normalized_sum(ranges_[i], axes_(i, 0) * x, axes_(i, 1) * y);
             }
             return result;
         }
@@ -252,9 +247,9 @@ public:
 private:
     static double kernel_value(Kernel kernel, double r2) {
         if (kernel != Kernel::matern32) {
-            return gaussian_surface::detail::structured_correlation(kernel, r2);
+            return gaussian_surface::structured_correlation(kernel, r2);
         }
-        const double v = constants::matern32_range_factor * std::sqrt(r2);
+        const double v = gaussian_surface::matern32_range_factor * std::sqrt(r2);
         return std::isfinite(v) ? (1. + v) * std::exp(-v) : 0.;
     }
 };
@@ -340,7 +335,8 @@ struct ObservationOperator {
 };
 
 inline double axis_tolerance(double first, double step, std::size_t n) {
-    return precision::coordinate_tolerance(first, std::fma(static_cast<double>(n - 1), step, first), step);
+    return gaussian_surface::coordinate_tolerance(first, std::fma(static_cast<double>(n - 1), step, first),
+                                                  step);
 }
 
 struct AxisLocation {
@@ -360,7 +356,7 @@ inline AxisLocation locate(double value, double first, double step, std::size_t 
     const double pos = (value - first) / step;
     const auto nearest = (std::min)(static_cast<std::size_t>(std::round(pos)), n - 1);
     const double node = std::fma(static_cast<double>(nearest), step, first);
-    if (std::abs(value - node) <= precision::coordinate_tolerance(first, last, step)) {
+    if (std::abs(value - node) <= gaussian_surface::coordinate_tolerance(first, last, step)) {
         return {nearest, nearest, 0., node};
     }
     const auto lo = (std::min)(static_cast<std::size_t>(pos), n - 2);
@@ -375,7 +371,7 @@ struct ValueRange {
     void include(const ValueRange& other) {
         low = (std::min)(low, other.low);
         high = (std::max)(high, other.high);
-        require(precision::almost_equal(low, high), "GRFS: В одной точке заданы разные значения");
+        require(gaussian_surface::almost_equal(low, high), "GRFS: В одной точке заданы разные значения");
     }
 };
 using Columns = std::map<double, std::map<double, ValueRange>>;
@@ -474,9 +470,9 @@ inline Values residual_errors(const Observations& points, const Values& trend) {
     for (const auto& p : points) {
         double error = 0.;
         for (const auto& node : p) {
-            error += precision::roundoff * node.weight * std::abs(trend[node.index]);
+            error += gaussian_surface::roundoff * node.weight * std::abs(trend[node.index]);
         }
-        errors.push_back((std::max)(error, precision::roundoff * std::abs(p.target)));
+        errors.push_back((std::max)(error, gaussian_surface::roundoff * std::abs(p.target)));
     }
     return errors;
 }
@@ -780,8 +776,8 @@ private:
                 } else {
                     const double b = normal(rng) * amplitudes_[i];
                     // Делим дисперсию поровну между действительной и мнимой частями.
-                    freq[i] = Complex(a * constants::inverse_sqrt_two,
-                                      (mirrored ? -b : b) * constants::inverse_sqrt_two);
+                    freq[i] = Complex(a * gaussian_surface::inverse_sqrt_two,
+                                      (mirrored ? -b : b) * gaussian_surface::inverse_sqrt_two);
                     if (self_conjugate_x(x)) {
                         freq[mirror_y * columns() + x] = std::conj(freq[i]);
                     }
@@ -1358,8 +1354,9 @@ public:
 
 // Локальный кригинг. Рабочие массивы принадлежат одному вызову generate().
 class LocalKriging {
-    std::optional<gaussian_surface::detail::SearchIndex<2>> search_;
-    neighbor_search::Query query_;
+    using LocalBuffers = Workspace::LocalBuffers;
+    std::optional<SearchIndex> search_;
+    SearchIndex::Query query_;
     Kriging kriging_;
     KernelTable C_;
     std::optional<Anisotropy> metric_;
@@ -1369,7 +1366,7 @@ class LocalKriging {
     std::vector<std::uint16_t> short_ids_;
     Values cached_weights_;
 
-    neighbor_search::Position<2> position(double x, double y) const {
+    SearchIndex::Point position(double x, double y) const {
         if (!metric_) {
             return {x, y};
         }
@@ -1428,26 +1425,8 @@ class LocalKriging {
     }
 
     bool select(double x, double y, std::size_t count, LocalBuffers& work) const {
-        auto& selected_ids = work.selected_ids;
-        const auto target = position(x, y);
-        if (!search_->external) {
-            search_->tree.nearest_indices(target, query_, work.found, selected_ids);
-        } else {
-            work.found.clear();
-            search_->external->nearest(target, query_, work.found);
-            selected_ids.resize(work.found.size());
-            std::transform(work.found.begin(), work.found.end(), selected_ids.begin(),
-                           [](const auto& c) { return c.second; });
-        }
-        // Сортировка сохраняет порядок индексов в старом и новом треугольниках матрицы.
-        std::sort(selected_ids.begin(), selected_ids.end());
-        if (search_->external) {
-            require(selected_ids.size() == query_.count && !selected_ids.empty() &&
-                        selected_ids.back() < count &&
-                        std::adjacent_find(selected_ids.begin(), selected_ids.end()) == selected_ids.end(),
-                    "GRFS: Внешний поиск вернул неверный набор соседей");
-        }
-        return selected_ids != work.factored_ids;
+        search_->nearest_indices(position(x, y), query_, count, work.found, work.selected_ids);
+        return work.selected_ids != work.factored_ids;
     }
 
     template <class Visit>
@@ -1509,7 +1488,7 @@ class LocalKriging {
 
 public:
     LocalKriging(const Grid& grid, KernelTable&& C, const Observations& points, const Covariance& covariance,
-                 const Options& opt, SearchFactory factory)
+                 const Options& opt, SearchIndex::Factory factory)
         : search_(std::in_place, factory),
           query_{opt.max_neighbors, std::numeric_limits<double>::infinity(), opt.approximate_search},
           kriging_(opt.kriging), x0_(grid.x0), y0_(grid.y0) {
@@ -1661,8 +1640,10 @@ private:
     }
 };
 
+} // namespace
+
 // Неизменяемые данные одной модели для всех реализаций.
-class PreparedData {
+class SimulatorBase::PreparedData {
     Values owned_trend_;
     const Values& trend_;
     std::size_t trend_size_;
@@ -1771,7 +1752,7 @@ class PreparedData {
 public:
     PreparedData(const PreparedData&) = delete;
     PreparedData(Grid grid, const Covariance& covariance, const std::vector<Point>& points,
-                 const Options& opt, SearchFactory factory, const Values* borrowed, Values&& owned)
+                 const Options& opt, SearchIndex::Factory factory, const Values* borrowed, Values&& owned)
         : owned_trend_(std::move(owned)), trend_(borrowed ? *borrowed : owned_trend_),
           trend_size_(trend_.size()), grid_(validate_grid(grid, opt, trend_)), mean_(opt.mean.value_or(0.)) {
         report(opt.progress, 0);
@@ -1834,7 +1815,7 @@ public:
 };
 
 SimulatorBase::SimulatorBase(Grid grid, const Covariance& covariance, const std::vector<Point>& points,
-                             const Options& options, SearchFactory factory, const Values* borrowed,
+                             const Options& options, SearchIndex::Factory factory, const Values* borrowed,
                              Values&& owned)
     : prepared_(std::make_shared<const PreparedData>(grid, covariance, points, options, factory, borrowed,
                                                      std::move(owned))) {}
@@ -1851,14 +1832,11 @@ void SimulatorBase::generate(std::uint64_t seed, Values& field) const {
     generate(seed, field, work);
 }
 
-} // namespace detail
-
 Statistics estimate_statistics(const Grid& grid, const std::vector<Point>& points,
                                const std::vector<double>& trend, const Options& options) {
-    detail::validate_grid(grid, options, trend);
-    const auto data = detail::prepare_points(grid, points, options.max_control_points);
-    return gaussian_surface::marginal::statistics(detail::quantities(data, trend));
+    validate_grid(grid, options, trend);
+    const auto data = prepare_points(grid, points, options.max_control_points);
+    return gaussian_surface::marginal::statistics(quantities(data, trend));
 }
 
-} // namespace compact
 } // namespace surface_grfs

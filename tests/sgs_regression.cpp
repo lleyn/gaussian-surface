@@ -81,6 +81,13 @@ void check_weights() {
 // Внешний тип поиска позволяет сравнить таблицу смещений с полным поиском по дереву.
 struct TreeSearch : sgs::DefaultSearch {};
 
+struct InvalidSearch : TreeSearch {
+    void nearest(const neighbor_search::Position<3>&, neighbor_search::Query query,
+                 neighbor_search::Candidates& out) const {
+        out.emplace_back(0., query.count);
+    }
+};
+
 void check_regions() {
     const sgs::Grid grid{13, 11, 2};
     const sgs::Covariance model{.05, {{sgs::Kernel::spherical, .95, {{8., 4., 1.}}}}};
@@ -94,6 +101,12 @@ void check_regions() {
     std::vector<double> field, reference;
     sgs::simulate(grid, model, field, options, {{1, 5.}}, regions);
     sgs::simulate<TreeSearch>(grid, model, reference, options, {{1, 5.}}, regions);
+    try {
+        std::vector<double> invalid;
+        sgs::simulate<InvalidSearch>(grid, model, invalid, options, {{1, 5.}}, regions);
+        throw std::runtime_error("SGS: принят индекс соседа за пределами сетки");
+    } catch (const std::invalid_argument&) {
+    }
     for (std::size_t i = 0; i < regions.size(); ++i) {
         if (regions[i] < 0) {
             check(std::isnan(field.at(i)), "SGS: заполнена неактивная ячейка");

@@ -1,7 +1,7 @@
 #pragma once
 
 // Последовательное гауссово моделирование на сетке и на поверхности.
-#include "neighbor_search.h"
+#include "search_adapter.h"
 #include "surface_statistics.h"
 
 #include <cstddef>
@@ -11,9 +11,9 @@
 #include <vector>
 
 namespace sgs {
-inline namespace compact {
 
-using DefaultSearch = neighbor_search::KdTree<3>;
+using SearchIndex = gaussian_surface::SearchAdapter<3>;
+using DefaultSearch = SearchIndex::Default;
 
 // Сетка. В плоском массиве сначала меняется X, затем Y, затем Z.
 struct Vec3 {
@@ -186,13 +186,10 @@ struct SurfaceCellsInput {
     std::vector<double> secondary;
 };
 
-namespace detail {
-using SearchFactory = gaussian_surface::detail::ExternalSearch<3>::Factory;
 void simulate_grid(const Grid& grid, const Covariance& covariance, std::vector<double>& out,
                    const Options& options, const std::vector<CellData>& hard, const std::vector<int>& regions,
                    const NormalScores* transform, const std::vector<double>* base,
-                   const std::vector<double>& secondary, SearchFactory factory);
-} // namespace detail
+                   const std::vector<double>& secondary, SearchIndex::Factory factory);
 
 // Для ансамбля можно один раз распределить точки по ячейкам и затем передавать
 // полученную сетку центров и контрольные значения hard в simulate_surface.
@@ -210,8 +207,8 @@ inline void simulate(const Grid& grid, const Covariance& covariance, std::vector
                      const Options& options = {}, const std::vector<CellData>& hard = {},
                      const std::vector<int>& regions = {}, const NormalScores* transform = nullptr,
                      const std::vector<double>& secondary = {}) {
-    detail::simulate_grid(grid, covariance, out, options, hard, regions, transform, nullptr, secondary,
-                          gaussian_surface::detail::search_factory<3, Search>());
+    simulate_grid(grid, covariance, out, options, hard, regions, transform, nullptr, secondary,
+                  SearchIndex::factory<Search>());
 }
 
 // Поверхность по узлам. Моделируются отклонения от базы, результат содержит полные отметки.
@@ -222,8 +219,8 @@ inline void simulate_surface(const SurfaceGrid& grid, const std::vector<double>&
                              const std::vector<int>& regions = {},
                              const std::vector<double>& secondary = {}) {
     const Grid layer{grid.nx, grid.ny, 1, {grid.x0, grid.y0, 0}, {grid.dx, grid.dy, 1}};
-    detail::simulate_grid(layer, covariance, out, options, hard, regions, nullptr, &base, secondary,
-                          gaussian_surface::detail::search_factory<3, Search>());
+    simulate_grid(layer, covariance, out, options, hard, regions, nullptr, &base, secondary,
+                  SearchIndex::factory<Search>());
 }
 
 // Статистика отклонений контрольных значений от базы без запуска моделирования.
@@ -262,5 +259,4 @@ inline void simulate_surface_cells(const SurfaceCellsInput& input, std::vector<d
                                    input.regions, input.secondary);
 }
 
-} // namespace compact
 } // namespace sgs

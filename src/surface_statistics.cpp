@@ -5,7 +5,7 @@
 #include <utility>
 
 namespace gaussian_surface::marginal {
-namespace detail {
+namespace {
 
 // Масштабируем двоичной степенью. Даже для denorm_min получаем модуль ≥ 2⁻⁵¹,
 // поэтому произведения двух отклонений не теряются при малом разбросе данных.
@@ -78,14 +78,14 @@ inline Statistics summarize(const std::vector<double>& data, const SampleCenter&
     return {static_cast<double>(mean), static_cast<double>(sd), center.minimum, center.maximum};
 }
 
-} // namespace detail
+} // namespace
 
 // Два прохода для выбора опоры и среднего, третий для разброса. O(N) времени, O(1) памяти.
 Statistics statistics(const std::vector<double>& data) {
-    return detail::summarize(data, detail::SampleCenter(data));
+    return summarize(data, SampleCenter(data));
 }
 
-namespace detail {
+namespace {
 inline auto correlation_center(const std::vector<double>& data) {
     // Если диапазона long double хватает для произведения двух сумм квадратов,
     // отдельный проход для выбора масштаба и масштабирование каждой пары не нужны.
@@ -99,20 +99,20 @@ inline auto correlation_center(const std::vector<double>& data) {
         require(std::isfinite(offset), "Статистика: значение наблюдения должно быть конечным");
         return [origin, offset](long double value) { return value - origin - offset; };
     } else {
-        return [sample = detail::SampleCenter(data)](double value) { return sample.centered(value); };
+        return [sample = SampleCenter(data)](double value) { return sample.centered(value); };
     }
 }
-} // namespace detail
+} // namespace
 
 // Коэффициент Пирсона для двух свойств в одних точках. На константах он не определён.
 double correlation(const std::vector<double>& x, const std::vector<double>& y) {
     require(x.size() == y.size() && x.size() >= 2,
             "Статистика: для корреляции нужны хотя бы две пары наблюдений");
-    const auto cx = detail::correlation_center(x);
-    const auto cy = detail::correlation_center(y);
+    const auto cx = correlation_center(x);
+    const auto cy = correlation_center(y);
     long double xx = 0.;
     long double yy = 0.;
-    detail::CompensatedSum xy;
+    CompensatedSum xy;
     for (std::size_t i = 0; i < x.size(); ++i) {
         const long double dx = cx(x[i]);
         const long double dy = cy(y[i]);
@@ -121,7 +121,7 @@ double correlation(const std::vector<double>& x, const std::vector<double>& y) {
         xy.add(dx * dy);
     }
     require(xx > 0. && yy > 0., "Статистика: значения каждой из переменных должны различаться");
-    const double rho = static_cast<double>(xy.value() / detail::root(xx * yy));
+    const double rho = static_cast<double>(xy.value() / root(xx * yy));
     if (!std::isfinite(rho)) {
         throw std::overflow_error("Статистика: переполнение при расчёте корреляции");
     }
@@ -332,8 +332,8 @@ void ScoreTransform::prepare(const Settings& opt, const std::vector<double>& inp
     if (empirical || relative || opt.estimate_normal) {
         require(!data.empty(), "Распределение: для оценки по выборке нужны контрольные точки");
         if (!empirical && opt.estimate_normal) {
-            const detail::SampleCenter center(data);
-            stats = detail::summarize(data, center);
+            const SampleCenter center(data);
+            stats = summarize(data, center);
             mean_ = stats.mean;
             mean_correction_ =
                 static_cast<double>((static_cast<long double>(center.origin) - mean_) + center.offset);
@@ -589,7 +589,7 @@ Statistics ScoreTransform::normalize_samples(const std::vector<double>& data,
                                              std::vector<double>& adjusted) {
     if (sd_ == 0.) {
         const double bounded = std::clamp(mean_, lower, upper);
-        require(precision::almost_equal(mean_, bounded),
+        require(almost_equal(mean_, bounded),
                 "Нормальное распределение: при нулевом разбросе среднее выходит за заданные границы");
         mean_ = bounded;
     }
@@ -602,7 +602,7 @@ Statistics ScoreTransform::normalize_samples(const std::vector<double>& data,
         require(std::isfinite(data[i]), "Распределение: наблюдение должно быть конечным");
         const double value = sd_ == 0. ? mean_ : std::clamp(data[i], lower, upper);
         if (value != data[i]) {
-            if (!precision::almost_equal(data[i], value, tolerance)) {
+            if (!almost_equal(data[i], value, tolerance)) {
                 throw std::invalid_argument("Распределение: недопустимое наблюдение " + std::to_string(i));
             }
             // При привязке запись идёт в исходную выборку. Для const-входа
@@ -636,7 +636,7 @@ void ScoreTransform::prepare_ranks(const std::vector<double>& data, const std::v
         while (end < data.size()) {
             const auto i = order[end];
             const double tolerance = errors.empty() ? 0. : (std::max)(errors[anchor], errors[i]);
-            if (!precision::almost_equal(data[i], data[anchor], tolerance)) {
+            if (!almost_equal(data[i], data[anchor], tolerance)) {
                 break;
             }
             if (!adjusted.empty()) {
@@ -653,10 +653,10 @@ void ScoreTransform::prepare_ranks(const std::vector<double>& data, const std::v
 
 double ScoreTransform::empirical_score(double value) const {
     auto it = std::lower_bound(values_.begin(), values_.end(), value);
-    if (it != values_.begin() && precision::almost_equal(*(it - 1), value)) {
+    if (it != values_.begin() && almost_equal(*(it - 1), value)) {
         --it;
     }
-    require(it != values_.end() && precision::almost_equal(*it, value),
+    require(it != values_.end() && almost_equal(*it, value),
             "Эмпирическое распределение: для преобразования нужно значение из выборки");
     return StandardNormal::quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
 }
