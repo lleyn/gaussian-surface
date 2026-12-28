@@ -28,7 +28,9 @@ using DefaultSearch = neighbor_search::KdTree<3>;
 
 // 1. Сетка. В плоском массиве сначала меняется X, затем Y, затем Z.
 struct Vec3 {
-    double x = 0, y = 0, z = 0;
+    double x = 0;
+    double y = 0;
+    double z = 0;
 };
 
 namespace detail {
@@ -47,7 +49,9 @@ inline std::size_t product(std::size_t a, std::size_t b) {
 } // namespace detail
 
 struct Grid {
-    std::size_t nx = 1, ny = 1, nz = 1;
+    std::size_t nx = 1;
+    std::size_t ny = 1;
+    std::size_t nz = 1;
     Vec3 origin{};
     Vec3 spacing{1, 1, 1};
 
@@ -90,7 +94,7 @@ private:
         if (count == 1) return;
         const double magnitude = (std::max)(std::fabs(first), std::fabs(last));
         const double resolution = magnitude - std::nextafter(magnitude, 0.0);
-        detail::require(last > first && step >= resolution && double(count - 1) < 0x1p52,
+        detail::require(last > first && step >= resolution && double(count - 1) < detail::precision::half_step_limit,
                         "SGS: При таких координатах шаг сетки слишком мал, чтобы различить соседние узлы");
     }
 
@@ -114,10 +118,16 @@ private:
 // 2. Эллипсоиды ковариации и поиска задаются независимо.
 struct Ellipsoid {
     Vec3 ranges{1, 1, 1};
-    double azimuth_deg = 0, dip_deg = 0, roll_deg = 0;
+    double azimuth_deg = 0;
+    double dip_deg = 0;
+    double roll_deg = 0;
 };
 
-enum class Kernel { spherical, exponential, gaussian };
+enum class Kernel {
+    spherical,
+    exponential,
+    gaussian
+};
 
 struct Structure {
     Kernel kernel = Kernel::spherical;
@@ -136,7 +146,10 @@ struct Covariance {
 using gaussian_surface::marginal::Distribution;
 using gaussian_surface::marginal::Statistics;
 
-enum class Kriging { simple, ordinary };
+enum class Kriging {
+    simple,
+    ordinary
+};
 
 struct Options {
     std::uint64_t seed = 0;  // Определяет порядок обхода и случайные отклонения.
@@ -150,8 +163,10 @@ struct Options {
     Distribution distribution = Distribution::gaussian;
     double standard_deviation = 1.;
     bool estimate_normal = false;
-    std::optional<double> minimum, maximum;
-    bool minimum_relative = false, maximum_relative = false;
+    std::optional<double> minimum;
+    std::optional<double> maximum;
+    bool minimum_relative = false;
+    bool maximum_relative = false;
 
     // Связь со второй картой в тех же узлах.
     bool colocated_cokriging = false;
@@ -167,18 +182,28 @@ struct CellData {
 
 // Сетка поверхности по координатам первого узла и шагам.
 struct SurfaceGrid {
-    std::size_t nx, ny;
-    double x0, y0, dx, dy;
+    std::size_t nx;
+    std::size_t ny;
+    double x0;
+    double y0;
+    double dx;
+    double dy;
 };
 
 // Сетка по внешним границам ячеек. Узлы моделирования находятся в их центрах.
 struct SurfaceCellGrid {
-    std::size_t nx, ny;
-    double minx, maxx, miny, maxy;
+    std::size_t nx;
+    std::size_t ny;
+    double minx;
+    double maxx;
+    double miny;
+    double maxy;
 };
 
 struct SurfacePoint {
-    double x, y, value;
+    double x;
+    double y;
+    double value;
     double weight = 1;  // Вес при усреднении в ячейке.
 };
 
@@ -198,7 +223,8 @@ class Frame {
     Vector ranges_;
 
 public:
-    explicit Frame(const Ellipsoid& e) : ranges_(to_eigen(e.ranges)) {
+    explicit Frame(const Ellipsoid& e)
+        : ranges_(to_eigen(e.ranges)) {
         require(ranges_.allFinite() && ranges_.minCoeff() > 0 &&
                     std::isfinite(e.azimuth_deg) && std::isfinite(e.dip_deg) && std::isfinite(e.roll_deg),
                 "SGS: Неверно заданы полуоси или углы поворота эллипсоида");
@@ -208,9 +234,12 @@ public:
         const double az = radians(e.azimuth_deg);
         const double dip = radians(e.dip_deg);
         const double roll = radians(e.roll_deg);
-        const double sa = std::sin(az), ca = std::cos(az);
-        const double sd = std::sin(dip), cd = std::cos(dip);
-        const double sr = std::sin(roll), cr = std::cos(roll);
+        const double sa = std::sin(az);
+        const double ca = std::cos(az);
+        const double sd = std::sin(dip);
+        const double cd = std::cos(dip);
+        const double sr = std::sin(roll);
+        const double cr = std::cos(roll);
         axes_ << sa * cd, ca * cd, -sd,
                  -ca * cr + sa * sd * sr, sa * cr + ca * sd * sr, cd * sr,
                  ca * sr + sa * sd * cr, -sa * sr + ca * sd * cr, cd * cr;
@@ -238,7 +267,8 @@ class Model {
 public:
     double sill;
 
-    explicit Model(const Covariance& model) : sill(model.nugget) {
+    explicit Model(const Covariance& model)
+        : sill(model.nugget) {
         require(std::isfinite(sill) && sill >= 0, "SGS: Неверно задан эффект самородка");
         terms_.reserve(model.structures.size());
         for (const auto& s : model.structures) {
@@ -256,6 +286,7 @@ public:
     }
 
     double correlation(const Vector& lag) const {
+        // Эффект самородка учитываем только при нулевом смещении.
         if ((lag.array() == 0).all()) return 1.;
         double result = 0.;
         for (const auto& term : terms_) {
@@ -291,7 +322,8 @@ inline double Covariance::value(Vec3 lag) const {
 
 // 4. Взвешенная таблица перехода к нормальному распределению.
 class NormalScores {
-    std::vector<double> values_, scores_;
+    std::vector<double> values_;
+    std::vector<double> scores_;
     NormalScores() = default;
 
 public:
@@ -344,29 +376,22 @@ private:
         }
         scores_.reserve(mass.size());
         long double prefix = 0;
+        using gaussian_surface::marginal::StandardNormal;
         for (std::size_t i = 0; i < mass.size(); ++i) {
             const long double lower = prefix + 0.5L * mass[i];
             prefix += mass[i];
-            const double q = lower_quantile(static_cast<double>((std::min)(lower, upper[i]) / total));
+            const long double probability = (std::min)(lower, upper[i]) / total;
+            if (!(probability > 0.))
+                throw std::range_error("SGS: Вероятность слишком мала для преобразования к нормальному распределению");
+            const double q = probability < (std::numeric_limits<double>::min)()
+                ? StandardNormal::logQuantile(static_cast<double>(std::log(probability)))
+                : StandardNormal::quantile(static_cast<double>(probability));
             const double score = lower <= upper[i] ? q : -q;
             if (i && score <= scores_.back())
                 throw std::range_error(
                     "SGS: Точности вычислений недостаточно для учёта заданных весов при преобразовании");
             scores_.push_back(score);
         }
-    }
-
-    static double lower_quantile(double p) {
-        if (!(p > 0))
-            throw std::range_error("SGS: Вероятность слишком мала для преобразования к нормальному распределению");
-        if (p >= 0.5) return 0;
-        double lo = -40, hi = 0;
-        for (unsigned i = 0; i < 64; ++i) {
-            const double mid = (lo + hi) * 0.5;
-            if (0.5 * std::erfc(-mid * gaussian_surface::constants::inverse_sqrt_two) < p) lo = mid;
-            else hi = mid;
-        }
-        return (lo + hi) * 0.5;
     }
 
     // При очень большом размахе сначала уменьшаем все значения вдвое.
@@ -396,7 +421,8 @@ private:
 namespace detail {
 
 // 5. Поиск соседей в единичном шаре после нормирования координат.
-inline constexpr double search_radius = 1. + 8. * std::numeric_limits<double>::epsilon();
+inline constexpr double radius_roundoff = 8. * std::numeric_limits<double>::epsilon();
+inline constexpr double search_radius = 1. + radius_roundoff;
 inline constexpr double search_limit = search_radius * search_radius;
 
 using Index3 = Eigen::Matrix<std::int64_t, 3, 1>;
@@ -418,8 +444,15 @@ inline int region_of(const std::vector<int>& regions, std::size_t cell) {
 // Для больших окрестностей и раздельных областей строим деревья.
 template<class Search>
 class Neighborhood {
+    // Лимит относится ко всему прямоугольнику смещений до фильтрации эллипсоидом.
+    static constexpr std::size_t max_offset_box_size = 32768;
+    static constexpr double max_offset_slack = 1.e-4;
+    static constexpr double position_roundoff = 256. * std::numeric_limits<double>::epsilon();
+
     struct Offset {
-        int x, y, z;
+        int x;
+        int y;
+        int z;
         double distance2;
     };
 
@@ -436,11 +469,13 @@ class Neighborhood {
 public:
     Neighborhood(const Grid& grid, const Ellipsoid& search, const std::vector<int>& regions,
                  const std::vector<double>& known)
-        : grid_(grid), regions_(regions), frame_(search) {
+        : grid_(grid),
+          regions_(regions),
+          frame_(search) {
         // Запас нужен только для отбора кандидатов по округлённым координатам.
         const Vector extent = last_indices(grid_).cast<double>().cwiseProduct(to_eigen(grid_.spacing));
         const double scale = extent.maxCoeff() / to_eigen(search.ranges).minCoeff();
-        slack_ = 256 * std::numeric_limits<double>::epsilon() * (1 + scale);
+        slack_ = position_roundoff * (1. + scale);
         if constexpr (std::is_same_v<Search, DefaultSearch>) {
             // Для предельных размеров проверяем координаты каждого узла при построении дерева.
             if (extent.maxCoeff() <= (std::numeric_limits<double>::max)() / 3.) prepare_offsets();
@@ -475,23 +510,26 @@ public:
         const auto region = region_of(regions_, cell);
         const auto& tree = trees_.at(region);
 
-        // Перепроверяем расстояния по разности индексов, как в таблице смещений.
-        // Если граница отсечения проходит через группу равных расстояний, расширяем запрос.
-        auto count = cap < known.size() ? cap + 1 : known.size();
-        for (;;) {
-            candidates_.clear();
-            tree.nearest(target_, {count, search_radius + slack_}, candidates_);
-            for (auto& [key, id] : candidates_) {
-                if constexpr (!std::is_same_v<Search, DefaultSearch>)
-                    require(key >= 0. && id < known.size() && std::isfinite(known[id]) &&
-                            region_of(regions_, id) == region, "SGS: Внешний поиск вернул неверного соседа");
-                key = squared_length(normalized(coordinates(grid_, id) - origin));
-            }
+        // Как и в таблице смещений, вычитаем индексы до поворота и масштабирования.
+        const auto distance2 = [&](std::size_t id) {
+            return squared_length(normalized(coordinates(grid_, id) - origin));
+        };
+        if constexpr (std::is_same_v<Search, DefaultSearch>) {
+            tree.nearest_refined(target_, cap, search_radius, slack_, distance2, candidates_);
             std::sort(candidates_.begin(), candidates_.end());
-            if (candidates_.size() < count || count == known.size()) break;
-            const double cutoff = (std::min)(search_radius, std::sqrt(candidates_[cap - 1].first));
-            if (std::sqrt(candidates_.back().first) > cutoff + 2 * slack_) break;
-            count += (std::min)(count, known.size() - count);
+        } else {
+            // Внешний поиск поддерживает только nearest. Запрашиваем всю окрестность
+            // за один раз, чтобы учесть равные расстояния на границе выборки.
+            candidates_.clear();
+            tree.nearest(target_, {known.size(), search_radius + slack_}, candidates_);
+            for (auto& [key, id] : candidates_) {
+                require(key >= 0. && id < known.size() && std::isfinite(known[id]) &&
+                        region_of(regions_, id) == region, "SGS: Внешний поиск вернул неверного соседа");
+                key = distance2(id);
+            }
+            const auto count = (std::min)(cap, candidates_.size());
+            const auto middle = candidates_.begin() + std::ptrdiff_t(count);
+            std::partial_sort(candidates_.begin(), middle, candidates_.end());
         }
         for (const auto& [key, id] : candidates_) {
             if (key > search_limit || out.size() == cap) break;
@@ -512,11 +550,11 @@ private:
         }
         const Vector step = to_eigen(grid_.spacing);
         const Vector last = last_indices(grid_).cast<double>();
-        if (slack_ > 1e-4) return;
+        if (slack_ > max_offset_slack) return;
 
         const Vector bounds = (frame_.bounds() * (1 + slack_)).cwiseQuotient(step);
         const Vector radius = bounds.array().ceil().matrix().cwiseMin(last);
-        if ((2 * radius.array() + 1).prod() > 32768) return;
+        if ((2 * radius.array() + 1).prod() > max_offset_box_size) return;
         const Eigen::Vector3i r = radius.cast<int>();
         for (int z = -r.z(); z <= r.z(); ++z)
             for (int y = -r.y(); y <= r.y(); ++y)
@@ -550,16 +588,21 @@ private:
 
 // 6. Кригинг. Сохраняем корреляции для повторяющихся смещений узлов.
 class CorrelationCache {
+    // Полуширина кэша в шагах сетки. Более дальние связи вычисляем по запросу.
+    inline static const Index3 cache_radius_{32, 32, 8};
     const Model& model_;
     Vector step_;
-    Index3 radius_, width_;
+    Index3 radius_;
+    Index3 width_;
     std::vector<double> table_;
 
 public:
     CorrelationCache(const Grid& grid, const Model& model)
-        : model_(model), step_(to_eigen(grid.spacing)),
-          radius_(last_indices(grid).cwiseMin(Index3(32, 32, 8))),
-          width_(2 * radius_ + Index3::Ones()), table_(std::size_t(width_.prod()), -1.) {}
+        : model_(model),
+          step_(to_eigen(grid.spacing)),
+          radius_(last_indices(grid).cwiseMin(cache_radius_)),
+          width_(2 * radius_ + Index3::Ones()),
+          table_(std::size_t(width_.prod()), -1.) {}
 
     double operator()(const Index3& lag) {
         if ((lag.array().abs() > radius_.array()).any()) return compute(lag);
@@ -577,7 +620,8 @@ private:
 };
 
 struct GaussianMoments {
-    double mean, variance;
+    double mean;
+    double variance;
 
     double sample(double epsilon) const {
         const double value = mean + std::sqrt(variance) * epsilon;
@@ -590,18 +634,26 @@ struct GaussianMoments {
 // Локальный кригинг. Матрицы растут только при увеличении числа найденных соседей.
 class LocalKriging {
     using Block = Eigen::MatrixXd::BlockXpr;
-    enum Column { Target, Residual, Constant };
+    enum Column {
+        Target,
+        Residual,
+        Constant
+    };
 
     const Grid& grid_;
     GaussianMoments prior_;
     bool ordinary_;
     CorrelationCache correlation_;
     std::vector<Index3> locations_;
-    Eigen::MatrixXd R_, rhs_;
+    Eigen::MatrixXd R_;
+    Eigen::MatrixXd rhs_;
 
 public:
     LocalKriging(const Grid& grid, const Model& model, GaussianMoments prior, Kriging kind)
-        : grid_(grid), prior_(prior), ordinary_(kind == Kriging::ordinary), correlation_(grid, model) {}
+        : grid_(grid),
+          prior_(prior),
+          ordinary_(kind == Kriging::ordinary),
+          correlation_(grid, model) {}
 
     GaussianMoments condition(std::size_t cell, const std::vector<std::size_t>& neighbors,
                               const std::vector<double>& known) {
@@ -679,7 +731,8 @@ private:
 
     // До этого шага дисперсия выражена в долях исходной дисперсии поля.
     double scale_variance(double relative, double explained, Eigen::Index n) const {
-        const double tolerance = 64 * std::numeric_limits<double>::epsilon() * double(n) * (1 + explained);
+        constexpr double variance_roundoff = 64. * std::numeric_limits<double>::epsilon();
+        const double tolerance = variance_roundoff * double(n) * (1. + explained);
         if (!std::isfinite(relative) || relative < -tolerance)
             throw std::runtime_error(
                 "SGS: Недопустимая условная дисперсия. Проверьте обусловленность матрицы ковариации");
@@ -702,15 +755,21 @@ private:
 // 7. Уточнение по дополнительной карте, если оно включено.
 class Colocated {
     Statistics secondary_;
-    double rho_, mean_, scale_;
+    double rho_;
+    double mean_;
+    double scale_;
 
 public:
     Colocated(const Options& options, GaussianMoments prior, const std::vector<double>& secondary,
               const std::vector<double>& known, const std::vector<int>& regions)
-        : rho_(options.correlation_coefficient), mean_(prior.mean), scale_(std::sqrt(prior.variance)) {
+        : rho_(options.correlation_coefficient),
+          mean_(prior.mean),
+          scale_(std::sqrt(prior.variance)) {
         require(secondary.size() == known.size(),
                 "SGS: Размер дополнительной сетки не совпадает с размером основной");
-        std::vector<double> active, primary_pairs, secondary_pairs;
+        std::vector<double> active;
+        std::vector<double> primary_pairs;
+        std::vector<double> secondary_pairs;
         for (std::size_t i = 0; i < secondary.size(); ++i) {
             if (region_of(regions, i) < 0) continue;
             require(std::isfinite(secondary[i]),
@@ -732,7 +791,7 @@ public:
     GaussianMoments condition(GaussianMoments prior, double secondary) const {
         if (rho_ == 0.) return prior;
         const double y = (secondary - secondary_.mean) / secondary_.standard_deviation;
-        const double noise = 1. - rho_ * rho_;
+        const double noise = std::fma(-rho_, rho_, 1.);
         if (noise == 0.) return {mean_ + scale_ * rho_ * y, 0.};
 
         const double relative = prior.variance / scale_ / scale_;
@@ -757,7 +816,11 @@ class Simulation {
 public:
     Simulation(const Grid& grid, const Options& options, const std::vector<int>& regions,
                const NormalScores* transform, const std::vector<double>* base)
-        : grid_(grid), options_(options), regions_(regions), transform_(transform), base_(base) {
+        : grid_(grid),
+          options_(options),
+          regions_(regions),
+          transform_(transform),
+          base_(base) {
         const auto count = grid_.size();
         require(!base_ || base_->size() == count, "SGS: Размер базовой поверхности не совпадает с размером сетки");
         require(regions_.empty() || regions_.size() == count,
@@ -829,7 +892,8 @@ private:
     GaussianMoments prepare_field(const std::vector<CellData>& hard, double sill) {
         place_controls(hard);
         const bool fit_scores = options_.distribution != Distribution::gaussian;
-        std::vector<double> samples, errors;
+        std::vector<double> samples;
+        std::vector<double> errors;
         if (fit_scores) samples.reserve(hard.size());
         if (fit_scores && base_) errors.reserve(hard.size());
         for (std::size_t cell = 0; cell < values_.size(); ++cell) {
@@ -894,7 +958,13 @@ inline Grid cell_centers(const SurfaceCellGrid& grid) {
     require(grid.nx && grid.ny, "SGS: Число ячеек поверхности по каждой оси должно быть положительным");
     const double dx = (grid.maxx - grid.minx) / double(grid.nx);
     const double dy = (grid.maxy - grid.miny) / double(grid.ny);
-    const Grid layer{grid.nx, grid.ny, 1, {grid.minx + dx / 2, grid.miny + dy / 2, 0}, {dx, dy, 1}};
+    const Grid layer{
+        grid.nx,
+        grid.ny,
+        1,
+        {grid.minx + dx / 2, grid.miny + dy / 2, 0},
+        {dx, dy, 1}
+    };
     layer.validate();
     return layer;
 }
@@ -904,7 +974,8 @@ inline std::size_t cell_index(double coordinate, double minimum, double maximum,
     const double tolerance = precision::coordinate_tolerance(minimum, maximum, step);
     if (!std::isfinite(coordinate) || minimum - coordinate > tolerance || coordinate - maximum > tolerance)
         throw std::out_of_range("SGS: Точка поверхности находится за пределами сетки");
-    std::size_t first = 0, last = count;
+    std::size_t first = 0;
+    std::size_t last = count;
     while (last - first > 1) {
         const std::size_t middle = first + (last - first) / 2;
         // На общей границе (с учётом округления) выбираем ячейку с большим индексом.
@@ -919,7 +990,8 @@ inline std::size_t cell_index(double coordinate, double minimum, double maximum,
 // Масштабируем веса по самому большому из уже встреченных в ячейке.
 struct WeightedMean {
     double max_weight = 0;
-    long double total = 0, mean = 0;
+    long double total = 0;
+    long double mean = 0;
 
     void add(double value, double weight) {
         if (weight > max_weight) {
@@ -980,7 +1052,13 @@ inline std::vector<double> simulate_surface(const SurfaceGrid& grid, const std::
                                             const std::vector<CellData>& hard = {},
                                             const std::vector<int>& regions = {},
                                             const std::vector<double>& secondary = {}) {
-    const Grid layer{grid.nx, grid.ny, 1, {grid.x0, grid.y0, 0}, {grid.dx, grid.dy, 1}};
+    const Grid layer{
+        grid.nx,
+        grid.ny,
+        1,
+        {grid.x0, grid.y0, 0},
+        {grid.dx, grid.dy, 1}
+    };
     layer.validate();
     return detail::Simulation(layer, options, regions, nullptr, &base).run<Search>(covariance, hard, secondary);
 }

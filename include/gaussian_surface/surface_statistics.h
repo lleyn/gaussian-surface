@@ -34,6 +34,9 @@ namespace gaussian_surface::precision {
 // Несколько единиц округления для коротких цепочек операций с double.
 inline constexpr double roundoff = 4. * std::numeric_limits<double>::epsilon();
 
+// Начиная с 2⁵² индекс double уже не отличает узел от середины следующего шага.
+inline constexpr double half_step_limit = 1. / std::numeric_limits<double>::epsilon();
+
 // Абсолютный допуск после вычитания базы зависит от масштаба исходных отметок.
 // Без базы сохраняем различия и у свойств с очень маленькими значениями.
 inline bool almost_equal(double a, double b, double absolute_tolerance = 0.) {
@@ -59,10 +62,17 @@ namespace gaussian_surface::marginal {
 
 // gaussian — масштаб задаётся ковариацией, normal — средним и стандартным отклонением.
 // При наличии тренда распределение и границы относятся к отклонениям от него.
-enum class Distribution { gaussian, empirical, normal };
+enum class Distribution {
+    gaussian,
+    empirical,
+    normal
+};
 
 struct Statistics {
-    double mean, standard_deviation, minimum, maximum;
+    double mean;
+    double standard_deviation;
+    double minimum;
+    double maximum;
 };
 
 inline void require(bool valid, const char* message) {
@@ -99,7 +109,8 @@ inline long double compensated_mean(const Range& data, ValueOf value_of) {
             }
     }
     const auto scale = std::ldexp(1.L, -shift);
-    long double sum = 0., correction = 0.;
+    long double sum = 0.;
+    long double correction = 0.;
     for (const auto& item : data) {
         const long double value = value_of(item) * scale;
         const auto next = sum + value;
@@ -137,7 +148,9 @@ inline double correlation(const std::vector<double>& x, const std::vector<double
             "Для расчёта корреляции нужны хотя бы две пары наблюдений");
     const auto mx = mean_offset(x);
     const auto my = mean_offset(y);
-    long double xx = 0., yy = 0., xy = 0.;
+    long double xx = 0.;
+    long double yy = 0.;
+    long double xy = 0.;
     for (std::size_t i = 0; i < x.size(); ++i) {
         const auto dx = static_cast<long double>(x[i]) - x.front() - mx;
         const auto dy = static_cast<long double>(y[i]) - y.front() - my;
@@ -175,6 +188,7 @@ public:
     // Приближения и коэффициенты Стивена Мошье (Cephes, ndtri).
     // https://netlib.org/cephes/doubldoc.html#ndtri
     static double quantile(double p) {
+        // Только точные концы интервала дают бесконечный квантиль.
         if (p == 0.) return -std::numeric_limits<double>::infinity();
         if (p == 1.) return std::numeric_limits<double>::infinity();
 
@@ -193,7 +207,7 @@ public:
         // Справа от центра вероятность может округлиться до единицы.
         if (z > 0.) return std::log1p(-cdf(-z));
 
-        // В дальнем левом хвосте переходим к ряду до того, как cdf округлится до нуля.
+        // При z = −35 вероятность ещё порядка 10⁻²⁶⁸. Дальше считаем логарифм по ряду.
         constexpr double series_cutoff = -35.;
         if (z >= series_cutoff) return std::log(cdf(z));
 
@@ -210,7 +224,7 @@ public:
         const double log_half = std::log(0.5);
         if (log_p > log_half) return -quantile(-std::expm1(log_p));
 
-        // Ниже порога exp(log_p) может потерять точность или округлиться до нуля.
+        // exp(−680) ≈ 4,8 × 10⁻²⁹⁶. Оставляем запас до потери точности exp.
         constexpr double direct_exp_cutoff = -680.;
         if (log_p > direct_exp_cutoff) return quantile(std::exp(log_p));
 
@@ -306,17 +320,27 @@ private:
 // ────────────────────────────────────────────────────────────────────────
 
 class ScoreTransform {
-    // Для меньших вероятностей считаем отношения и суммы через логарифмы.
+    // ln(10⁻²⁹⁰) ≈ −668. Переходим к логарифмам до порога −680 в logQuantile,
+    // чтобы сохранить точность при умножении малых вероятностей.
     static constexpr double direct_probability_cutoff = 1.e-290;
 
-    std::vector<double> values_, ranks_;
-    double mean_ = 0., sd_ = 1.;
-    double lower_z_ = 0., upper_z_ = 0.;        // Границы в стандартной шкале.
-    double lower_tail_ = 0., upper_tail_ = 0.;  // Вероятности за границами.
-    double mass_ = 1., log_mass_ = 0.;          // Вероятность внутри границ и её логарифм.
+    std::vector<double> values_;
+    std::vector<double> ranks_;
+    double mean_ = 0.;
+    double sd_ = 1.;
+    // Границы в стандартной шкале.
+    double lower_z_ = 0.;
+    double upper_z_ = 0.;
+    // Вероятности за границами.
+    double lower_tail_ = 0.;
+    double upper_tail_ = 0.;
+    // Вероятность внутри границ и её логарифм.
+    double mass_ = 1.;
+    double log_mass_ = 0.;
     bool truncated_ = false;
     bool narrow_ = false;
-    double slope_ = 0., curvature_ = 0.;
+    double slope_ = 0.;
+    double curvature_ = 0.;
 
 public:
     double lower = -std::numeric_limits<double>::infinity();
@@ -435,8 +459,8 @@ private:
         } else {
             const double log_left = StandardNormal::logProbability(lower_z_, z);
             const double log_right = StandardNormal::logProbability(z, upper_z_);
-            if (log_left == -std::numeric_limits<double>::infinity()) return low_score;
-            if (log_right == -std::numeric_limits<double>::infinity()) return high_score;
+            if (std::isinf(log_left) && log_left < 0.) return low_score;
+            if (std::isinf(log_right) && log_right < 0.) return high_score;
             const double q = StandardNormal::logQuantile((std::min)(log_left, log_right) - log_mass_);
             result = log_left < log_right ? q : -q;
         }
@@ -476,10 +500,11 @@ private:
                 value = mean_;
                 continue;
             }
-            const bool near_lower = precision::almost_equal(value, lower, tolerance);
-            const bool near_upper = precision::almost_equal(value, upper, tolerance);
-            if (near_lower && (!near_upper || value - lower <= upper - value)) value = lower;
-            else if (near_upper) value = upper;
+            // Внутри интервала сохраняем исходное значение, даже если оно близко к границе.
+            if (value < lower && precision::almost_equal(value, lower, tolerance))
+                value = lower;
+            else if (value > upper && precision::almost_equal(value, upper, tolerance))
+                value = upper;
             require(std::isfinite(value) && value >= lower && value <= upper,
                     "Значение наблюдения выходит за границы распределения");
         }

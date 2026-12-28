@@ -58,6 +58,8 @@ template<std::size_t D>
 class KdTree {
     static_assert(D > 0);
     using Point = Position<D>;
+    static constexpr double approximate_factor = 1.1;
+    static constexpr double tie_roundoff = 16. * std::numeric_limits<double>::epsilon();
 
     struct Node {
         Point position;
@@ -87,20 +89,46 @@ public:
         out.clear();
         if (!query.count) return;
         if (!(query.radius >= 0.)) throw std::invalid_argument("Неверно задан радиус поиска");
-        const double factor = query.approximate ? 1.1 : 1.;
-        for (double coordinate : target)
-            if (!std::isfinite(coordinate)) throw std::invalid_argument("Координата запроса должна быть конечной");
+        const double factor = query.approximate ? approximate_factor : 1.;
+        validate_target(target);
         if constexpr (D != 2) {
             const double radius2 = query.radius * query.radius;
             if ((std::isnormal(radius2) || std::isinf(query.radius)) &&
-                search_subtree<true>(0, nodes_.size(), target, query.count, radius2, factor * factor, out))
+                search_subtree<true>(target, query.count, radius2, factor * factor, out))
                 return;
             out.clear();
         }
         // Если квадрат теряет точность, сравниваем сами длины. Формат ключа сохраняем.
-        search_subtree<false>(0, nodes_.size(), target, query.count, query.radius, factor, out);
+        search_subtree<false>(target, query.count, query.radius, factor, out);
         if constexpr (D != 2)
             for (auto& candidate : out) candidate.first = length_key<D>(candidate.first);
+    }
+
+    // Один обход с уточнением расстояний. Отличие длины по координатам дерева
+    // от уточнённой длины не должно превышать margin. В ответе — квадраты длин.
+    template<class SquaredDistance>
+    void nearest_refined(const Point& target, std::size_t count, double radius, double margin,
+                         SquaredDistance distance2, Candidates& out) const {
+        out.clear();
+        if (!count) return;
+        validate_target(target);
+        const double radius2 = radius * radius;
+        if (!(radius > 0. && std::isnormal(radius2) && margin >= 0.))
+            throw std::invalid_argument("Для уточнения нужен представимый квадрат радиуса и неотрицательный запас");
+
+        // Для любого r ≤ radius разность (r + margin)² − r² ограничена этим запасом.
+        const double padding = margin * (2. * radius + margin);
+        const auto limit = [&] {
+            return (out.size() == count ? out.front().first : radius2) + padding;
+        };
+        const auto offer = [&](const Node& node) {
+            if (squared_distance(target, node.position) > limit()) return;
+            const double key = distance2(node.id);
+            if (key <= radius2) keep_nearest({key, node.id}, count, out);
+        };
+        // Равенство оставляет шанс соседу с меньшим индексом по другую сторону плоскости.
+        const auto visit_far = [&](double delta) { return delta * delta <= limit(); };
+        traverse(0, nodes_.size(), target, offer, visit_far);
     }
 
     // Для запроса без радиуса можно сравнивать квадраты. Если выбор на границе
@@ -110,10 +138,11 @@ public:
         scratch.clear();
         bool complete = false;
         if constexpr (D == 2) {
-            if (query.count && query.radius == std::numeric_limits<double>::infinity()) {
+            if (query.count && std::isinf(query.radius) && query.radius > 0.) {
                 double rejected = query.radius;
-                complete = search_subtree<true>(0, nodes_.size(), target, query.count, query.radius,
-                                                query.approximate ? 1.1 * 1.1 : 1., scratch, &rejected);
+                const double factor = query.approximate ? approximate_factor : 1.;
+                complete = search_subtree<true>(target, query.count, query.radius,
+                                                factor * factor, scratch, &rejected);
                 if (complete && !scratch.empty() && ambiguous(rejected, scratch.front().first)) complete = false;
             }
         }
@@ -123,11 +152,18 @@ public:
     }
 
 private:
+    static void validate_target(const Point& target) {
+        for (double coordinate : target)
+            if (!std::isfinite(coordinate))
+                throw std::invalid_argument("Координата запроса должна быть конечной");
+    }
+
     // В двух измерениях чередуем оси. В остальных выбираем ось
     // с наибольшим разбросом координат в текущем поддереве.
     unsigned choose_axis(std::size_t first, std::size_t end, unsigned depth) const {
         if constexpr (D == 2) return depth % 2;
-        Point low = nodes_[first].position, high = low;
+        Point low = nodes_[first].position;
+        Point high = low;
         for (auto i = first + 1; i < end; ++i) {
             for (unsigned d = 0; d < D; ++d) {
                 low[d] = (std::min)(low[d], nodes_[i].position[d]);
@@ -140,6 +176,7 @@ private:
         return axis;
     }
 
+    // Для построения и активации нужен один строгий порядок без допуска.
     static bool precedes(const Point& position, std::size_t id, const Node& node, unsigned axis) {
         if (position[axis] == node.position[axis]) return id < node.id;
         return position[axis] < node.position[axis];
@@ -196,46 +233,61 @@ private:
         return length;
     }
 
-    template<bool Squared>
-    bool search_subtree(std::size_t first, std::size_t end, const Point& target, std::size_t count,
-                        double radius_key, double pruning_factor, Candidates& heap, double* rejected = nullptr) const {
-        if (first == end) return true;
+    // Сначала обходим ближнюю половину. Её соседи могут сузить область поиска.
+    template<class Offer, class VisitFar>
+    void traverse(std::size_t first, std::size_t end, const Point& target,
+                  const Offer& offer, const VisitFar& visit_far) const {
+        if (first == end) return;
         const auto mid = first + (end - first) / 2;
         const auto& node = nodes_[mid];
-        if (!node.active_count) return true;
-        if (node.active) {
+        if (!node.active_count) return;
+        if (node.active) offer(node);
+        const double delta = target[node.axis] - node.position[node.axis];
+        const bool left = delta < 0.;
+        traverse(left ? first : mid + 1, left ? mid : end, target, offer, visit_far);
+        if (visit_far(delta))
+            traverse(left ? mid + 1 : first, left ? end : mid, target, offer, visit_far);
+    }
+
+    template<bool Squared>
+    bool search_subtree(const Point& target, std::size_t count,
+                        double radius_key, double pruning_factor, Candidates& heap, double* rejected = nullptr) const {
+        bool reliable = true;
+        const auto offer = [&](const Node& node) {
             double key;
             if constexpr (Squared) {
                 key = squared_distance(target, node.position);
-                if (!std::isnormal(key) && target != node.position) return false;
+                if (!std::isnormal(key) && target != node.position) {
+                    reliable = false;
+                    return;
+                }
                 if (rejected && heap.size() == count)
                     *rejected = (std::min)(*rejected, (std::max)(key, heap.front().first));
-            } else key = distance(target, node.position);
+            } else {
+                key = distance(target, node.position);
+            }
             if (key <= radius_key) keep_nearest({key, node.id}, count, heap);
-        }
-        const double delta = target[node.axis] - node.position[node.axis];
-        const bool go_left = delta < 0;
-        if (!search_subtree<Squared>(go_left ? first : mid + 1, go_left ? mid : end,
-                       target, count, radius_key, pruning_factor, heap, rejected)) return false;
-        // Пока соседей мало, приближённый поиск тоже проверяет весь заданный радиус.
-        const double plane_key = Squared ? delta * delta : std::abs(delta);
-        bool visit_other = plane_key <= radius_key;
-        if (heap.size() == count) {
-            const double limit = heap.front().first, plane = plane_key * pruning_factor;
-            visit_other = plane <= limit;
+        };
+        const auto visit_far = [&](double delta) {
+            if (!reliable) return false;
+            const double plane_key = Squared ? delta * delta : std::abs(delta);
+            if (heap.size() < count) return plane_key <= radius_key;
+            const double limit = heap.front().first;
+            const double plane = plane_key * pruning_factor;
             if constexpr (Squared) {
                 if (ambiguous(plane, limit)) {
-                    if (pruning_factor != 1.) return false;
-                    visit_other = true;
+                    if (pruning_factor > 1.) reliable = false;
+                    return reliable;
                 }
             }
-        }
-        return !visit_other || search_subtree<Squared>(go_left ? mid + 1 : first, go_left ? end : mid,
-                           target, count, radius_key, pruning_factor, heap, rejected);
+            return plane <= limit;
+        };
+        traverse(0, nodes_.size(), target, offer, visit_far);
+        return reliable;
     }
 
     static bool ambiguous(double key, double cutoff) {
-        return std::abs(key - cutoff) <= 16. * std::numeric_limits<double>::epsilon() * cutoff;
+        return std::abs(key - cutoff) <= tie_roundoff * cutoff;
     }
 };
 

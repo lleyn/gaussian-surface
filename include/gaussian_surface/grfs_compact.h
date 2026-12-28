@@ -33,8 +33,12 @@ using DefaultSearch = neighbor_search::KdTree<2>;
 
 // 1. Сетка и параметры. Порядок узлов в массиве поля задаёт индекс y * nx + x.
 struct Grid {
-    std::size_t nx = 0, ny = 0;
-    double x0 = 0., y0 = 0., dx = 1., dy = 1.;
+    std::size_t nx = 0;
+    std::size_t ny = 0;
+    double x0 = 0.;
+    double y0 = 0.;
+    double dx = 1.;
+    double dy = 1.;
 };
 
 // Допуск учитывает округление x0 + i * шаг, но остаётся малой долей шага.
@@ -45,30 +49,50 @@ inline double snap_to_edge(double x, double first, double last, double step) {
     return x;
 }
 
-struct Point { double x = 0., y = 0., value = 0.; };
+struct Point {
+    double x = 0.;
+    double y = 0.;
+    double value = 0.;
+};
 
-enum class Kernel { spherical, exponential, gaussian, matern32 };
+enum class Kernel {
+    spherical,
+    exponential,
+    gaussian,
+    matern32
+};
 
 struct Structure {
     Kernel kernel = Kernel::spherical;
-    double partial_sill = 1., major_range = 1., minor_range = 1.;
+    double partial_sill = 1.;
+    double major_range = 1.;
+    double minor_range = 1.;
     double azimuth_deg = 0;
 };
 
 struct Covariance {
     double nugget = 0.;
-    std::vector<Structure> structures{{Kernel::spherical, 1, 1, 1, 0}};
+    std::vector<Structure> structures{Structure{}};
 };
 
-enum class Kriging { simple, ordinary };
-enum class SearchMode { global, local };
+enum class Kriging {
+    simple,
+    ordinary
+};
+
+enum class SearchMode {
+    global,
+    local
+};
 
 using gaussian_surface::marginal::Distribution;
 using gaussian_surface::marginal::Statistics;
 
 struct Options {
     std::optional<double> mean;
-    std::size_t fft_threads = 1, max_embedding_nodes = 16 * 1024 * 1024, max_control_points = 2048;
+    std::size_t fft_threads = 1;
+    std::size_t max_embedding_nodes = 16 * 1024 * 1024;
+    std::size_t max_control_points = 2048;
     Kriging kriging = Kriging::simple;
     SearchMode search_mode = SearchMode::global;
     std::size_t max_neighbors = 12;
@@ -79,8 +103,10 @@ struct Options {
     Distribution distribution = Distribution::gaussian;
     double standard_deviation = 1.;
     bool estimate_normal = false;
-    std::optional<double> minimum, maximum;
-    bool minimum_relative = false, maximum_relative = false;
+    std::optional<double> minimum;
+    std::optional<double> maximum;
+    bool minimum_relative = false;
+    bool maximum_relative = false;
     bool optimize_fft_size = false;  // Разрешить длины из множителей 2, 3 и 5.
     bool cache_local_weights = false;  // Запомнить соседей и веса для серии реализаций.
     // Номер структуры для поиска в осях анизотропии. Без номера используем обычные XY.
@@ -88,11 +114,19 @@ struct Options {
     std::size_t max_cache_bytes = 512 * 1024 * 1024; // Только веса и индексы, без буферов FFT.
 };
 
-enum class Correction { none, direct, fft, local, cached };
+enum class Correction {
+    none,
+    direct,
+    fft,
+    local,
+    cached
+};
 
 struct Diagnostics {
     Correction correction = Correction::none;
-    std::size_t neighbors = 0, cache_bytes = 0, largest_group = 0;
+    std::size_t neighbors = 0;
+    std::size_t cache_bytes = 0;
+    std::size_t largest_group = 0;
     double clipped_fraction = 0.; // Доля модуля спектра, удалённая при обнулении отрицательных частот.
     bool fft_fallback = false;
 };
@@ -104,14 +138,27 @@ struct Workspace {
 };
 
 struct PreparationInfo {
-    std::size_t embedding_nx, embedding_ny, control_points;
+    std::size_t embedding_nx;
+    std::size_t embedding_ny;
+    std::size_t control_points;
     bool compact_correction;
 };
+
+namespace detail {
+
+// Индексы идут с нуля, поэтому 16 бит хватает на 65 536 точек.
+constexpr bool can_use_short_ids(std::size_t count) {
+    constexpr auto max_id = (std::numeric_limits<std::uint16_t>::max)();
+    return count == 0 || count - 1 <= max_id;
+}
+
+} // namespace detail
 
 // Для оценки до создания симулятора укажите число уникальных контрольных точек.
 inline std::size_t cache_size_bytes(const Grid& g, std::size_t points, const Options& opt) {
     if (!opt.cache_local_weights || opt.search_mode != SearchMode::local || opt.max_neighbors >= points) return 0;
-    std::size_t bytes = sizeof(double) + (points <= 65536 ? sizeof(std::uint16_t) : sizeof(std::size_t));
+    const auto id_bytes = detail::can_use_short_ids(points) ? sizeof(std::uint16_t) : sizeof(std::size_t);
+    std::size_t bytes = sizeof(double) + id_bytes;
     for (auto factor : {g.nx, g.ny, opt.max_neighbors}) {
         if (factor && bytes > (std::numeric_limits<std::size_t>::max)() / factor)
             throw std::length_error("GRFS: Переполнение при расчёте размера кэша кригинга");
@@ -161,7 +208,7 @@ inline Grid validate_grid(Grid grid, const Options& options, const Values& trend
             "GRFS: Коэффициент расширения сетки (simulation_extent_factor) должен быть конечным и неотрицательным");
     auto check_axis = [](std::size_t n, double first, double step) {
         require(n > 0 && n < static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)()) / 4 &&
-                static_cast<double>(n - 1) < 0x1p52, "GRFS: Неверно заданы размеры сетки");
+                static_cast<double>(n - 1) < precision::half_step_limit, "GRFS: Неверно заданы размеры сетки");
         require(std::isfinite(first) && std::isfinite(step) && step > 0, "GRFS: Неверно задана геометрия сетки");
         const double extent = static_cast<double>(n - 1) * step;
         const double last = std::fma(static_cast<double>(n - 1), step, first);
@@ -187,9 +234,11 @@ class Anisotropy {
     Eigen::Vector2d ranges_;
 
 public:
-    explicit Anisotropy(const Structure& s) : ranges_(s.major_range, s.minor_range) {
+    explicit Anisotropy(const Structure& s)
+        : ranges_(s.major_range, s.minor_range) {
         const double angle = std::remainder(s.azimuth_deg, 360.) * constants::radians_per_degree;
-        const double sine = std::sin(angle), cosine = std::cos(angle);
+        const double sine = std::sin(angle);
+        const double cosine = std::cos(angle);
         axes_ << sine, cosine, cosine, -sine;
     }
 
@@ -208,11 +257,15 @@ class Model {
         Anisotropy metric;
         Kernel kernel;
         double fraction;
-        explicit Term(const Structure& s) : metric(s), kernel(s.kernel), fraction(s.partial_sill) {}
+        explicit Term(const Structure& s)
+            : metric(s),
+              kernel(s.kernel),
+              fraction(s.partial_sill) {}
     };
 
 private:
-    double dx_, dy_;
+    double dx_;
+    double dy_;
     std::vector<Term> terms_;
 
     static std::size_t support_steps(double extent, double spacing) {
@@ -223,11 +276,14 @@ private:
     }
 public:
     double sill;
-    std::size_t radius_x = 0, radius_y = 0;
+    std::size_t radius_x = 0;
+    std::size_t radius_y = 0;
     bool compact = true;
 
     Model(const Grid& grid, const Covariance& covariance)
-        : dx_(grid.dx), dy_(grid.dy), sill(covariance.nugget) {
+        : dx_(grid.dx),
+          dy_(grid.dy),
+          sill(covariance.nugget) {
         require(std::isfinite(sill) && sill >= 0, "GRFS: Неверно задан эффект самородка");
         for (const auto& s : covariance.structures) {
             require(std::isfinite(s.partial_sill) && s.partial_sill >= 0 &&
@@ -249,7 +305,8 @@ public:
 
     double correlation(std::ptrdiff_t hx, std::ptrdiff_t hy) const {
         if (hx == 0 && hy == 0) return 1.;
-        const double x = static_cast<double>(hx) * dx_, y = static_cast<double>(hy) * dy_;
+        const double x = static_cast<double>(hx) * dx_;
+        const double y = static_cast<double>(hy) * dy_;
         if (!std::isfinite(x) || !std::isfinite(y))
             throw std::overflow_error("GRFS: Переполнение при расчёте смещения на расширенной сетке");
         double result = 0.;
@@ -282,12 +339,16 @@ private:
 
 // 4. Контрольная точка опирается на один, два или четыре узла.
 struct SupportNode {
-    std::size_t x, y, index;
+    std::size_t x;
+    std::size_t y;
+    std::size_t index;
     double weight;
 };
 
 struct Constraint {
-    double target, x, y;
+    double target;
+    double x;
+    double y;
     std::array<SupportNode, 4> nodes{};
     std::size_t count = 0;
     const SupportNode* begin() const { return nodes.data(); }
@@ -299,6 +360,21 @@ struct Constraint {
         for (const auto& node : *this) z += node.weight * field.data()[node.index];
         return z;
     }
+
+    // При взаимном погашении слагаемых учитываем их масштаб, даже если цель близка к нулю.
+    double interpolation_scale(const Values& field, double expected) const {
+        double scale = std::abs(expected);
+        for (const auto& node : *this)
+            scale = (std::max)(scale, std::abs(node.weight * field[node.index]));
+        return scale;
+    }
+
+    // Одинаковый запас на округление при проверке блока и всей поверхности.
+    double tolerance(const Values& field, double expected) const {
+        constexpr double interpolation_roundoff = 64. * std::numeric_limits<double>::epsilon();
+        return interpolation_roundoff * interpolation_scale(field, expected);
+    }
+
     double residual(const Values& trend, double mean = 0.) const {
         return target - (trend.empty() ? mean : evaluate(trend));
     }
@@ -335,7 +411,12 @@ inline double axis_tolerance(double first, double step, std::size_t n) {
     return precision::coordinate_tolerance(first, std::fma(double(n - 1), step, first), step);
 }
 
-struct AxisLocation { std::size_t lo, hi; double fraction, coordinate; };
+struct AxisLocation {
+    std::size_t lo;
+    std::size_t hi;
+    double fraction;
+    double coordinate;
+};
 
 inline AxisLocation locate(double value, double first, double step, std::size_t n) {
     const double last = std::fma(static_cast<double>(n - 1), step, first);
@@ -353,7 +434,8 @@ inline AxisLocation locate(double value, double first, double step, std::size_t 
 
 // Для совпавших точек проверяем весь диапазон значений, а не только первую пару.
 struct ValueRange {
-    double low, high;
+    double low;
+    double high;
 
     void include(const ValueRange& other) {
         low = (std::min)(low, other.low);
@@ -463,7 +545,8 @@ namespace fft = ::POCKETFFT_NAMESPACE;
 
 // Таблица живёт только до подготовки кригинга. Дольше она нужна лишь при поиске без кэша.
 struct KernelTable {
-    std::size_t mx_ = 0, my_ = 0;
+    std::size_t mx_ = 0;
+    std::size_t my_ = 0;
     Values kernel_;
 
     static std::size_t wrap(std::ptrdiff_t d, std::size_t n) { return d < 0 ? n - std::size_t(-d) : std::size_t(d); }
@@ -493,7 +576,9 @@ class FftGrid {
 protected:
     using Complex = std::complex<double>;
     using Buffer = std::vector<Complex>;
-    std::size_t mx_, my_, workers_;
+    std::size_t mx_;
+    std::size_t my_;
+    std::size_t workers_;
 
     FftGrid(const Grid& grid, const Model& model, const Options& opt)
         : mx_(initial_length(grid.nx, model.compact, model.radius_x, opt)),
@@ -543,9 +628,11 @@ protected:
 };
 
 class Spectral : private FftGrid {
-    std::size_t grid_x_, grid_y_;
+    std::size_t grid_x_;
+    std::size_t grid_y_;
     Values amplitudes_;
-    bool clipped_ = false, fallback_ = false;
+    bool clipped_ = false;
+    bool fallback_ = false;
     double clipped_fraction_ = 0.;
 
     bool self_conjugate_x(std::size_t x) const { return x == 0 || 2 * x == mx_; }
@@ -572,7 +659,9 @@ class Spectral : private FftGrid {
 
     // Сильно отрицательные значения требуют большей сетки, если расширение разрешено.
     static bool spectrum_fits(const Buffer& freq, bool periodic) {
-        double peak = 0, smallest = 0, imaginary = 0;
+        double peak = 0;
+        double smallest = 0;
+        double imaginary = 0;
         for (const auto& z : freq) {
             if (!(std::isfinite(z.real()) && std::isfinite(z.imag())))
                 throw std::runtime_error("GRFS: Спектр ковариации содержит бесконечное или неопределённое значение");
@@ -580,7 +669,8 @@ class Spectral : private FftGrid {
             smallest = (std::min)(smallest, z.real());
             imaginary = (std::max)(imaginary, std::abs(z.imag()));
         }
-        const double tolerance = 1e-12 * (std::max)(1.0, peak);
+        constexpr double spectrum_tolerance = 1.e-12;
+        const double tolerance = spectrum_tolerance * (std::max)(1., peak);
         if (imaginary > tolerance) throw std::runtime_error("GRFS: Нарушена центральная симметрия ковариации");
         return periodic || smallest >= -tolerance;
     }
@@ -588,7 +678,8 @@ class Spectral : private FftGrid {
     void normalize_spectrum(Buffer& freq, Values& kernel_) {
         const std::size_t count = mx_ * my_;
         amplitudes_.resize(freq.size());
-        long double sum = 0., removed = 0.;
+        long double sum = 0.;
+        long double removed = 0.;
         for (std::size_t y = 0; y < my_; ++y) {
             const auto mirror_y = y ? my_ - y : 0;
             for (std::size_t x = 0; x < columns(); ++x) {
@@ -620,12 +711,15 @@ class Spectral : private FftGrid {
 
 public:
     Spectral(const Grid& grid, const Model& model, const Options& opt, KernelTable& table)
-        : FftGrid(grid, model, opt), grid_x_(grid.nx), grid_y_(grid.ny) {
+        : FftGrid(grid, model, opt),
+          grid_x_(grid.nx),
+          grid_y_(grid.ny) {
         const std::size_t usable = (std::min)(opt.max_embedding_nodes, Buffer{}.max_size());
         if (mx_ > usable / my_)
             throw std::length_error("GRFS: Превышен лимит узлов расширенной сетки (max_embedding_nodes). Проверьте радиус влияния и геометрию сетки");
         bool try_regular = opt.optimize_fft_size;
-        for (;;) {
+        // Каждый неудачный шаг меняет размер сетки. Расширение ограничено числом узлов.
+        while (mx_ <= usable / my_) {
             fill_kernel(model, table.kernel_);
             Buffer freq;
             forward(table.kernel_, freq);
@@ -650,12 +744,12 @@ public:
                     continue;
                 }
             }
-            if (mx_ > usable / my_ / 2)
-                throw std::runtime_error("GRFS: При подборе сетки для спектрального моделирования достигнут лимит узлов (max_embedding_nodes)");
-            const double xr = double(model.radius_x) / double(mx_), yr = double(model.radius_y) / double(my_);
+            const double xr = double(model.radius_x) / double(mx_);
+            const double yr = double(model.radius_y) / double(my_);
             if (grid_y_ == 1 || (grid_x_ > 1 && xr >= yr)) mx_ *= 2;
             else my_ *= 2;
         }
+        throw std::runtime_error("GRFS: При подборе сетки для спектрального моделирования достигнут лимит узлов (max_embedding_nodes)");
     }
 
     std::size_t nx() const { return mx_; }
@@ -849,15 +943,25 @@ public:
 
 // Ограничения на узлы в исходных единицах. Меняем x, сохраняя H x = z.
 class BoundConstraints {
-    double lower_, upper_;
+    static constexpr double bound_tolerance = 1.e-13;
+    static constexpr double min_multiplier_rate = 1.e-14;
+    static constexpr double min_direction_norm_squared = 1.e-24;
+    static constexpr std::size_t max_passes_per_node = 16;
+
+
+    double lower_;
+    double upper_;
 
     struct Violation {
         std::size_t node = 0;
-        double sign = 0., distance = 0.;
+        double sign = 0.;
+        double distance = 0.;
     };
     struct Active {
         std::size_t node;
-        double sign, multiplier, rate = 0.;
+        double sign;
+        double multiplier;
+        double rate = 0.;
     };
     struct StepLimit {
         double length;
@@ -870,7 +974,7 @@ class BoundConstraints {
         for (std::size_t i = 0; i < x.size(); ++i) {
             const double delta = std::clamp(x[i], lower_, upper_) - x[i];
             const double error = std::abs(delta);
-            if (error > worst.distance && error > 1.e-13 * (1. + std::abs(x[i])))
+            if (error > worst.distance && error > bound_tolerance * (1. + std::abs(x[i])))
                 worst = {i, std::copysign(1., delta), error};
         }
         return worst;
@@ -906,11 +1010,13 @@ class BoundConstraints {
 
     // Движемся до цели или до первого обнуления множителя активной границы.
     static StepLimit step_limit(const ActiveSet& active, double distance, double norm2) {
-        StepLimit limit{norm2 > 1.e-24 ? distance / norm2 : std::numeric_limits<double>::infinity(),
-                        active.size()};
+        const double step = norm2 > min_direction_norm_squared
+            ? distance / norm2
+            : std::numeric_limits<double>::infinity();
+        StepLimit limit{step, active.size()};
         for (std::size_t i = 0; i < active.size(); ++i) {
             const auto& a = active[i];
-            if (a.rate > 1.e-14 && a.multiplier / a.rate < limit.length)
+            if (a.rate > min_multiplier_rate && a.multiplier / a.rate < limit.length)
                 limit = {a.multiplier / a.rate, i};
         }
         return limit;
@@ -919,13 +1025,11 @@ class BoundConstraints {
     void enforce(const ObservationOperator& H, const GramSystem& G, Values& x) const {
         ActiveSet active;
         std::size_t passes = 0;
-        for (;;) {
-            auto goal = largest_violation(x);
-            if (goal.distance == 0.) return;
-
+        const auto max_passes = max_passes_per_node * (x.size() + 1);
+        for (auto goal = largest_violation(x); goal.distance > 0.; goal = largest_violation(x)) {
             double multiplier = 0.;
             while (goal.distance > 0.) {
-                if (++passes > 16 * (x.size() + 1)) {
+                if (++passes > max_passes) {
                     const auto& p = H.rows.front();
                     throw std::runtime_error("GRFS: Не удалось согласовать границы (X=" + std::to_string(p.x) +
                         ", Y=" + std::to_string(p.y) + "), шагов " + std::to_string(passes) +
@@ -937,7 +1041,7 @@ class BoundConstraints {
                 const auto [length, release] = step_limit(active, goal.distance, norm2);
                 // В вырожденной вершине оставшуюся ошибку проверит Projection.
                 if (!std::isfinite(length)) return;
-                if (norm2 > 1.e-24) as_vector(x) += length * d;
+                if (norm2 > min_direction_norm_squared) as_vector(x) += length * d;
                 multiplier += length;
                 for (auto& a : active) a.multiplier = (std::max)(0., a.multiplier - length * a.rate);
                 if (release == active.size()) {
@@ -968,15 +1072,22 @@ public:
     void bind_one(const Constraint& p, double target, Values& field, bool refine) const {
         for (std::size_t pass = 0; pass < (refine ? p.count : 1); ++pass) {
             const double error = target - p.evaluate(field);
-            if (error == 0.) return;
+            // Останавливаем поправки на уровне одного шага double в масштабе опор.
+            const double resolution = std::numeric_limits<double>::epsilon() * p.interpolation_scale(field, target);
+            if (std::abs(error) <= resolution) return;
             const double limit = error > 0. ? upper_ : lower_;
-            double norm2 = 0.;
+            // std::clamp устанавливает точную границу. Такие узлы уже нельзя сдвигать.
+            // После закрепления узлов могут остаться только очень малые веса.
+            // Нормируем их до деления, чтобы не потерять квадрат малой длины.
+            double norm = 0.;
             for (const auto& node : p)
-                if (field[node.index] != limit) norm2 += node.weight * node.weight;
-            if (norm2 == 0.) return;
+                if (field[node.index] != limit) norm = std::hypot(norm, node.weight);
+            if (!(norm > 0.)) return;
             for (const auto& node : p) {
                 auto& value = field[node.index];
-                if (value != limit) value = std::clamp(value + error * node.weight / norm2, lower_, upper_);
+                if (value == limit) continue;
+                const double change = error * (node.weight / norm) / norm;
+                value = std::clamp(value + change, lower_, upper_);
             }
         }
     }
@@ -985,11 +1096,13 @@ public:
 // Независимые группы наблюдений. Индексы H внутри блока относятся к его узлам.
 class Projection {
     struct Block {
-        Indices ids, nodes;
+        Indices ids;
+        Indices nodes;
         Observations rows;
         GramSystem G;
 
-        Block(const Observations& points, Indices group) : ids(std::move(group)) {
+        Block(const Observations& points, Indices group)
+            : ids(std::move(group)) {
             rows.reserve(ids.size());
             std::map<std::size_t, std::size_t> local_index;
             for (auto id : ids) {
@@ -1008,7 +1121,7 @@ class Projection {
             for (std::size_t i = 0; i < rows.size(); ++i) {
                 const double target = z[Eigen::Index(i)];
                 const double error = std::abs(rows[i].evaluate(x) - target);
-                if (!(error <= 1.e-10 * (1. + std::abs(target))))
+                if (!(error <= rows[i].tolerance(x, target)))
                     throw std::invalid_argument("GRFS: Невозможно согласовать границы в точке X=" +
                         std::to_string(rows[i].x) + ", Y=" + std::to_string(rows[i].y) +
                         ", невязка " + std::to_string(error));
@@ -1113,7 +1226,8 @@ class LocalKriging {
     Kriging kriging_;
     KernelTable C_;
     std::optional<Anisotropy> metric_;
-    double x0_, y0_;
+    double x0_;
+    double y0_;
     Indices wide_ids_;
     std::vector<std::uint16_t> short_ids_;
     Values cached_weights_;
@@ -1130,14 +1244,21 @@ class LocalKriging {
 
     struct Neighborhood {
         neighbor_search::Candidates found;
-        Indices selected_ids, factored_ids, old_index;
-        Values pair_covariance, next_pairs;
+        Indices selected_ids;
+        Indices factored_ids;
+        Indices old_index;
+        Values pair_covariance;
+        Values next_pairs;
         KrigingSystem K;
 
-        explicit Neighborhood(std::size_t n) : old_index(n), pair_covariance(index(n, 0)), next_pairs(pair_covariance.size()) {}
+        explicit Neighborhood(std::size_t n)
+            : old_index(n),
+              pair_covariance(index(n, 0)),
+              next_pairs(pair_covariance.size()) {}
 
         void match_points() {
-            for (std::size_t i = 0, j = 0; i < selected_ids.size(); ++i) {
+            std::size_t j = 0;
+            for (std::size_t i = 0; i < selected_ids.size(); ++i) {
                 while (j < factored_ids.size() && factored_ids[j] < selected_ids[i]) ++j;
                 old_index[i] = j < factored_ids.size() && factored_ids[j] == selected_ids[i] ? j : selected_ids.size();
             }
@@ -1148,7 +1269,8 @@ class LocalKriging {
             match_points();
             const auto n = selected_ids.size();
             K.prepare(n, [&](std::size_t i, std::size_t j) {
-                const auto a = old_index[i], b = old_index[j];
+                const auto a = old_index[i];
+                const auto b = old_index[j];
                 auto& value = next_pairs[index(i, j)];
                 value = a < n && b < n ? pair_covariance[index(a, b)]
                                       : C.covariance(points[selected_ids[i]], points[selected_ids[j]]);
@@ -1196,7 +1318,8 @@ class LocalKriging {
 
     template<class Id>
     void cache_weights(const Grid& grid, const KernelTable& C, const Observations& points, std::vector<Id>& cache) {
-        const auto count = grid.nx * grid.ny, n = query_.count;
+        const auto count = grid.nx * grid.ny;
+        const auto n = query_.count;
         cache.reserve(count * n);
         cached_weights_.reserve(count * n);
         Vector weights(eigen_size(n));
@@ -1224,13 +1347,15 @@ public:
     LocalKriging(const Grid& grid, KernelTable&& C, const Observations& points,
                  const Covariance& covariance, const Options& opt)
         : query_{opt.max_neighbors, std::numeric_limits<double>::infinity(), opt.approximate_search},
-          kriging_(opt.kriging), x0_(grid.x0), y0_(grid.y0) {
+          kriging_(opt.kriging),
+          x0_(grid.x0),
+          y0_(grid.y0) {
         Cholesky::check_size(query_.count);
         if (opt.search_structure) metric_.emplace(covariance.structures[*opt.search_structure]);
         for (std::size_t i = 0; i < points.size(); ++i) search_.add(position(points[i].x, points[i].y), i, true);
         search_.build();
         if (!opt.cache_local_weights) C_ = std::move(C);
-        else if (points.size() <= 65536) cache_weights(grid, C, points, short_ids_);
+        else if (can_use_short_ids(points.size())) cache_weights(grid, C, points, short_ids_);
         else cache_weights(grid, C, points, wide_ids_);
     }
 
@@ -1258,7 +1383,9 @@ public:
 // 9. Глобальный кригинг. Для короткой сферической модели готовим прямую поправку.
 class GlobalKriging {
     KrigingSystem K_;
-    std::size_t rx_ = 0, ry_ = 0, width_ = 0;
+    std::size_t rx_ = 0;
+    std::size_t ry_ = 0;
+    std::size_t width_ = 0;
     Values stencil_;
 
 public:
@@ -1277,10 +1404,12 @@ public:
         const auto height = 2 * ry_ + 1;
         std::size_t sources = 0;
         for (const auto& p : points) sources += p.count;
-        const double m = double(spectral.nx() * spectral.ny()), area = double(width_) * double(height);
+        const double m = double(spectral.nx() * spectral.ny());
+        const double area = double(width_) * double(height);
         if (area > m || double(sources) * area > m * (1. + std::log2(m)) || width_ > stencil_.max_size() / height) return;
         stencil_.reserve(width_ * height);
-        const auto rx = std::ptrdiff_t(rx_), ry = std::ptrdiff_t(ry_);
+        const auto rx = std::ptrdiff_t(rx_);
+        const auto ry = std::ptrdiff_t(ry_);
         for (auto y = -ry; y <= ry; ++y)
             for (auto x = -rx; x <= rx; ++x)
                 stencil_.push_back(C.correlation(x, y));
@@ -1304,7 +1433,8 @@ private:
         const auto y0 = node.y > ry_ ? node.y - ry_ : 0;
         const auto x1 = (std::min)(node.x + rx_, g.nx - 1);
         const auto y1 = (std::min)(node.y + ry_, g.ny - 1);
-        const auto rows = eigen_size(y1 - y0 + 1), cols = eigen_size(x1 - x0 + 1);
+        const auto rows = eigen_size(y1 - y0 + 1);
+        const auto cols = eigen_size(x1 - x0 + 1);
         const Eigen::Map<const Raster> kernel(stencil_.data(), eigen_size(2 * ry_ + 1), eigen_size(width_));
         as_grid(field, g.nx, g.ny).block(eigen_size(y0), eigen_size(x0), rows, cols) +=
             weight * kernel.block(eigen_size(y0 + ry_ - node.y), eigen_size(x0 + rx_ - node.x), rows, cols);
@@ -1400,7 +1530,7 @@ inline void finalize(const Observations& points, Values& field, bool uniform) {
     for (const auto& p : points)
         if (p.count == 1) field[p.nodes[0].index] = p.target;
     for (const auto& p : points) {
-        const double tolerance = 1.e-9 * (std::max)(1., std::abs(p.target));
+        const double tolerance = p.tolerance(field, p.target);
         if (!(std::abs(p.evaluate(field) - p.target) <= tolerance))
             throw std::runtime_error("GRFS: Отклонение от заданного значения в контрольной точке превышает допустимую погрешность");
     }
@@ -1490,12 +1620,16 @@ class BasicSimulator {
 public:
     BasicSimulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points = {},
                    std::vector<double> trend = {}, Options options = {})
-        : grid_(detail::validate_grid(grid, options, trend)), trend_(std::move(trend)),
+        : grid_(detail::validate_grid(grid, options, trend)),
+          trend_(std::move(trend)),
           points_(detail::prepare_points(grid_, points, options.max_control_points)),
-          detrended_values_(options.distribution == Distribution::gaussian ? Values{} : detail::quantities(points_, trend_)),
-          transform_(options.distribution == Distribution::gaussian ? std::nullopt
-                     : std::make_optional<detail::ScoreTransform>(options, detrended_values_,
-                           detail::residual_errors(points_, trend_))),
+          detrended_values_(options.distribution == Distribution::gaussian
+              ? Values{}
+              : detail::quantities(points_, trend_)),
+          transform_(options.distribution == Distribution::gaussian
+              ? std::nullopt
+              : std::make_optional<detail::ScoreTransform>(
+                    options, detrended_values_, detail::residual_errors(points_, trend_))),
           plan_(grid_, covariance, points_, detrended_values_, transform_, options),
           mean_(options.mean.value_or(0.)) {
         if (!plan_.constant()) prepare_targets(options);
