@@ -43,6 +43,43 @@ int main() {
 
 При многократном моделировании одной сетки SGS можно один раз вызвать `auto layer = sgs::prepare_surface_cells(grid, points, hard)`, где `hard` имеет тип `std::vector<sgs::CellData>`. Затем меняйте `options.seed` и вызывайте `sgs::simulate_surface(layer, base, covariance, field, options, hard)`.
 
+## Прогресс и отмена без Qt
+
+Обработчики необязательны и выполняются синхронно в потоке расчёта. SGS передаёт число обработанных и общее число свободных ячеек. Если свободных ячеек нет, приходят два уведомления `(0, 1)` и `(1, 1)`. GRFS отдельно сообщает проценты от 0 до 100 при подготовке плана (`Options`) и при каждой генерации (`Workspace`). План не хранит обработчик подготовки.
+
+Для отмены выбросьте исключение из обработчика. Оно выйдет из вызова без перехвата. В примере другой поток может установить `cancelled = true`, а `show` принимает процент выполнения.
+
+```cpp
+#include <atomic>
+#include <stdexcept>
+
+void calculate(bool use_sgs, const std::atomic_bool& cancelled, void (*show)(int),
+               std::vector<double>& field) {
+    auto update = [&](int percent) {
+        show(percent);
+        if (cancelled.load(std::memory_order_relaxed))
+            throw std::runtime_error("aborted");
+    };
+
+    if (use_sgs) {
+        sgs::Options options;
+        options.progress = [&](std::size_t done, std::size_t total) {
+            update(static_cast<int>(100.0 * done / total));
+        };
+        sgs::simulate({32, 32, 1}, {}, field, options);
+    } else {
+        surface_grfs::Options options;
+        options.progress = [&](int p) { update(p * 40 / 100); };
+        surface_grfs::Simulator plan({32, 32}, {}, {}, {}, options);
+        surface_grfs::Workspace work;
+        work.progress = [&](int p) { update(40 + p * 60 / 100); };
+        plan.generate(42, field, work);
+    }
+}
+```
+
+Отмена срабатывает на ближайшем уведомлении. Во время отдельного вызова FFT или решателя придётся дождаться его завершения. Публикуйте `field` только после успешного возврата. После отмены генерации можно повторно использовать план, рабочий буфер и выходной вектор.
+
 ## Изменения относительно compact-reworked
 
 Функции генерации теперь возвращают `void`. Из интерфейса удалены отчёты, диагностические счётчики и `estimate_memory`. Функции `estimate_statistics` вычисляют параметры выборки. В `surface_statistics.h` используйте `statistics(data)` и методы `StandardNormal` в стиле `snake_case`. В `neighbor_search.h` поиск заполняет переданные по ссылке векторы результатов и использует их ёмкость повторно.

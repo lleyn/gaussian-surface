@@ -307,6 +307,56 @@ void check_aliasing() {
                                    "GRFS: пропущено изменение размера заимствованного тренда");
 }
 
+void check_progress() {
+    struct Cancelled {};
+    const grfs::Grid grid{16, 16};
+    const std::vector<grfs::Point> points{{1., 1., 1.}, {4., 3., 2.}, {7., 6., 3.}};
+    for (int mode = 0; mode < 3; ++mode) {
+        grfs::Options options;
+        options.search_mode = mode == 0 ? grfs::SearchMode::global : grfs::SearchMode::local;
+        options.max_neighbors = 2;
+        options.cache_local_weights = mode == 2;
+        const auto expected = sample(grfs::Simulator(grid, {}, points, {}, options), 42);
+        int preparation = -1, generation = -1;
+        const auto advance = [](int& last, int percent) {
+            check((last < 0 ? percent == 0 : percent > last) && percent <= 100,
+                  "GRFS: нарушен порядок прогресса");
+            last = percent;
+        };
+
+        bool cancel = true;
+        options.progress = [&](int percent) {
+            advance(preparation, percent);
+            if (cancel && percent > (options.cache_local_weights ? 65 : 15) && percent < 100) {
+                throw Cancelled{};
+            }
+        };
+        rejects<Cancelled>([&] { (void)grfs::Simulator(grid, {}, points, {}, options); },
+                           "GRFS: пропущена отмена подготовки");
+        preparation = -1;
+        cancel = false;
+        const grfs::Simulator plan(grid, {}, points, {}, options);
+        check(preparation == 100, "GRFS: подготовка не завершена");
+
+        grfs::Workspace work;
+        std::vector<double> field;
+        cancel = true;
+        work.progress = [&](int percent) {
+            advance(generation, percent);
+            if (cancel && percent > 40 && percent < 85) {
+                throw Cancelled{};
+            }
+        };
+        auto concurrent = std::async(std::launch::async, [&] { return sample(plan, 42); });
+        rejects<Cancelled>([&] { plan.generate(42, field, work); }, "GRFS: пропущена отмена генерации");
+        cancel = false;
+        generation = -1;
+        plan.generate(42, field, work);
+        check(generation == 100 && field == expected && concurrent.get() == expected,
+              "GRFS: отмена повлияла на повторную или параллельную генерацию");
+    }
+}
+
 void check_validation() {
     const grfs::Grid grid{8, 8};
     grfs::Options options;
@@ -360,6 +410,7 @@ int main() {
         check_fft_fallback();
         check_output();
         check_aliasing();
+        check_progress();
         check_validation();
         std::cout << "GRFS OK\n";
     } catch (const std::exception& e) {

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -164,6 +165,10 @@ struct Options {
     bool colocated_cokriging = false;
     double correlation_coefficient = 0.8;
     bool estimate_correlation = false;
+
+    // Готово и всего свободных ячеек. Для пустого пути один шаг завершения.
+    // Обработчик вызывается синхронно. Для отмены достаточно выбросить исключение.
+    std::function<void(std::size_t, std::size_t)> progress{};
 };
 
 // Номер ячейки в плоском массиве и точное значение в ней.
@@ -1037,11 +1042,33 @@ public:
             "SGS: для совместного кригинга нужна карта secondary размера сетки, иначе её следует опустить");
         const Model model(covariance);
         const auto prior = prepare_field(hard, model.sill);
+        const auto total = path_.empty() ? std::size_t{1} : path_.size();
+        if (options_.progress) {
+            options_.progress(0, total);
+        }
         simulate_path<Search>(model, prior, secondary);
         restore_values(hard);
+        if (options_.progress) {
+            options_.progress(total, total);
+        }
     }
 
 private:
+    // Не более 200 блоков. Последнее уведомление отправляем после восстановления отметок.
+    template <class Visit> void visit_path(Visit visit) {
+        const auto total = path_.size();
+        const auto step = options_.progress ? 1 + (total - 1) / 200 : total;
+        for (std::size_t i = 0; i < total;) {
+            const auto end = (std::min)(i + step, total);
+            for (; i < end; ++i) {
+                visit(path_[i]);
+            }
+            if (i < total) {
+                options_.progress(i, total);
+            }
+        }
+    }
+
     template <class Search>
     void simulate_path(const Model& model, GaussianMoments prior, const std::vector<double>& secondary) {
         std::optional<Colocated> colocated;
@@ -1055,11 +1082,11 @@ private:
         }
         // Постоянное смещение сразу даёт итоговые отметки без обратного преобразования.
         if (const auto offset = scores_ ? scores_->constant() : std::nullopt) {
-            for (auto cell : path_) {
+            visit_path([&](std::size_t cell) {
                 const double z = *offset + (base_ ? (*base_)[cell] : 0.);
                 require(std::isfinite(z), "SGS: Сумма базы и постоянного смещения вне диапазона double");
                 values_[cell] = z;
-            }
+            });
             path_.clear();
             return;
         }
@@ -1072,7 +1099,7 @@ private:
         std::vector<Neighbor> neighbors;
         neighbors.reserve((std::min)(initial_neighbor_limit, plan_.neighbor_limit));
         // Путь зависит от предыдущих значений. Параллельно можно запускать независимые реализации.
-        for (const auto cell : path_) {
+        visit_path([&](std::size_t cell) {
             search.nearest(cell, values_, neighbors);
             auto moments = kriging.condition(neighbors, values_);
             if (colocated) {
@@ -1080,7 +1107,7 @@ private:
             }
             values_[cell] = moments.sample(normal(rng));
             search.mark(cell);
-        }
+        });
     }
 
     std::size_t place_controls(const std::vector<CellData>& hard) {

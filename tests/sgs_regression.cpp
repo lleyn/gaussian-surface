@@ -310,6 +310,52 @@ void check_axes() {
     }
 }
 
+void check_progress() {
+    struct Cancelled {};
+    sgs::SimulationInput input;
+    input.grid = {32, 16, 1};
+    input.hard = {{0, 1.}};
+    input.options.seed = 42;
+    std::vector<double> field, expected;
+    sgs::simulate(input, expected);
+
+    std::size_t steps = 511, previous = 0, calls = 0;
+    bool cancel = true;
+    input.options.progress = [&](std::size_t done, std::size_t total) {
+        check(total == steps && done <= total && (calls ? done > previous : done == 0),
+              "SGS: нарушен порядок прогресса");
+        previous = done;
+        ++calls;
+        if (cancel && done >= total / 2 && done < total) {
+            throw Cancelled{};
+        }
+    };
+    try {
+        sgs::simulate(input, field);
+        throw std::runtime_error("SGS: пропущена отмена в середине расчёта");
+    } catch (const Cancelled&) {
+    }
+    cancel = false;
+    calls = 0;
+    sgs::simulate(input, field);
+    check(previous == steps && calls <= 201 && field == expected,
+          "SGS: неверный результат или прогресс после отмены");
+
+    input.options.distribution = sgs::Distribution::normal;
+    input.options.mean = 1.;
+    input.options.standard_deviation = 0.;
+    calls = 0;
+    sgs::simulate(input, field);
+    check(previous == steps && calls > 2, "SGS: пропущен прогресс постоянного поля");
+
+    input.grid = {2, 1, 1};
+    input.regions = {0, -1};
+    steps = 1;
+    calls = 0;
+    sgs::simulate(input, field);
+    check(previous == steps && calls == 2, "SGS: неверный прогресс без свободных ячеек");
+}
+
 void check_threads() {
     sgs::SimulationInput input;
     input.grid = {17, 19, 3};
@@ -337,5 +383,6 @@ void check_sgs() {
     check_failures();
     check_conditioning();
     check_axes();
+    check_progress();
     check_threads();
 }
