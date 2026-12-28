@@ -14,13 +14,13 @@
 
 namespace {
 namespace grfs = surface_grfs;
-constexpr grfs::Grid grid{7, 6, -8., 12., .5, 1.25};
-constexpr std::size_t nodes = grid.nx * grid.ny;
-constexpr std::size_t samples = 4;
-constexpr std::size_t unknowns = samples + 1;
+constexpr grfs::Grid reference_grid{7, 6, -8., 12., .5, 1.25};
+constexpr std::size_t reference_nodes = reference_grid.nx * reference_grid.ny;
+constexpr std::size_t reference_points = 4;
+constexpr std::size_t unknowns = reference_points + 1;
 using Weights = std::array<long double, unknowns>;
 using System = std::array<Weights, unknowns>;
-using Row = std::array<long double, nodes>;
+using Row = std::array<long double, reference_nodes>;
 
 // Метод Гаусса с выбором главного элемента вместо формул через множитель Холецкого.
 // Размер до 5×5. Используем только заведомо хорошо обусловленные эталоны.
@@ -70,8 +70,10 @@ long double kernel(grfs::Kernel kind, long double r) {
 }
 
 long double covariance(std::size_t i, std::size_t j, const grfs::Covariance& model) {
-    const auto dx = (static_cast<long double>(i % grid.nx) - j % grid.nx) * grid.dx;
-    const auto dy = (static_cast<long double>(i / grid.nx) - j / grid.nx) * grid.dy;
+    const auto dx =
+        (static_cast<long double>(i % reference_grid.nx) - j % reference_grid.nx) * reference_grid.dx;
+    const auto dy =
+        (static_cast<long double>(i / reference_grid.nx) - j / reference_grid.nx) * reference_grid.dy;
     long double result = i == j ? model.nugget : 0.;
     for (const auto& structure : model.structures) {
         const auto angle = structure.azimuth_deg * std::acos(-1.L) / 180.L;
@@ -86,12 +88,12 @@ long double covariance(std::size_t i, std::size_t j, const grfs::Covariance& mod
 // H задаём как произведение линейных базисных функций. Лаги и веса
 // интерполяции известны точно и не зависят от округления границ в симуляторе.
 Row interpolation(const grfs::Point& point) {
-    const auto x = (point.x - grid.x0) / grid.dx;
-    const auto y = (point.y - grid.y0) / grid.dy;
+    const auto x = (point.x - reference_grid.x0) / reference_grid.dx;
+    const auto y = (point.y - reference_grid.y0) / reference_grid.dy;
     Row row{};
-    for (std::size_t i = 0; i < nodes; ++i) {
-        const auto wx = 1.L - std::abs(static_cast<long double>(i % grid.nx) - x);
-        const auto wy = 1.L - std::abs(static_cast<long double>(i / grid.nx) - y);
+    for (std::size_t i = 0; i < reference_nodes; ++i) {
+        const auto wx = 1.L - std::abs(static_cast<long double>(i % reference_grid.nx) - x);
+        const auto wy = 1.L - std::abs(static_cast<long double>(i / reference_grid.nx) - y);
         row[i] = (std::max)(wx, 0.L) * (std::max)(wy, 0.L);
     }
     return row;
@@ -118,12 +120,12 @@ void check_field(const grfs::Covariance& model, bool ordinary, bool optimized, b
     opt.mean = .25 * scale;
     std::vector<double> base;
     if (trend) {
-        for (std::size_t i = 0; i < nodes; ++i) {
+        for (std::size_t i = 0; i < reference_nodes; ++i) {
             base.push_back(scale * (.5 - static_cast<double>(i) / 16.));
         }
     }
-    const grfs::Simulator free_plan(grid, scaled, {}, base, opt);
-    const grfs::Simulator bound_plan(grid, scaled, observations, base, opt);
+    const grfs::Simulator free_plan(reference_grid, scaled, {}, base, opt);
+    const grfs::Simulator bound_plan(reference_grid, scaled, observations, base, opt);
     const auto info = bound_plan.diagnostics();
     stress::check(!info.periodic_aliasing_possible && info.clipped_fraction < 1.e-13,
                   "Эталон требует полной непериодической ковариации");
@@ -132,38 +134,38 @@ void check_field(const grfs::Covariance& model, bool ordinary, bool optimized, b
                   "При обусловливании изменилась сетка FFT");
     const auto prior = free_plan.generate(seed);
     const auto actual = bound_plan.generate(seed);
-    stress::check(prior.size() == nodes && actual.size() == nodes, "Размер поля");
+    stress::check(prior.size() == reference_nodes && actual.size() == reference_nodes, "Размер поля");
 
     // B = C Hᵀ. Решаем [H B, 1; 1ᵀ, 0] [α, β]ᵀ = [z−H u, 0]ᵀ.
     // Последняя строка и столбец нужны только для обычного кригинга.
-    std::array<Row, samples> h{}, cross{};
+    std::array<Row, reference_points> h{}, cross{};
     Weights rhs{};
     System matrix{};
-    for (std::size_t p = 0; p < samples; ++p) {
+    for (std::size_t p = 0; p < reference_points; ++p) {
         h[p] = interpolation(observations[p]);
         rhs[p] = observations[p].value / scale;
-        for (std::size_t j = 0; j < nodes; ++j) {
+        for (std::size_t j = 0; j < reference_nodes; ++j) {
             if (h[p][j] == 0) {
                 continue;
             }
             rhs[p] -= h[p][j] * (prior[j] / scale);
-            for (std::size_t i = 0; i < nodes; ++i) {
+            for (std::size_t i = 0; i < reference_nodes; ++i) {
                 cross[p][i] += covariance(i, j, model) * h[p][j];
             }
         }
-        matrix[p][samples] = matrix[samples][p] = 1.;
+        matrix[p][reference_points] = matrix[reference_points][p] = 1.;
     }
-    for (std::size_t p = 0; p < samples; ++p) {
-        for (std::size_t q = 0; q < samples; ++q) {
-            for (std::size_t i = 0; i < nodes; ++i) {
+    for (std::size_t p = 0; p < reference_points; ++p) {
+        for (std::size_t q = 0; q < reference_points; ++q) {
+            for (std::size_t i = 0; i < reference_nodes; ++i) {
                 matrix[p][q] += h[p][i] * cross[q][i];
             }
         }
     }
-    const auto weights = solve(matrix, rhs, ordinary ? unknowns : samples);
-    for (std::size_t i = 0; i < nodes; ++i) {
-        long double expected = prior[i] / scale + weights[samples];
-        for (std::size_t p = 0; p < samples; ++p) {
+    const auto weights = solve(matrix, rhs, ordinary ? unknowns : reference_points);
+    for (std::size_t i = 0; i < reference_nodes; ++i) {
+        long double expected = prior[i] / scale + weights[reference_points];
+        for (std::size_t p = 0; p < reference_points; ++p) {
             expected += cross[p][i] * weights[p];
         }
         // Допуск в единицах стандартного отклонения покрывает погрешность FFT
@@ -222,15 +224,18 @@ void check_inputs(stress::Suite& suite) {
     for (double value : {infinity, -infinity, std::numeric_limits<double>::quiet_NaN()}) {
         const auto suffix = "/" + std::to_string(value);
         suite.run("grfs/input/trend" + suffix, [&] {
-            stress::rejects<std::invalid_argument>(
-                [&] { (void)grfs::Simulator(grid, {}, {}, std::vector<double>(nodes, value)); });
+            stress::rejects<std::invalid_argument>([&] {
+                (void)grfs::Simulator(reference_grid, {}, {}, std::vector<double>(reference_nodes, value));
+            });
         });
         suite.run("grfs/input/control" + suffix, [&] {
-            stress::rejects<std::invalid_argument>(
-                [&] { (void)grfs::Simulator(grid, {}, {{grid.x0, grid.y0, value}}); });
+            stress::rejects<std::invalid_argument>([&] {
+                (void)grfs::Simulator(reference_grid, {}, {{reference_grid.x0, reference_grid.y0, value}});
+            });
         });
         suite.run("grfs/input/model" + suffix, [&] {
-            stress::rejects<std::invalid_argument>([&] { (void)grfs::Simulator(grid, {value, {}}); });
+            stress::rejects<std::invalid_argument>(
+                [&] { (void)grfs::Simulator(reference_grid, {value, {}}); });
         });
     }
     suite.run("grfs/input/control-limit", [] {
