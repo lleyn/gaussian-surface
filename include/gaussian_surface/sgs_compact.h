@@ -60,27 +60,27 @@ struct Grid {
     Vec3 origin{}; // Центр (0,0,0). X на восток, Y на север, Z вверх.
     Vec3 spacing{1, 1, 1};
 
-    [[nodiscard]] std::size_t size() const {
+    std::size_t size() const {
         detail::require(nx && ny && nz, "SGS: Размеры сетки должны быть положительными");
         return detail::product(detail::product(nx, ny), nz);
     }
 
     void validate() const {
-        static_cast<void>(size());
+        size();
         gaussian_surface::detail::validate_axis(nx, origin.x, spacing.x, "SGS");
         gaussian_surface::detail::validate_axis(ny, origin.y, spacing.y, "SGS");
         gaussian_surface::detail::validate_axis(nz, origin.z, spacing.z, "SGS");
     }
 
-    [[nodiscard]] std::size_t index(std::size_t i, std::size_t j, std::size_t k) const {
-        static_cast<void>(size());
+    std::size_t index(std::size_t i, std::size_t j, std::size_t k) const {
+        size();
         if (i >= nx || j >= ny || k >= nz) {
             throw std::out_of_range("SGS: Индекс узла выходит за пределы сетки");
         }
         return linear_index(i, j, k);
     }
 
-    [[nodiscard]] std::size_t cell_at(Vec3 point) const {
+    std::size_t cell_at(Vec3 point) const {
         validate();
         return linear_index(cell(point.x, origin.x, spacing.x, nx), cell(point.y, origin.y, spacing.y, ny),
                             cell(point.z, origin.z, spacing.z, nz));
@@ -132,8 +132,8 @@ struct Covariance {
     std::vector<Structure> structures{Structure{}};
 
     // Полная дисперсия C(0) = nugget + сумма partial_sill. Для преобразований нормируем её к 1.
-    [[nodiscard]] double sill() const;
-    [[nodiscard]] double value(Vec3 lag) const;
+    double sill() const;
+    double value(Vec3 lag) const;
 };
 
 using gaussian_surface::marginal::Distribution;
@@ -208,9 +208,7 @@ struct MemoryEstimate {
     std::size_t generation_bytes = 0;
     std::size_t cache_bytes = 0;
 
-    [[nodiscard]] std::size_t peak_bytes() const noexcept {
-        return (std::max)(preparation_bytes, generation_bytes);
-    }
+    std::size_t peak_bytes() const noexcept { return (std::max)(preparation_bytes, generation_bytes); }
 };
 
 struct PreparationInfo {
@@ -352,8 +350,7 @@ class NormalScores {
     NormalScores() = default;
 
 public:
-    [[nodiscard]] static NormalScores fit(const std::vector<double>& values,
-                                          const std::vector<double>& weights = {}) {
+    static NormalScores fit(const std::vector<double>& values, const std::vector<double>& weights = {}) {
         using detail::require;
         require(weights.empty() || values.size() == weights.size(),
                 "SGS: Число весов должно совпадать с числом значений");
@@ -386,10 +383,10 @@ public:
         return table;
     }
 
-    [[nodiscard]] double forward(double value) const { return interpolate(value, values_, scores_, true); }
-    [[nodiscard]] double inverse(double score) const { return interpolate(score, scores_, values_); }
+    double forward(double value) const { return interpolate(value, values_, scores_, true); }
+    double inverse(double score) const { return interpolate(score, scores_, values_); }
 
-    [[nodiscard]] bool contains(double value) const noexcept {
+    bool contains(double value) const noexcept {
         return !values_.empty() && std::isfinite(value) &&
                (value >= values_.front() || detail::precision::almost_equal(value, values_.front())) &&
                (value <= values_.back() || detail::precision::almost_equal(value, values_.back()));
@@ -463,8 +460,8 @@ private:
 };
 
 // Именованные входы владеют массивами. Вызов принимает их по ссылке, повторного копирования нет.
-// Например: SimulationInput data; data.grid = grid; data.regions = mask;
-// Diagnostics info; auto values = simulate(data, info);
+// Готовые массивы можно передать позиционным перегрузкам по const&
+// или переместить в именованный вход, например input.base = std::move(base).
 struct SimulationInput {
     Grid grid;
     Covariance covariance;
@@ -581,6 +578,7 @@ struct SearchPlan {
     SearchPlan(const Grid& grid, const Options& options, const Domains& domains)
         : frame(options.search), step(to_eigen(grid.spacing)), multiple_domains(domains.count > 1),
           neighbor_limit((std::min)(options.max_neighbors, domains.active)) {
+        require(options.max_neighbors > 0, "SGS: max_neighbors должен быть положительным");
         // Запас на вычитание двух абсолютных позиций в дереве и преобразования координат.
         // Критерий окончательного приёма всегда проверяется по разности индексов.
         constexpr double position_roundoff = 256. * std::numeric_limits<double>::epsilon();
@@ -610,7 +608,7 @@ struct SearchPlan {
         offset_radius = radius.cast<int>();
     }
 
-    [[nodiscard]] Index3 cache_width() const { return 2 * cache_radius + Index3::Ones(); }
+    Index3 cache_width() const { return 2 * cache_radius + Index3::Ones(); }
 };
 
 // Ограничиваем предварительное выделение для большого пользовательского max_neighbors.
@@ -652,7 +650,7 @@ public:
         }
     }
 
-    [[nodiscard]] SearchMethod method() const noexcept {
+    SearchMethod method() const noexcept {
         if constexpr (!std::is_same_v<Search, DefaultSearch>) {
             return SearchMethod::external;
         } else {
@@ -666,12 +664,9 @@ public:
         }
     }
 
-    void nearest(std::size_t cell, std::size_t cap, const std::vector<double>& known,
-                 std::vector<Neighbor>& out) {
+    void nearest(std::size_t cell, const std::vector<double>& known, std::vector<Neighbor>& out) {
         out.clear();
-        if (!cap) {
-            return;
-        }
+        const auto cap = plan_.neighbor_limit;
         if (use_offsets_) {
             if (plan_.multiple_domains) {
                 scan_offsets<true>(cell, cap, known, out);
@@ -809,7 +804,7 @@ struct GaussianMoments {
     double mean;
     double variance;
 
-    [[nodiscard]] double sample(double epsilon) const {
+    double sample(double epsilon) const {
         const double value = mean + std::sqrt(variance) * epsilon;
         if (!std::isfinite(value)) {
             throw std::overflow_error("SGS: Переполнение при расчёте моделируемого значения");
@@ -996,8 +991,6 @@ public:
     Colocated(const Options& options, GaussianMoments prior, const std::vector<double>& secondary,
               const std::vector<double>& known, const std::vector<int>& regions)
         : rho_(options.correlation_coefficient), mean_(prior.mean), scale_(std::sqrt(prior.variance)) {
-        require(secondary.size() == known.size(),
-                "SGS: Размер дополнительной сетки не совпадает с размером основной");
         std::vector<double> active;
         std::vector<double> primary_pairs;
         std::vector<double> secondary_pairs;
@@ -1031,7 +1024,7 @@ public:
         }
     }
 
-    [[nodiscard]] bool informative() const noexcept { return rho_ != 0.; }
+    bool informative() const noexcept { return rho_ != 0.; }
 
     // Стандартизованная дополнительная переменная y = ρx + η, Var(η) = 1 − ρ².
     // Явная ветвь при |ρ| = 1 исключает деление 0/0 в детерминированном пределе.
@@ -1116,17 +1109,13 @@ public:
         require(!base_ || base_->size() == count,
                 "SGS: Размер базовой поверхности не совпадает с размером сетки");
         require(std::isfinite(options_.mean), "SGS: mean должен быть конечным");
-        require(options_.max_neighbors > 0, "SGS: max_neighbors должен быть положительным");
         require(options_.kriging == Kriging::simple || options_.kriging == Kriging::ordinary,
                 "SGS: неизвестный тип кригинга");
         require(!options_.estimate_correlation || options_.colocated_cokriging,
                 "SGS: оценка корреляции требует совместного кригинга");
         require(!options_.estimate_normal || options_.distribution == Distribution::normal,
                 "SGS: estimate_normal требует распределения normal");
-        require((!options_.minimum_relative || options_.minimum) &&
-                    (!options_.maximum_relative || options_.maximum),
-                "SGS: для относительной границы нужно указать процент расширения");
-        gaussian_surface::marginal::validate(options_);
+        gaussian_surface::marginal::validate_simulation_options(options_);
         require(!transform_ || options_.distribution == Distribution::gaussian,
                 "SGS: Выберите что-то одно — таблицу преобразования или распределение");
     }
@@ -1193,7 +1182,7 @@ private:
         neighbors.reserve((std::min)(initial_neighbor_limit, plan_.neighbor_limit));
         // Путь зависит от предыдущих значений. Параллельно можно запускать независимые реализации.
         for (const auto cell : path_) {
-            search.nearest(cell, options_.max_neighbors, values_, neighbors);
+            search.nearest(cell, values_, neighbors);
             auto moments = kriging.condition(cell, neighbors, values_);
             if (colocated) {
                 moments = colocated->condition(moments, secondary[cell]);
@@ -1440,10 +1429,9 @@ inline Grid surface_layer(const SurfaceGrid& grid) {
 // 10. Публичный API. Для заданных сетки, маски и лимита соседей оцениваем стоимость
 // одной реализации стандартным поиском без запуска. Расчёт с запасом на полностью
 // заполненный путь и таблицу рангов. Не входит сортировка исходных точек поверхности.
-[[nodiscard]] inline MemoryEstimate estimate_memory(const Grid& grid, const Options& options = {},
-                                                    const std::vector<int>& regions = {}) {
+inline MemoryEstimate estimate_memory(const Grid& grid, const Options& options = {},
+                                      const std::vector<int>& regions = {}) {
     grid.validate();
-    detail::require(options.max_neighbors > 0, "SGS: max_neighbors должен быть положительным");
     const detail::Domains domains(grid.size(), regions);
     const detail::SearchPlan plan(grid, options, domains);
     const auto method = !domains.active   ? SearchMethod::none
@@ -1481,10 +1469,9 @@ simulate_surface(const SurfaceGrid& grid, const std::vector<double>& base, const
 }
 
 // Статистика отклонений контрольных значений от базы без запуска моделирования.
-[[nodiscard]] inline Statistics estimate_statistics(const SurfaceCellGrid& grid,
-                                                    const std::vector<double>& base,
-                                                    const std::vector<SurfacePoint>& points,
-                                                    const std::vector<int>& regions = {}) {
+inline Statistics estimate_statistics(const SurfaceCellGrid& grid, const std::vector<double>& base,
+                                      const std::vector<SurfacePoint>& points,
+                                      const std::vector<int>& regions = {}) {
     const auto cells = detail::prepare_surface_cells(grid, points);
     detail::require(base.size() == grid.nx * grid.ny,
                     "SGS: Размер базовой поверхности не совпадает с размером сетки");
@@ -1526,7 +1513,7 @@ template <class Search = DefaultSearch>
 }
 
 template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double> simulate(const SimulationInput& input, Diagnostics& info) {
+inline std::vector<double> simulate(const SimulationInput& input, Diagnostics& info) {
     input.grid.validate();
     return detail::Simulation(input.grid, input.options, input.regions,
                               input.transform ? &*input.transform : nullptr, nullptr, &info)
@@ -1540,7 +1527,7 @@ template <class Search = DefaultSearch>
 }
 
 template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double> simulate_surface(const SurfaceInput& input, Diagnostics& info) {
+inline std::vector<double> simulate_surface(const SurfaceInput& input, Diagnostics& info) {
     const auto layer = detail::surface_layer(input.grid);
     return detail::Simulation(layer, input.options, input.regions, nullptr, &input.base, &info)
         .run<Search>(input.covariance, input.hard, input.secondary);
@@ -1553,8 +1540,7 @@ template <class Search = DefaultSearch>
 }
 
 template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double> simulate_surface_cells(const SurfaceCellsInput& input,
-                                                                Diagnostics& info) {
+inline std::vector<double> simulate_surface_cells(const SurfaceCellsInput& input, Diagnostics& info) {
     const auto cells = detail::prepare_surface_cells(input.grid, input.points);
     return detail::Simulation(cells.layer, input.options, input.regions, nullptr, &input.base, &info)
         .run<Search>(input.covariance, cells.hard, input.secondary);

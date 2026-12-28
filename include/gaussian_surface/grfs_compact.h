@@ -46,7 +46,7 @@ struct Grid {
 };
 
 // Допуск учитывает округление x0 + i * шаг, но остаётся малой долей шага.
-[[nodiscard]] inline double snap_to_edge(double x, double first, double last, double step) noexcept {
+inline double snap_to_edge(double x, double first, double last, double step) noexcept {
     const double tolerance = gaussian_surface::precision::coordinate_tolerance(first, last, step);
     if (std::abs(x - first) <= tolerance) {
         return first;
@@ -210,6 +210,10 @@ struct PreparationInfo {
 
 namespace detail {
 
+inline bool use_local(const Options& options, std::size_t count) noexcept {
+    return options.search_mode == SearchMode::local && options.max_neighbors < count;
+}
+
 // Индексы идут с нуля, поэтому 16 бит хватает на 65 536 точек.
 constexpr bool can_use_short_ids(std::size_t count) noexcept {
     constexpr auto max_id = (std::numeric_limits<std::uint16_t>::max)();
@@ -219,8 +223,8 @@ constexpr bool can_use_short_ids(std::size_t count) noexcept {
 } // namespace detail
 
 // Для оценки до создания симулятора укажите число уникальных контрольных точек.
-[[nodiscard]] inline std::size_t cache_size_bytes(const Grid& g, std::size_t points, const Options& opt) {
-    if (!opt.cache_local_weights || opt.search_mode != SearchMode::local || opt.max_neighbors >= points) {
+inline std::size_t cache_size_bytes(const Grid& g, std::size_t points, const Options& opt) {
+    if (!opt.cache_local_weights || !detail::use_local(opt, points)) {
         return 0;
     }
     const auto id_bytes = detail::can_use_short_ids(points) ? sizeof(std::uint16_t) : sizeof(std::size_t);
@@ -269,11 +273,7 @@ inline Eigen::Map<Raster> as_grid(Values& data, std::size_t nx, std::size_t ny) 
 inline Grid validate_grid(Grid grid, const Options& options, const Values& trend) {
     require(options.fft_threads > 0 && options.max_embedding_nodes > 0,
             "GRFS: Число потоков БПФ и лимит узлов расширенной сетки должны быть положительными");
-    gaussian_surface::marginal::validate(options);
-    require(!options.minimum_relative || options.minimum,
-            "GRFS: Для minimum_relative требуется граница minimum");
-    require(!options.maximum_relative || options.maximum,
-            "GRFS: Для maximum_relative требуется граница maximum");
+    gaussian_surface::marginal::validate_simulation_options(options);
     require(!options.mean || std::isfinite(*options.mean), "GRFS: Неверно задано среднее значение");
     require(options.kriging == Kriging::simple || options.kriging == Kriging::ordinary,
             "GRFS: Неверно задан тип кригинга");
@@ -760,7 +760,7 @@ protected:
 
     // На малых вложениях накладные расходы синхронизации выше выигрыша FFT.
     // Порог для 1 и 4 потоков измерен в grfs_bench. После расширения проверяем заново.
-    [[nodiscard]] std::size_t fft_workers() const noexcept {
+    std::size_t fft_workers() const noexcept {
         constexpr std::size_t serial_limit = 128 * 128;
         return mx_ <= serial_limit / my_ ? 1 : workers_;
     }
@@ -1385,6 +1385,20 @@ class Projection {
             G.factor(ObservationOperator{rows}, nodes.size());
         }
 
+        void gather(const Values& field, Values& x) const {
+            x.clear();
+            x.reserve(nodes.size());
+            for (auto node : nodes) {
+                x.push_back(field[node]);
+            }
+        }
+
+        void scatter(const Values& x, Values& field) const {
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                field[nodes[i]] = x[i];
+            }
+        }
+
         void verify(const Vector& z, const Values& x) const {
             for (std::size_t i = 0; i < rows.size(); ++i) {
                 const double target = z[static_cast<Eigen::Index>(i)];
@@ -1528,11 +1542,7 @@ public:
             if (!refine) {
                 continue;
             }
-            x.clear();
-            x.reserve(block.nodes.size());
-            for (auto node : block.nodes) {
-                x.push_back(field[node]);
-            }
+            block.gather(field, x);
             Vector z(eigen_size(block.ids.size()));
             for (std::size_t i = 0; i < block.ids.size(); ++i) {
                 z[static_cast<Eigen::Index>(i)] = block.rows[i].target;
@@ -1552,9 +1562,7 @@ public:
                     x[row.nodes[0].index] = row.target;
                 }
             }
-            for (std::size_t i = 0; i < x.size(); ++i) {
-                field[block.nodes[i]] = x[i];
-            }
+            block.scatter(x, field);
         }
     }
 
@@ -1566,15 +1574,9 @@ public:
             bounds.bind_one(points[id], targets[id], field, refine, report);
         }
         for (const auto& block : blocks_) {
-            x.clear();
-            x.reserve(block.nodes.size());
-            for (auto node : block.nodes) {
-                x.push_back(field[node]);
-            }
+            block.gather(field, x);
             block.project(targets, x, bounds, refine, report);
-            for (std::size_t i = 0; i < x.size(); ++i) {
-                field[block.nodes[i]] = x[i];
-            }
+            block.scatter(x, field);
         }
     }
 };
@@ -1917,10 +1919,6 @@ inline MemoryEstimate memory_estimate(const Grid& grid, const PreparationInfo& i
     return {mx, my, diag.cache_bytes, prepared, (std::max)(fft_peak, kriging_peak), generation};
 }
 
-inline bool use_local(const Options& options, std::size_t count) noexcept {
-    return options.search_mode == SearchMode::local && options.max_neighbors < count;
-}
-
 // Один подготовленный план можно использовать для всех реализаций с теми же данными.
 template <class Search> class FieldPlan {
     std::optional<Spectral> spectral_;
@@ -2215,9 +2213,9 @@ public:
 // Предполагаем неконстантное поле, начальный размер FFT и свёртку для global.
 // При отрицательном спектре сетка может вырасти, а прямое суммирование меняет
 // состав буферов. После подготовки используйте diagnostics().memory.
-[[nodiscard]] inline MemoryEstimate estimate_memory(const Grid& grid, const Covariance& covariance,
-                                                    std::size_t unique_points, const Options& options = {},
-                                                    bool has_trend = false) {
+inline MemoryEstimate estimate_memory(const Grid& grid, const Covariance& covariance,
+                                      std::size_t unique_points, const Options& options = {},
+                                      bool has_trend = false) {
     detail::validate_grid(grid, options, {});
     if (unique_points > options.max_control_points) {
         throw std::length_error("GRFS: Число точек превышает max_control_points");
@@ -2243,9 +2241,8 @@ public:
 // 11. Статистика наблюдений и генерация поверхностей.
 // Оценка распределения по уникальным наблюдениям или остаткам от тренда.
 // Неверные данные вызывают invalid_argument, превышение лимитов — length_error.
-[[nodiscard]] inline Statistics estimate_statistics(const Grid& grid, const std::vector<Point>& points,
-                                                    const std::vector<double>& trend = {},
-                                                    const Options& options = {}) {
+inline Statistics estimate_statistics(const Grid& grid, const std::vector<Point>& points,
+                                      const std::vector<double>& trend = {}, const Options& options = {}) {
     detail::validate_grid(grid, options, trend);
     const auto data = detail::prepare_points(grid, points, options.max_control_points);
     return gaussian_surface::marginal::statistics(detail::quantities(data, trend));
@@ -2300,13 +2297,9 @@ public:
         : prepared_(std::make_shared<const Prepared>(grid, covariance, points, std::move(trend), options)) {}
 
     // После перемещения методы доступа возвращают пустую статистику.
-    [[nodiscard]] PreparationInfo info() const noexcept {
-        return prepared_ ? prepared_->info() : PreparationInfo{};
-    }
+    PreparationInfo info() const noexcept { return prepared_ ? prepared_->info() : PreparationInfo{}; }
 
-    [[nodiscard]] Diagnostics diagnostics() const noexcept {
-        return prepared_ ? prepared_->diagnostics() : Diagnostics{};
-    }
+    Diagnostics diagnostics() const noexcept { return prepared_ ? prepared_->diagnostics() : Diagnostics{}; }
 
     // Независимое поле в исходных единицах. Одинаковый seed воспроизводится
     // в одной сборке и окружении. Основная стоимость FFT — O(M log M).
@@ -2321,14 +2314,13 @@ public:
         return data().generate(seed, work, nullptr);
     }
 
-    [[nodiscard]] std::vector<double> generate(std::uint64_t seed, GenerationDiagnostics& report) const {
+    std::vector<double> generate(std::uint64_t seed, GenerationDiagnostics& report) const {
         Workspace work;
         return generate(seed, work, report);
     }
 
     // Публикуем показатели только после успешной проверки всех наблюдений.
-    [[nodiscard]] std::vector<double> generate(std::uint64_t seed, Workspace& work,
-                                               GenerationDiagnostics& report) const {
+    std::vector<double> generate(std::uint64_t seed, Workspace& work, GenerationDiagnostics& report) const {
         GenerationDiagnostics current;
         auto field = data().generate(seed, work, &current);
         report = current;

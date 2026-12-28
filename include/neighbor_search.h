@@ -30,15 +30,14 @@ using Candidates = std::vector<Candidate>;
 
 // В двух измерениях ключ равен расстоянию. std::hypot защищает от переполнения
 // при возведении в квадрат. В остальных размерностях сравниваем квадраты расстояний.
-template <std::size_t D> [[nodiscard]] inline double length_key(double length) noexcept {
+template <std::size_t D> inline double length_key(double length) noexcept {
     if constexpr (D == 2) {
         return std::abs(length);
     }
     return length * length;
 }
 
-template <std::size_t D>
-[[nodiscard]] inline double squared_distance(const Position<D>& a, const Position<D>& b) noexcept {
+template <std::size_t D> inline double squared_distance(const Position<D>& a, const Position<D>& b) noexcept {
     double sum = 0.;
     for (std::size_t d = 0; d < D; ++d) {
         const double delta = a[d] - b[d];
@@ -47,8 +46,7 @@ template <std::size_t D>
     return sum;
 }
 
-template <std::size_t D>
-[[nodiscard]] inline double distance_key(const Position<D>& a, const Position<D>& b) noexcept {
+template <std::size_t D> inline double distance_key(const Position<D>& a, const Position<D>& b) noexcept {
     if constexpr (D == 2) {
         return std::hypot(a[0] - b[0], a[1] - b[1]);
     }
@@ -80,7 +78,7 @@ template <std::size_t D> class KdTree {
 public:
     // В дереве одна запись на точку, включая неактивные. Дополнительного
     // массива ссылок нет, поддеревья занимают соседние диапазоны nodes_.
-    [[nodiscard]] static constexpr std::size_t node_bytes() noexcept { return sizeof(Node); }
+    static constexpr std::size_t node_bytes() noexcept { return sizeof(Node); }
 
     void reserve(std::size_t count) { nodes_.reserve(count); }
 

@@ -40,12 +40,12 @@ inline constexpr double half_step_limit = 1. / std::numeric_limits<double>::epsi
 
 // Абсолютный допуск после вычитания базы зависит от масштаба исходных отметок.
 // Без базы сохраняем различия и у свойств с очень маленькими значениями.
-[[nodiscard]] constexpr double tolerance(double scale, double absolute_tolerance = 0.,
-                                         double relative_tolerance = roundoff) noexcept {
+constexpr double tolerance(double scale, double absolute_tolerance = 0.,
+                           double relative_tolerance = roundoff) noexcept {
     return (std::max)(absolute_tolerance, relative_tolerance * scale);
 }
 
-[[nodiscard]] inline bool almost_equal(double a, double b, double absolute_tolerance = 0.) noexcept {
+inline bool almost_equal(double a, double b, double absolute_tolerance = 0.) noexcept {
     if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(absolute_tolerance) ||
         absolute_tolerance < 0.) {
         return false;
@@ -55,7 +55,7 @@ inline constexpr double half_step_limit = 1. / std::numeric_limits<double>::epsi
 }
 
 // При больших координатах допуск всё равно ограничен малой долей шага.
-[[nodiscard]] inline double coordinate_tolerance(double first, double last, double step) noexcept {
+inline double coordinate_tolerance(double first, double last, double step) noexcept {
     constexpr double max_step_fraction = 1.e-7;
     const double scale = (std::max)({std::abs(first), std::abs(last), step});
     return (std::min)(step * max_step_fraction, tolerance(scale));
@@ -97,7 +97,7 @@ inline void validate_axis(std::size_t count, double first, double step, const ch
 
 // Сначала выделяем четверти оборота в градусах. Так на осях нет
 // остатка cos(π/2), который усиливается отношением полуосей.
-[[nodiscard]] inline std::pair<double, double> sincos_degrees(double degrees) noexcept {
+inline std::pair<double, double> sincos_degrees(double degrees) noexcept {
     int quadrant = 0;
     const double radians = std::remquo(degrees, 90., &quadrant) * constants::radians_per_degree;
     const double s = std::sin(radians);
@@ -116,7 +116,7 @@ inline void validate_axis(std::size_t count, double first, double step, const ch
 
 // Только для экстремальных лагов. Масштабируем отдельную проекцию,
 // чтобы на другой оси сохранить субнормальные смещения и дальности.
-[[nodiscard]] inline double normalized_sum(double range, double x, double y, double z = 0.) noexcept {
+inline double normalized_sum(double range, double x, double y, double z = 0.) noexcept {
     if ((std::max)({std::abs(x), std::abs(y), std::abs(z)}) > (std::numeric_limits<double>::max)() / 4.) {
         return ((x * .25 + y * .25 + z * .25) / range) * 4.;
     }
@@ -125,7 +125,7 @@ inline void validate_axis(std::size_t count, double first, double step, const ch
 
 // Обе модели задают дальность и ориентацию при нормировании лага.
 // Разные типы перечислений остаются частью существующего API.
-template <class Kernel> [[nodiscard]] inline double structured_correlation(Kernel kernel, double r2) {
+template <class Kernel> inline double structured_correlation(Kernel kernel, double r2) {
     if (kernel == Kernel::exponential) {
         return std::exp(-constants::range_factor * std::sqrt(r2));
     }
@@ -177,6 +177,14 @@ template <class Options> inline void validate(const Options& options) {
             "Распределение: границы minimum и maximum требуют режима normal или empirical");
 }
 
+template <class Options> inline void validate_simulation_options(const Options& options) {
+    validate(options);
+    require(!options.minimum_relative || options.minimum,
+            "Распределение: для minimum_relative требуется граница minimum");
+    require(!options.maximum_relative || options.maximum,
+            "Распределение: для maximum_relative требуется граница maximum");
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // 2. Среднее, разброс, границы выборки и корреляция
 // ────────────────────────────────────────────────────────────────────────
@@ -194,12 +202,12 @@ public:
         sum_ = next;
     }
 
-    [[nodiscard]] long double value() const noexcept { return sum_ + correction_; }
+    long double value() const noexcept { return sum_ + correction_; }
 };
 } // namespace detail
 
 template <class Range, class ValueOf>
-[[nodiscard]] inline long double compensated_mean(const Range& data, ValueOf value_of) {
+inline long double compensated_mean(const Range& data, ValueOf value_of) {
     require(!data.empty(), "Статистика: для расчёта среднего нужны наблюдения");
     const auto count = static_cast<long double>(data.size());
     // Если диапазон long double мал, масштабируем всю выборку при угрозе переполнения.
@@ -224,7 +232,7 @@ template <class Range, class ValueOf>
 
 // Среднее отклонение от первого наблюдения.
 // При разных знаках сначала усредняем исходные значения, избегая переполнения x - x₀.
-[[nodiscard]] inline long double mean_offset(const std::vector<double>& data) {
+inline long double mean_offset(const std::vector<double>& data) {
     require(!data.empty(), "Статистика: пустая выборка для оценки смещения");
     const double origin = data.front();
     bool crosses_zero = false;
@@ -323,7 +331,7 @@ inline Statistics summarize(const std::vector<double>& data, const SampleCenter&
 } // namespace detail
 
 // Среднеквадратичное отклонение от заданного центра в единицах исходных данных.
-[[nodiscard]] inline double standard_deviation(const std::vector<double>& data, long double mean) {
+inline double standard_deviation(const std::vector<double>& data, long double mean) {
     require(!data.empty(), "Статистика: пустая выборка для расчёта разброса");
     require(std::isfinite(mean), "Статистика: среднее должно быть конечным");
     const auto limit = (std::numeric_limits<double>::max)();
@@ -337,7 +345,7 @@ inline Statistics summarize(const std::vector<double>& data, const SampleCenter&
 }
 
 // Два прохода для выбора опоры и среднего, третий для разброса. O(N) времени, O(1) памяти.
-[[nodiscard]] inline Statistics statistics(const std::vector<double>& data) {
+inline Statistics statistics(const std::vector<double>& data) {
     return detail::summarize(data, detail::SampleCenter(data));
 }
 
@@ -361,7 +369,7 @@ inline auto correlation_center(const std::vector<double>& data) {
 } // namespace detail
 
 // Коэффициент Пирсона для двух свойств в одних точках. На константах он не определён.
-[[nodiscard]] inline double correlation(const std::vector<double>& x, const std::vector<double>& y) {
+inline double correlation(const std::vector<double>& x, const std::vector<double>& y) {
     require(x.size() == y.size() && x.size() >= 2,
             "Статистика: для корреляции нужны хотя бы две пары наблюдений");
     const auto cx = detail::correlation_center(x);
@@ -393,7 +401,7 @@ class StandardNormal {
 
 public:
     // На таком интервале можно разложить плотность около середины до второй степени.
-    [[nodiscard]] static bool narrow(double lo, double width) noexcept {
+    static bool narrow(double lo, double width) noexcept {
         // При такой вариации первая отброшенная чётная степень ≤ 10⁻²⁰.
         constexpr double max_variation = 1.e-5;
         return width >= 0. && width <= max_variation && std::isfinite(lo) &&
@@ -401,7 +409,7 @@ public:
     }
 
     // Вероятность того, что случайное значение не превысит z.
-    [[nodiscard]] static double cdf(double z) {
+    static double cdf(double z) {
         require(!std::isnan(z), "Стандартное нормальное распределение: аргумент CDF равен NaN");
         return 0.5 * std::erfc(-z / std::sqrt(2.));
     }
@@ -409,7 +417,7 @@ public:
     // Квантиль — значение z для заданной вероятности p.
     // Приближения и коэффициенты Стивена Мошье (Cephes, ndtri).
     // https://netlib.org/cephes/doubldoc.html#ndtri
-    [[nodiscard]] static double quantile(double p) {
+    static double quantile(double p) {
         require(p >= 0. && p <= 1., "Стандартное нормальное распределение: вероятность вне [0, 1]");
         // Только точные концы интервала дают бесконечный квантиль.
         if (p == 0.) {
@@ -431,7 +439,7 @@ public:
         return std::copysign(distance, p - 0.5);
     }
 
-    [[nodiscard]] static double log_cdf(double z) {
+    static double log_cdf(double z) {
         require(!std::isnan(z), "Стандартное нормальное распределение: аргумент log_cdf равен NaN");
         // Справа от центра вероятность может округлиться до единицы.
         if (z > 0.) {
@@ -447,7 +455,7 @@ public:
     }
 
     // Обратная функция для log_cdf. На входе ln(p), на выходе обычный квантиль.
-    [[nodiscard]] static double log_quantile(double log_p) {
+    static double log_quantile(double log_p) {
         require(log_p <= 0., "Стандартное нормальное распределение: требуется ln(p) ≤ 0");
         // Для p около единицы сохраняем малую разность 1 − p.
         const double log_half = std::log(0.5);
@@ -476,7 +484,7 @@ public:
     }
 
     // Для положительных границ используем симметрию, чтобы не вычитать два числа около 1.
-    [[nodiscard]] static double probability(double lo, double hi) {
+    static double probability(double lo, double hi) {
         require(lo <= hi, "Стандартное нормальное распределение: требуется нижняя граница ≤ верхней");
         if (hi > lo && narrow(lo, hi - lo)) {
             return std::exp(log_probability(lo, hi));
@@ -484,7 +492,7 @@ public:
         return lo >= 0. ? cdf(-lo) - cdf(-hi) : cdf(hi) - cdf(lo);
     }
 
-    [[nodiscard]] static double log_probability(double lo, double hi) {
+    static double log_probability(double lo, double hi) {
         require(lo <= hi, "Стандартное нормальное распределение: требуется нижняя граница ≤ верхней");
         if (lo == hi) {
             return -std::numeric_limits<double>::infinity();
@@ -506,9 +514,9 @@ public:
     }
 
     // Старые имена оставлены для совместимости с клиентским кодом.
-    [[nodiscard]] static double logCdf(double z) { return log_cdf(z); }
-    [[nodiscard]] static double logQuantile(double log_p) { return log_quantile(log_p); }
-    [[nodiscard]] static double logProbability(double lo, double hi) { return log_probability(lo, hi); }
+    static double logCdf(double z) { return log_cdf(z); }
+    static double logQuantile(double log_p) { return log_quantile(log_p); }
+    static double logProbability(double lo, double hi) { return log_probability(lo, hi); }
 
 private:
     friend class ScoreTransform;
@@ -691,7 +699,7 @@ public:
         }
     }
 
-    [[nodiscard]] std::optional<double> constant() const noexcept {
+    std::optional<double> constant() const noexcept {
         if (values_.size() == 1) {
             return values_.front();
         }
@@ -701,7 +709,7 @@ public:
         return std::nullopt;
     }
 
-    [[nodiscard]] double forward(double value) const {
+    double forward(double value) const {
         require(std::isfinite(value), "Распределение: преобразуемое значение должно быть конечным");
         if (!values_.empty()) {
             return empirical_score(value);
@@ -715,7 +723,7 @@ public:
         return truncated_score(value);
     }
 
-    [[nodiscard]] double inverse(double score) const {
+    double inverse(double score) const {
         require(!std::isnan(score), "Распределение: нормальный балл равен NaN");
         if (!values_.empty()) {
             return empirical_value(score);
