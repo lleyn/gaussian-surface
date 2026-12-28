@@ -144,9 +144,9 @@ inline void require(bool valid, const char* message) {
 template <class Options> inline void validate(const Options& options) {
     require(options.distribution == Distribution::gaussian || options.distribution == Distribution::normal ||
                 options.distribution == Distribution::empirical,
-            "Неверно задан тип распределения");
+            "Распределение: неизвестный режим distribution");
     require(options.distribution != Distribution::gaussian || (!options.minimum && !options.maximum),
-            "Границы можно задать только для нормального или эмпирического распределения");
+            "Распределение: границы minimum и maximum требуют режима normal или empirical");
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -172,7 +172,7 @@ public:
 
 template <class Range, class ValueOf>
 [[nodiscard]] inline long double compensated_mean(const Range& data, ValueOf value_of) {
-    require(!data.empty(), "Для расчёта среднего нужны наблюдения");
+    require(!data.empty(), "Статистика: для расчёта среднего нужны наблюдения");
     const auto count = static_cast<long double>(data.size());
     // Если диапазон long double мал, масштабируем всю выборку при угрозе переполнения.
     int shift = 0;
@@ -597,7 +597,7 @@ public:
     ScoreTransform(const Options& opt, std::vector<double>& data, const std::vector<double>& errors) {
         validate(opt);
         require(errors.empty() || errors.size() == data.size(),
-                "Число допусков не совпадает с числом наблюдений");
+                "Распределение: число допусков не совпадает с числом наблюдений");
         const bool empirical = opt.distribution == Distribution::empirical;
         const bool relative = (opt.minimum && opt.minimum_relative) || (opt.maximum && opt.maximum_relative);
         // Сначала уточняем остатки по известным ограничениям. От них зависят и проценты, и ранги.
@@ -607,12 +607,13 @@ public:
         if (opt.maximum && !opt.maximum_relative) {
             upper = finite_bound(*opt.maximum);
         }
-        require(lower <= upper, "Нижняя граница распределения выше верхней");
+        require(lower <= upper, "Распределение: нижняя граница minimum выше верхней maximum");
         if (!empirical && !opt.estimate_normal) {
             mean_ = std::optional<double>(opt.mean).value_or(0.);
             require(std::isfinite(mean_), "Нормальное распределение: среднее должно быть конечным");
             sd_ = opt.standard_deviation;
-            require(std::isfinite(sd_) && sd_ >= 0., "Неверно задано стандартное отклонение");
+            require(std::isfinite(sd_) && sd_ >= 0.,
+                    "Нормальное распределение: standard_deviation должно быть конечным и неотрицательным");
         }
         normalize_samples(data, errors);
 
@@ -802,7 +803,7 @@ private:
     }
 
     static double finite_bound(double value) {
-        require(std::isfinite(value), "Неверно задана граница распределения");
+        require(std::isfinite(value), "Распределение: граница должна быть конечной");
         return value;
     }
 
@@ -829,7 +830,7 @@ private:
         if (sd_ == 0.) {
             const double bounded = std::clamp(mean_, lower, upper);
             require(precision::almost_equal(mean_, bounded),
-                    "При нулевом разбросе среднее выходит за заданные границы");
+                    "Нормальное распределение: при нулевом разбросе среднее выходит за заданные границы");
             mean_ = bounded;
         }
         for (std::size_t i = 0; i < data.size(); ++i) {
@@ -837,9 +838,10 @@ private:
             const double tolerance = errors.empty() ? 0. : errors[i];
             require(std::isfinite(tolerance) && tolerance >= 0., "Распределение: неверный допуск наблюдения");
             if (sd_ == 0.) {
-                require(precision::almost_equal(value, mean_, tolerance),
-                        "При нулевом стандартном отклонении значения контрольных точек должны совпадать со "
-                        "средним");
+                if (!precision::almost_equal(value, mean_, tolerance)) {
+                    throw std::invalid_argument("Нормальное распределение: при нулевом разбросе наблюдение " +
+                                                std::to_string(i) + " не совпадает со средним");
+                }
                 value = mean_;
                 continue;
             }
@@ -849,8 +851,10 @@ private:
             } else if (value > upper && precision::almost_equal(value, upper, tolerance)) {
                 value = upper;
             }
-            require(std::isfinite(value) && value >= lower && value <= upper,
-                    "Значение наблюдения выходит за границы распределения");
+            if (!std::isfinite(value) || value < lower || value > upper) {
+                throw std::invalid_argument("Распределение: наблюдение " + std::to_string(i) +
+                                            " не является конечным числом в заданных границах");
+            }
         }
     }
 
@@ -891,7 +895,7 @@ private:
             --it;
         }
         require(it != values_.end() && precision::almost_equal(*it, value),
-                "Для эмпирического преобразования нужно значение из выборки");
+                "Эмпирическое распределение: для преобразования нужно значение из выборки");
         return StandardNormal::quantile(ranks_[static_cast<std::size_t>(it - values_.begin())]);
     }
 
@@ -913,7 +917,7 @@ private:
     void prepare_truncation() {
         truncated_ = true;
         require(lower < upper,
-                "Для усечённого нормального распределения нижняя граница должна быть меньше верхней");
+                "Усечённое нормальное распределение: нижняя граница должна быть меньше верхней");
         lower_z_ = standardize(lower);
         upper_z_ = standardize(upper);
         const double width = (upper - lower) / sd_;
@@ -929,7 +933,7 @@ private:
         log_mass_ = mass_ > direct_probability_cutoff ? std::log(mass_)
                                                       : StandardNormal::log_probability(lower_z_, upper_z_);
         require(std::isfinite(log_mass_),
-                "Не хватает точности для расчёта вероятности в заданном интервале нормального распределения");
+                "Нормальное распределение: не хватает точности для расчёта вероятности в заданном интервале");
     }
 };
 

@@ -655,8 +655,9 @@ public:
     [[nodiscard]] SearchMethod method() const noexcept {
         if constexpr (!std::is_same_v<Search, DefaultSearch>) {
             return SearchMethod::external;
+        } else {
+            return use_offsets_ ? SearchMethod::offsets : SearchMethod::kd_tree;
         }
-        return use_offsets_ ? SearchMethod::offsets : SearchMethod::kd_tree;
     }
 
     void mark(std::size_t cell) {

@@ -16,7 +16,7 @@
 namespace {
 namespace grfs = surface_grfs;
 constexpr std::size_t draws = 4096;
-constexpr double mean = .75;
+constexpr double expected_mean = .75;
 constexpr double partial_sill = .9;
 constexpr double major = 3.;
 constexpr double minor = 1.5;
@@ -42,11 +42,11 @@ template <class Draw> void check_ensemble(const std::string& name, Draw draw) {
     std::array<double, 2> variograms{};
     for (std::uint64_t seed = 0; seed < draws; ++seed) {
         const auto field = draw(seed);
-        const double center = field.at(0) - mean;
+        const double center = field.at(0) - expected_mean;
         sum += center;
         square += center * center;
         for (std::size_t axis = 0; axis < 2; ++axis) {
-            const double neighbor = field.at(axis == 0 ? 1 : nx) - mean;
+            const double neighbor = field.at(axis == 0 ? 1 : nx) - expected_mean;
             const double delta = neighbor - center;
             products[axis] += center * neighbor;
             variograms[axis] += .5 * delta * delta;
@@ -57,9 +57,9 @@ template <class Draw> void check_ensemble(const std::string& name, Draw draw) {
     const double se = 1. / std::sqrt(static_cast<double>(draws));
     const double bias = sum / draws;
     const double variance = (square - draws * bias * bias) / (draws - 1);
-    check_moment(name, "E[X]", bias + mean, mean, se);
+    check_moment(name, "E[X]", bias + expected_mean, expected_mean, se);
     check_moment(name, "Var[X]", variance, 1., std::sqrt(2. / (draws - 1)));
-    std::cout << name << " mean=" << bias + mean << " var=" << variance;
+    std::cout << name << " mean=" << bias + expected_mean << " var=" << variance;
     for (std::size_t axis = 0; axis < 2; ++axis) {
         // Азимут 0°, большая полуось направлена по Y. Самородок входит только в C(0).
         const double c = spherical(1. / (axis == 0 ? minor : major));
@@ -126,7 +126,7 @@ int main() {
         check_threads();
         const sgs::Covariance model{.1, {{sgs::Kernel::spherical, partial_sill, {{major, minor, 1.}}}}};
         sgs::Options options;
-        options.mean = mean;
+        options.mean = expected_mean;
         options.max_neighbors = nx * ny;
         check_ensemble("SGS", [&](std::uint64_t seed) {
             options.seed = seed;
@@ -135,7 +135,7 @@ int main() {
         const grfs::Covariance covariance{.1, {{grfs::Kernel::spherical, partial_sill, major, minor, 0.}}};
         for (bool optimize : {false, true}) {
             grfs::Options settings;
-            settings.mean = mean;
+            settings.mean = expected_mean;
             settings.optimize_fft_size = optimize;
             const grfs::Simulator simulator({nx, ny}, covariance, {}, {}, settings);
             grfs::Workspace work;
