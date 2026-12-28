@@ -14,9 +14,19 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: cmake -S . -B build -A x64 -DCOMPACT_TEST_BUNDLES=ON -DCOMPACT_BUILD_BENCHMARKS=ON
-      - run: cmake --build build --config Release --parallel 2
+      - name: Build and check project warnings
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 2 | Tee-Object -FilePath build/compile.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $warnings = Select-String -Path build/compile.log -Pattern 'warning C\d+:' |
+              Where-Object { $_.Line -notmatch '[\\/](Eigen[\\/]|pocketfft\.h\()' }
+          foreach ($warning in $warnings) {
+              Write-Output "::warning::$($warning.Line)"
+          }
+          if ($warnings) { throw 'MSVC warnings in project code' }
       - run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
