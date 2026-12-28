@@ -22,7 +22,11 @@ jobs:
         shell: pwsh
         run: |
           cmake --build build --config Release --parallel 2 | Tee-Object -FilePath build/compile.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) {
+              Select-String -Path build/compile.log -Pattern '(fatal )?error ' |
+                  Select-Object -First 12 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+              exit 1
+          }
           $warnings = Select-String -Path build/compile.log -Pattern 'warning C\d+:' |
               Where-Object { $_.Line -notmatch '[\\/](Eigen[\\/]|pocketfft\.h\()' }
           foreach ($warning in $warnings) {
