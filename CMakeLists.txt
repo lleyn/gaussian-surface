@@ -22,6 +22,7 @@ add_custom_target(compact_headers DEPENDS
 
 option(COMPACT_TEST_BUNDLES "Run the algorithm tests against the exported headers" OFF)
 option(COMPACT_BUILD_BENCHMARKS "Build standalone benchmarks" OFF)
+option(COMPACT_EXTENDED_TESTS "Run the full numerical stress test in CTest" OFF)
 include(CTest)
 
 function(compact_program target)
@@ -43,6 +44,15 @@ if(BUILD_TESTING)
     compact_program(compact_regression tests/sgs_regression.cpp tests/grfs_regression.cpp)
     compact_program(ensemble tests/ensemble.cpp)
     compact_program(numerics_regression tests/numerics_regression.cpp)
+    compact_program(stability tests/stability.cpp tests/kriging_stress.cpp
+                    tests/sgs_stress.cpp tests/grfs_stress.cpp tests/numerics_stress.cpp)
+    if(COMPACT_EXTENDED_TESTS)
+        add_test(NAME stability_extended COMMAND stability)
+        set_tests_properties(stability_extended PROPERTIES TIMEOUT 600)
+    else()
+        add_test(NAME stability_quick COMMAND stability --quick)
+        set_tests_properties(stability_quick PROPERTIES TIMEOUT 120)
+    endif()
     foreach(target IN ITEMS compact_regression ensemble numerics_regression)
         add_test(NAME ${target} COMMAND ${target})
     endforeach()
