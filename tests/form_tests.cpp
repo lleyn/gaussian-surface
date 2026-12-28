@@ -713,7 +713,7 @@ void externalCalcSurface() {
         progress = {};
         model.calculateGauss(surf, progress);
         const auto ticks = progress.history;
-        check(ticks.size() >= 4 && ticks.front() == 0 && ticks[ticks.size() - 2] == 95 && ticks.back() == 100,
+        check(ticks.size() >= 4 && ticks.front() == 0 && ticks[ticks.size() - 2] == 99 && ticks.back() == 100,
               "Wrong CalcSurface progress endpoints");
         for (std::size_t i = 1; i < ticks.size(); ++i)
             check(ticks[i] > ticks[i - 1], "CalcSurface progress repeated or went backwards");
@@ -721,9 +721,9 @@ void externalCalcSurface() {
             return std::any_of(ticks.begin(), ticks.end(), [&](int n) { return n > from && n < to; });
         };
         if (data->getMethod() == Data::Method::SGS)
-            check(hasTick(20, 90), "No progress on the SGS path");
+            check(hasTick(0, 99), "No progress on the SGS path");
         else
-            check(hasTick(10, 40) && hasTick(40, 90), "No GRFS preparation or generation progress");
+            check(hasTick(0, 50) && hasTick(50, 99), "No GRFS preparation or generation progress");
 
         const auto expected = surf.values;
         std::fill(surf.values.begin(), surf.values.end(), -999.);
@@ -787,7 +787,7 @@ void externalCalcSurface() {
     bool failed = false;
     try { model.calculateGauss(surf, progress); }
     catch (const std::runtime_error&) { failed = true; }
-    check(failed && progress.last == 95 && surf.values == clipped, "CalcSurface reported a failed write as done");
+    check(failed && progress.last == 99 && surf.values == clipped, "CalcSurface reported a failed write as done");
     surf.writable = true;
 
     // Ошибка подготовки плана не означает успешного завершения расчёта.
@@ -799,28 +799,25 @@ void externalCalcSurface() {
     catch (const std::length_error&) { failed = true; }
     check(failed && progress.last < 100 && surf.values == clipped, "CalcSurface committed a failed calculation");
     data->setMaxEmbeddingNodes(limit);
-    // На большой сетке число сигналов ограничено шкалой, включая пропущенные
-    // точки и поэтапную обрезку. Никакой записи до последнего подтверждения.
+    // Один сигнал на процент даже при большом числе ячеек.
     MathStructures::GeoSurface large{128, 64};
     source.points.insert(source.points.end(), 4096, {99., 200., 0., 1.});
     data->setMinMax(true);
     for (auto method : {Data::Method::SGS, Data::Method::GRFS}) {
         data->setMethod(method);
         progress = {};
-        progress.cancelAt = 92;
+        progress.cancelAt = 99;
         bool aborted = false;
         try { model.calculateGauss(large, progress); } catch (const std::runtime_error& e) {
             aborted = std::string(e.what()) == "aborted";
         }
-        check(aborted && progress.last == 92 && large.values == std::vector<double>(8192, -999.),
-              "CalcSurface committed a partially clipped field");
+        check(aborted && progress.last == 99 && large.values == std::vector<double>(8192, -999.),
+              "CalcSurface committed a cancelled field");
         const auto& ticks = progress.history;
-        check(ticks.size() > 25 && ticks.size() <= 93 && ticks.front() == 0,
+        check(ticks.size() > 25 && ticks.size() <= 100 && ticks.front() == 0,
               "CalcSurface progress does not scale with the grid");
         for (std::size_t i = 1; i < ticks.size(); ++i)
             check(ticks[i] > ticks[i - 1], "Non-monotone progress on a large surface");
-        check(std::any_of(ticks.begin(), ticks.end(), [](int n) { return n > 2 && n < 10; }),
-              "No progress while skipping out-of-grid samples");
     }
     data->setMinMax(false);
     source.points.clear();
@@ -829,7 +826,7 @@ void externalCalcSurface() {
     data->setStandardDeviation(0.);
     for (auto method : {Data::Method::SGS, Data::Method::GRFS}) {
         data->setMethod(method);
-        progress.cancelAt = 95;
+        progress.cancelAt = 99;
         const auto before = surf.values;
         bool aborted = false;
         try { model.calculateGauss(surf, progress); } catch (const std::runtime_error& e) {

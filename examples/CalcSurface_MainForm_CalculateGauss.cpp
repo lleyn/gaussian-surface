@@ -28,51 +28,6 @@ using namespace MathStructures;
 
 namespace
 {
-    // В автономных заголовках compact-minimal-final доступны только границы этапов.
-    template<class T, class = void>
-    constexpr bool hasProgress = false;
-
-    template<class T>
-    constexpr bool hasProgress<T, std::void_t<decltype(&T::progress)>> = true;
-
-    class CalculationProgress
-    {
-        GeoCalc::Solvers::ProgresSender &sender;
-        int previous = -1;
-
-    public:
-        explicit CalculationProgress(GeoCalc::Solvers::ProgresSender &pgp) : sender(pgp) {}
-
-        void operator()(int percent)
-        {
-            if (percent <= previous)
-                return;
-            previous = percent;
-            bool abort = false;
-            emit sender.progress(abort, percent);
-            // На 100% поверхность уже записана. Отменить можно только до записи.
-            if (abort && percent < 100)
-                throw std::runtime_error("aborted");
-        }
-
-        void part(int from, int to, std::size_t done, std::size_t total)
-        {
-            // Отношение вычисляем до умножения, чтобы избежать переполнения size_t.
-            const double fraction = done < total ? double(done) / double(total) : 1.;
-            (*this)(from + static_cast<int>((to - from) * fraction));
-        }
-
-        template<class Stage>
-        void track(Stage &stage, int from, int to)
-        {
-            if constexpr (hasProgress<Stage>)
-                stage.progress = [this, from, to](std::size_t done, std::size_t total = 100)
-                {
-                    part(from, to, done, total);
-                };
-        }
-    };
-
     std::size_t checkedCount(quint64 value)
     {
         if (!value || value > (std::numeric_limits<std::size_t>::max)())
@@ -164,7 +119,17 @@ namespace
 
 void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender &pgp)
 {
-    CalculationProgress progress(pgp);
+    int last = -1;
+    const auto progress = [&](int percent)
+    {
+        if (percent <= last)
+            return;
+        last = percent;
+        bool abort = false;
+        emit pgp.progress(abort, percent);
+        if (abort && percent < 100)
+            throw std::runtime_error("aborted");
+    };
     progress(0);
 
     const auto settings = optionGauss();
@@ -206,13 +171,11 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
     const bool minmax = data.getMinMax();
     const double minZ = data.getMinMax_Min(), maxZ = data.getMinMax_Max();
 
-    // Обходим источник ровно один раз. В прогресс входят и пропущенные строки.
+    // Обходим источник ровно один раз.
     const auto collectPoints = [&](auto append)
     {
-        progress(2);
         const auto &dots = m_source->extractDotValues();
-        const auto count = static_cast<std::size_t>(dots.size());
-        std::size_t read = 0, dropped = 0;
+        std::size_t dropped = 0;
         for (const auto &dot : dots)
         {
             if (!std::isfinite(dot.x) || !std::isfinite(dot.y))
@@ -223,12 +186,9 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
                 ++dropped;
             else
                 append(x, y, dot);
-            if (++read % 1024 == 0)
-                progress.part(2, 10, read, count);
         }
         if (dropped)
             qInfo() << "Точек за границами поверхности" << dropped;
-        progress(10);
     };
 
     // Хост получает результат только после последней возможности отмены.
@@ -262,11 +222,12 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
 
         std::vector<sgs::CellData> hard;
         const auto layer = sgs::prepare_surface_cells(grid, points, hard);
-        progress(15);
         const double level = options.distribution == sgs::Distribution::gaussian ? meanElevation(hard) : 0.;
         const std::vector<double> base(nx * ny, level);
-        progress(20);
-        progress.track(options, 20, 90);
+        options.progress = [&](std::size_t done, std::size_t total)
+        {
+            progress(static_cast<int>(99. * done / total));
+        };
         sgs::simulate_surface(layer, base, covariance, result, options, hard);
     }
     else
@@ -297,30 +258,21 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
             points.push_back({x, y, dot.value});
         });
 
-        progress.track(options, 10, 40);
+        options.progress = [&](int p) { progress(p / 2); };
         const surface_grfs::Simulator sim(grid, covariance, points, {}, options);
-        progress(40);
         surface_grfs::Workspace work;
-        progress.track(work, 40, 90);
+        work.progress = [&](int p) { progress(50 + 49 * p / 100); };
         sim.generate(seed, result, work);
     }
 
     if (result.size() != nx * ny)
         throw std::runtime_error("Размер результата не совпадает с сеткой поверхности");
-    progress(90);
 
-    // Ограничиваем готовую карту после привязки к контрольным точкам.
     if (minmax)
-    {
-        for (std::size_t i = 0; i < result.size(); ++i)
-        {
-            result[i] = std::clamp(result[i], minZ, maxZ);
-            if ((i + 1) % 4096 == 0)
-                progress.part(90, 95, i + 1, result.size());
-        }
-    }
+        for (double &value : result)
+            value = std::clamp(value, minZ, maxZ);
 
-    progress(95);
+    progress(99);
     writeSurface(surf.buffer(), result);
     progress(100);
 }
