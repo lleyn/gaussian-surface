@@ -16,6 +16,7 @@
 #include <QTabWidget>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -381,14 +382,16 @@ void stochasticForm() {
     control<QCheckBox>(form, "minmaxCheckBox")->click();
     control<QPushButton>(form, "minmaxButton")->click();
     check(settings.minimum == -100 && settings.maximum == 100, "Data range was lost");
-    bool rejected = false;
-    try { settings.generateGrfs(nodes, picks); }
-    catch (const std::range_error&) { rejected = true; }
-    check(rejected, "Out-of-range realization accepted");
+    const std::vector<surface_grfs::Point> rangePicks{{0, 0, -120}, {10, 0, 15}, {20, 0, 120}};
+    const auto clipped = settings.generateGrfs(nodes, rangePicks);
+    check(clipped[0] == -100 && clipped[1] == 15 && clipped[2] == 100,
+          "GRFS did not clamp the final elevations");
     edit("minSpinBox", 110);
     check(!form.isValid() && settings.minimum == -100, "Inverted range committed");
     control<QCheckBox>(form, "minmaxCheckBox")->click();
     check(form.isValid(), "Unused bounds blocked calculation");
+    const auto original = settings.generateGrfs(nodes, rangePicks);
+    check(original[0] == -120 && original[2] == 120, "Disabled range changed GRFS elevations");
 
     QTemporaryDir directory;
     check(directory.isValid(), "Could not create settings directory");
@@ -628,6 +631,13 @@ void sharedDistribution() {
     o.distribution = sgs::Distribution::empirical;
     const auto expectedSgs = sgs::simulate_surface_cells(grid,base,points,{},o);
     check(s.generateSgs(grid,base,points)==expectedSgs, "Empirical distribution did not reach SGS");
+    data->setMinMax_Min(14);
+    data->setMinMax_Max(16);
+    data->setMinMax(true);
+    const auto clippedSgs = s.generateSgs(grid, base, points);
+    for (std::size_t i = 0; i < expectedSgs.size(); ++i)
+        check(clippedSgs[i] == std::clamp(expectedSgs[i], 14., 16.), "SGS range applied before adding base");
+    data->setMinMax(false);
 
     data->setMethod(Data::Method::GRFS);
     check(data->getDistribution()==Data::Distribution::EMPIRICAL, "Lost shared distribution");
@@ -730,12 +740,13 @@ void externalCalcSurface() {
     check(std::abs((z[0] + z[1] + z[5] + z[6]) / 4. - 10.) < 1.e-9, "Lost off-grid GRFS observation");
 
     const auto saved = surf.values;
-    data->setMinMax_Min(0);
-    data->setMinMax_Max(9);
+    data->setMinMax_Min(11);
+    data->setMinMax_Max(14);
     data->setMinMax(true);
-    bool rejected = false;
-    try { model.calculateGauss(surf, progress); } catch (const std::range_error&) { rejected = true; }
-    check(rejected && surf.values == saved && progress.last < 100, "CalcSurface clipped data or wrote on failure");
+    model.calculateGauss(surf, progress);
+    check(progress.last == 100, "CalcSurface did not finish after clipping");
+    for (std::size_t i = 0; i < saved.size(); ++i)
+        check(surf.values[i] == std::clamp(saved[i], 11., 14.), "CalcSurface range changed the simulation");
     data->setMinMax(false);
     source.points.clear();
     data->setDistribution(Data::Distribution::NORMAL);

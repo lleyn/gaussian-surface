@@ -1,6 +1,9 @@
 #include <gaussian_surface/ui/OptionGaussForm.h>
 #include <QRandomGenerator>
 
+#include <algorithm>
+#include <cmath>
+
 namespace gaussian_surface::ui {
 namespace {
 std::uint64_t generationSeed(const SurfaceSimulationSettings& s, SurfaceAlgorithm expected) {
@@ -26,12 +29,12 @@ void applyDistribution(const SurfaceSimulationSettings& s, Options& options) {
     options.maximum_relative = s.maximumMode == BoundMode::relative;
 }
 
-// Clipping individual nodes could break a bilinear constraint between nodes.
-void checkElevations(const SurfaceSimulationSettings& s, const std::vector<double>& values) {
+// Ограничиваем итоговые отметки после учёта базы или тренда. Пропуски SGS сохраняем.
+void clampElevations(const SurfaceSimulationSettings& s, std::vector<double>& values) {
     if (!s.checkRange) return;
-    for (double value : values) {
-        if (value < s.minimum || value > s.maximum)
-            throw std::range_error("Surface elevation outside the selected range");
+    for (double& value : values) {
+        if (!std::isnan(value))
+            value = std::clamp(value, s.minimum, s.maximum);
     }
 }
 } // namespace
@@ -98,7 +101,7 @@ std::vector<double> SurfaceSimulationSettings::generateSgs(
     options.max_neighbors = maxNeighbors;
     const sgs::Covariance covariance{nugget, {{sgsKernel, partialSill, {{majorRange, minorRange, 1}, azimuth}}}};
     auto result = sgs::simulate_surface_cells(grid, base, points, covariance, options, regions);
-    checkElevations(*this, result);
+    clampElevations(*this, result);
     return result;
 }
 
@@ -120,7 +123,7 @@ std::vector<double> SurfaceSimulationSettings::generateGrfs(
     const surface_grfs::Covariance covariance{nugget, {{grfsKernel, partialSill, majorRange, minorRange, azimuth}}};
     const surface_grfs::Simulator simulator(grid, covariance, points, std::move(trend), options);
     auto result = simulator.generate(currentSeed);
-    checkElevations(*this, result);
+    clampElevations(*this, result);
     return result;
 }
 

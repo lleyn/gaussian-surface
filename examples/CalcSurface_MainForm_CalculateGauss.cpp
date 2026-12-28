@@ -234,14 +234,14 @@ void DataModel::calculateGauss(GeoSurface &surf, GeoCalc::Solvers::ProgresSender
         result = sim.generate(seed);
     }
 
-    // Проверяем всю карту до записи. Обрезка узлов нарушила бы привязку GRFS.
     if (result.size() != nx * ny)
         throw std::runtime_error("Размер результата не совпадает с сеткой поверхности");
+
+    // Ограничиваем готовую карту после привязки к контрольным точкам.
     if (minmax)
     {
-        const auto bounds = std::minmax_element(result.begin(), result.end());
-        if (*bounds.first < minZ || *bounds.second > maxZ)
-            throw std::range_error("Отметки поверхности выходят за заданный диапазон");
+        for (double &value : result)
+            value = std::clamp(value, minZ, maxZ);
     }
 
     progress(95);
