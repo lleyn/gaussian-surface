@@ -126,15 +126,12 @@ void check_field(const grfs::Covariance& model, bool ordinary, bool optimized, b
     }
     const grfs::Simulator free_plan(reference_grid, scaled, {}, base, opt);
     const grfs::Simulator bound_plan(reference_grid, scaled, observations, base, opt);
-    const auto info = bound_plan.diagnostics();
-    stress::check(!info.periodic_aliasing_possible && info.clipped_fraction < 1.e-13,
-                  "Эталон требует полной непериодической ковариации");
-    stress::check(free_plan.info().embedding_nx == bound_plan.info().embedding_nx &&
-                      free_plan.info().embedding_ny == bound_plan.info().embedding_ny,
-                  "При обусловливании изменилась сетка FFT");
-    const auto prior = free_plan.generate(seed);
-    const auto actual = bound_plan.generate(seed);
+    std::vector<double> prior, actual;
+    free_plan.generate(seed, prior);
+    bound_plan.generate(seed, actual);
     stress::check(prior.size() == reference_nodes && actual.size() == reference_nodes, "Размер поля");
+    stress::check(actual.front() == observations.front().value && actual.back() == observations.back().value,
+                  "Изменены контрольные значения на границах поля");
 
     // B = C Hᵀ. Решаем [H B, 1; 1ᵀ, 0] [α, β]ᵀ = [z−H u, 0]ᵀ.
     // Последняя строка и столбец нужны только для обычного кригинга.
@@ -187,16 +184,15 @@ void check_response(std::size_t nx, std::size_t ny, grfs::Kernel kind, bool opti
     settings.optimize_fft_size = optimize;
     const auto x = nx / 2;
     const auto y = ny / 2;
-    const auto compute = [&](double value) {
+    const auto compute = [&](double value, std::vector<double>& field) {
         const grfs::Point obs{static_cast<double>(x) * unit, static_cast<double>(y) * unit, value};
         const grfs::Simulator plan(shape, model, {obs}, {}, settings);
-        const auto info = plan.diagnostics();
-        stress::check(!info.periodic_aliasing_possible && info.clipped_fraction < 1.e-13,
-                      "Искажена ковариация");
-        return plan.generate(seed);
+        plan.generate(seed, field);
+        stress::check(field.size() == nx * ny && field[y * nx + x] == value, "Контрольный узел");
     };
-    const auto zeros = compute(0.);
-    const auto ones = compute(1.);
+    std::vector<double> zeros, ones;
+    compute(0., zeros);
+    compute(1., ones);
     for (std::size_t i = 0; i < nx * ny; ++i) {
         const auto dx = static_cast<long double>(i % nx) - x;
         const auto dy = static_cast<long double>(i / nx) - y;
@@ -214,8 +210,9 @@ void check_axis(int exponent) {
     const grfs::Covariance model{0., {{grfs::Kernel::gaussian, 1., major, 1., 90.}}};
     grfs::Options options;
     options.mean = 0.;
-    const auto left = grfs::Simulator(shape, model, {{0., 0., 0.}}, {}, options).generate(17);
-    const auto right = grfs::Simulator(shape, model, {{0., 0., 1.}}, {}, options).generate(17);
+    std::vector<double> left, right;
+    grfs::Simulator(shape, model, {{0., 0., 0.}}, {}, options).generate(17, left);
+    grfs::Simulator(shape, model, {{0., 0., 1.}}, {}, options).generate(17, right);
     stress::close(right.at(1) - left.at(1), .05, 2.e-12, 0., "Отклик вдоль X");
 }
 
@@ -246,7 +243,7 @@ void check_inputs(stress::Suite& suite) {
     });
     suite.run("grfs/input/axis-overflow", [] {
         stress::rejects<std::length_error>(
-            [] { (void)grfs::estimate_memory({(std::numeric_limits<std::size_t>::max)(), 2}, {}, 0); });
+            [] { (void)grfs::Simulator({(std::numeric_limits<std::size_t>::max)(), 2}, {}); });
     });
 }
 } // namespace

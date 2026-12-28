@@ -74,7 +74,7 @@ void bounded_projection(grfs::Distribution distribution, double t, double lo, in
     try {
         const grfs::Simulator simulator({3, 1}, {}, points, trend, options);
         stage = "Генерация";
-        field = simulator.generate(seed);
+        simulator.generate(seed, field);
     } catch (const std::exception& e) {
         throw std::runtime_error(std::string(stage) + ". " + e.what());
     }
@@ -149,7 +149,8 @@ void check_conditioning(stress::Suite& suite) {
         for (std::uint64_t seed = 1; seed <= draws; ++seed) {
             suite.run(label + "/seed=" + std::to_string(seed), [&] {
                 const grfs::Simulator simulator({2, 1}, {}, points);
-                const auto result = simulator.generate(seed);
+                Field result;
+                simulator.generate(seed, result);
                 close(result.at(0), 0., 128. * eps / h, 0., "Левый узел");
                 close(result.at(1), 1., 128. * eps / h, 0., "Правый узел");
                 for (const auto& p : points) {
@@ -184,8 +185,9 @@ void check_chain(stress::Suite& suite) {
                 options.max_neighbors = 4;
                 options.cache_local_weights = cached;
                 const grfs::Simulator simulator({n, 1}, {}, observations, {}, options);
-                check(simulator.diagnostics().largest_group == n, "Цепочка распалась на группы");
-                const auto field = simulator.generate(17);
+                Field field;
+                simulator.generate(17, field);
+                check(field.size() == n, "Размер цепочки");
                 for (std::size_t i = 0; i < n; ++i) {
                     // При восстановлении слева направо погрешность складывается линейно.
                     close(field.at(i), solution[i], 256. * eps * static_cast<double>(n), 0.,
@@ -229,13 +231,13 @@ void compare_cache(grfs::Workspace& work, grfs::Options options, grfs::Kernel ke
     const grfs::Simulator local(grid, model, points, trend, options);
     options.cache_local_weights = true;
     const grfs::Simulator cached(grid, model, points, trend, options);
-    check(local.diagnostics().correction == grfs::Correction::local &&
-              cached.diagnostics().correction == grfs::Correction::cached,
-          "Режим локального кригинга");
-    grfs::GenerationDiagnostics diagnostics;
-    const auto a = local.generate(seed, work, diagnostics);
-    const auto b = cached.generate(seed, work);
-    check(a == local.generate(seed) && b == cached.generate(seed), "Поле зависит от состояния Workspace");
+    Field a, b, repeated;
+    local.generate(seed, a, work);
+    cached.generate(seed, b, work);
+    local.generate(seed, repeated);
+    check(a == repeated, "Локальный кригинг зависит от состояния Workspace");
+    cached.generate(seed, repeated);
+    check(b == repeated, "Кригинг с кэшем зависит от состояния Workspace");
     check(a.size() == grid.nx * grid.ny && b.size() == a.size(), "Размер поля");
     // Учитываем округление при прибавлении большого тренда. Сам остаток
     // порядка единицы, перестановка умножений в кэше даёт ошибку округления.
@@ -256,7 +258,6 @@ void compare_cache(grfs::Workspace& work, grfs::Options options, grfs::Kernel ke
             close(interpolate(*field, grid.nx, p.x, p.y), p.value, tolerance, 0., "Наблюдение");
         }
     }
-    close(diagnostics.max_binding_error, 0., tolerance, 0., "Диагностика невязки");
 }
 
 void check_cache_cases(stress::Suite& suite, grfs::Workspace& work, grfs::Kernel kernel,

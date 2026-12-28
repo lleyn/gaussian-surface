@@ -17,12 +17,17 @@ add_custom_command(
             include/gaussian_surface/grfs_compact.h include/gaussian_surface/surface_statistics.h
             include/gaussian_surface/neighbor_search.h include/neighbor_search.h
     VERBATIM)
-add_custom_target(compact_headers DEPENDS
+add_custom_target(compact_headers ALL DEPENDS
     "${bundled}/gaussian_surface/sgs_compact.h" "${bundled}/gaussian_surface/grfs_compact.h")
 
 option(COMPACT_TEST_BUNDLES "Run the algorithm tests against the exported headers" OFF)
 option(COMPACT_BUILD_BENCHMARKS "Build standalone benchmarks" OFF)
 option(COMPACT_EXTENDED_TESTS "Run the full numerical stress test in CTest" OFF)
+if(COMPACT_EXTENDED_TESTS OR COMPACT_TEST_BUNDLES)
+    option(BUILD_TESTING "Build the external tests" ON)
+else()
+    option(BUILD_TESTING "Build the external tests" OFF)
+endif()
 include(CTest)
 
 function(compact_program target)

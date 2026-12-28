@@ -38,11 +38,13 @@ template <class Error, class Function> void rejects(Function call) {
 void check_statistics() {
     // σ²=Σ(x−μ)²/N. Даже если μ нельзя представить, расстояния до него равны 1.
     const std::vector<double> shifted{1.e16, 1.e16 + 2.};
-    check(marginal::statistics(shifted).standard_deviation == 1., "Сдвиг изменил разброс");
-    check(marginal::mean_offset(shifted) == 1., "Среднее смещение потеряно");
+    const auto shifted_stats = marginal::statistics(shifted);
+    check(shifted_stats.standard_deviation == 1., "Сдвиг изменил разброс");
+    check(shifted_stats.minimum == shifted.front() && shifted_stats.maximum == shifted.back(),
+          "Границы сдвинутой выборки потеряны");
     const auto extreme = marginal::statistics({-largest, largest});
     check(extreme.mean == 0. && extreme.standard_deviation == largest, "Переполнение дисперсии");
-    check(marginal::standard_deviation({-largest, largest}, 0.) == largest, "Переполнение нормы");
+    check(extreme.minimum == -largest && extreme.maximum == largest, "Переполнение границ выборки");
     check(marginal::statistics({-smallest, smallest}).standard_deviation == smallest,
           "Потерян малый разброс");
     check(marginal::statistics({-largest, 1., largest}).mean == 1. / 3., "Потеряно малое слагаемое");
@@ -79,11 +81,9 @@ void check_transforms() {
     for (double z : {-100., -36., -8., -1., 0., 1., 8.}) {
         const double log_p = Normal::log_cdf(z);
         check(std::abs(Normal::log_quantile(log_p) - z) < 1.e-12, "Ошибка квантиля в хвосте");
-        check(Normal::logCdf(z) == log_p && Normal::logQuantile(log_p) == Normal::log_quantile(log_p),
-              "Изменился старый API квантилей");
     }
     // В хвосте оба значения CDF в double совпадают. Масса интервала остаётся положительной.
-    const double log_mass = Normal::logProbability(40., 40.1);
+    const double log_mass = Normal::log_probability(40., 40.1);
     check(std::isfinite(log_mass) && log_mass == Normal::log_probability(-40.1, -40.), "Симметрия хвостов");
     rejects<std::invalid_argument>([] { (void)Normal::quantile(-.1); });
     rejects<std::invalid_argument>([] { (void)Normal::log_quantile(1.); });
@@ -161,6 +161,28 @@ void check_extreme_ranks() {
     check(relative.upper == (largest * smallest) / 100., "Малый отступ верхней границы");
 }
 
+void check_sample_ownership() {
+    Options opt;
+    opt.minimum = 1.;
+    opt.maximum = 4.;
+    const double outside = std::nextafter(1., 0.);
+    const double neighbor = std::nextafter(2., 3.);
+    const std::vector<double> samples{outside, 2., neighbor, 4.};
+    for (auto distribution : {marginal::Distribution::empirical, marginal::Distribution::normal}) {
+        opt.distribution = distribution;
+        opt.estimate_normal = distribution == marginal::Distribution::normal;
+        const marginal::ScoreTransform read_only(opt, samples);
+        auto adjusted = samples;
+        const marginal::ScoreTransform in_place(opt, adjusted, {});
+        check(samples.front() == outside && samples[2] == neighbor, "Изменена исходная выборка");
+        check(adjusted.front() == 1., "Привязка не уточнила отметку у границы");
+        check(adjusted[2] == (opt.estimate_normal ? neighbor : 2.), "Нарушена группировка рангов");
+        for (double value : adjusted) {
+            check(read_only.forward(value) == in_place.forward(value), "Разные баллы у двух конструкторов");
+        }
+    }
+}
+
 void check_search() {
     using namespace neighbor_search;
     KdTree<2> tree;
@@ -214,6 +236,9 @@ void check_search() {
     distant.nearest_indices(origin, {2}, candidates, ids);
     std::sort(ids.begin(), ids.end());
     check(ids == std::vector<std::size_t>{3, 4}, "Активация далёкой точки");
+    distant.nearest_indices(origin, {3}, candidates, ids);
+    std::sort(ids.begin(), ids.end());
+    check(ids == std::vector<std::size_t>{1, 3, 4}, "Выбор двух дальних точек при равенстве длин");
     distant.nearest(origin, {2, largest}, candidates);
     check(candidates == Candidates{{1., 4}}, "Далёкая точка за пределами радиуса");
 
@@ -235,6 +260,7 @@ int main() {
         check_transforms();
         check_remote_tails();
         check_extreme_ranks();
+        check_sample_ownership();
         check_search();
         std::cout << "NUMERICS OK\n";
         return 0;

@@ -51,8 +51,8 @@ void check_secondary() {
     options.correlation_coefficient = 1.;
     // При единичной корреляции дисперсия равна нулю независимо от seed.
     for (double offset : {0., 1.e16, -1.e16}) {
-        const auto field =
-            sgs::simulate({2, 1, 1}, {1., {}}, options, {}, {}, nullptr, {offset, offset + 2.});
+        std::vector<double> field;
+        sgs::simulate({2, 1, 1}, {1., {}}, field, options, {}, {}, nullptr, {offset, offset + 2.});
         check(std::abs(field.at(0) + 1.) < 1.e-12 && std::abs(field.at(1) - 1.) < 1.e-12,
               "SGS: сдвиг дополнительной карты изменил стандартные баллы");
     }
@@ -65,14 +65,15 @@ void check_weights() {
             sgs::estimate_statistics(grid, {0.}, {{.2, .5, -1.e20, w}, {.5, .5, 1., w}, {.8, .5, 1.e20, w}});
         check(std::abs(stats.mean - 1. / 3.) < 1.e-12, "SGS: потеряно малое слагаемое");
     }
-    const auto field = sgs::simulate_surface_cells({2, 1, 0., 1., 0., 1.}, {0., 0.},
-                                                   {{0., 0., 1.e20, 1.},
-                                                    {0., 0., 2., 3.},
-                                                    {0., 0., -5.e19, 2.},
-                                                    {0., 0., 888., 0.},
-                                                    {1., 0., 6., 2.},
-                                                    {1., 0., 8., 3.}},
-                                                   {});
+    std::vector<double> field;
+    sgs::simulate_surface_cells({2, 1, 0., 1., 0., 1.}, {0., 0.},
+                                {{0., 0., 1.e20, 1.},
+                                 {0., 0., 2., 3.},
+                                 {0., 0., -5.e19, 2.},
+                                 {0., 0., 888., 0.},
+                                 {1., 0., 6., 2.},
+                                 {1., 0., 8., 3.}},
+                                {}, field);
     check(std::abs(field.at(0) - 1.) < 1.e-12 && std::abs(field.at(1) - 7.2) < 1.e-12,
           "SGS: неверное взвешенное среднее");
 }
@@ -90,8 +91,9 @@ void check_regions() {
     for (std::size_t i = 0; i < regions.size(); i += 7) {
         regions[i] = -1;
     }
-    const auto field = sgs::simulate(grid, model, options, {{1, 5.}}, regions);
-    const auto reference = sgs::simulate<TreeSearch>(grid, model, options, {{1, 5.}}, regions);
+    std::vector<double> field, reference;
+    sgs::simulate(grid, model, field, options, {{1, 5.}}, regions);
+    sgs::simulate<TreeSearch>(grid, model, reference, options, {{1, 5.}}, regions);
     for (std::size_t i = 0; i < regions.size(); ++i) {
         if (regions[i] < 0) {
             check(std::isnan(field.at(i)), "SGS: заполнена неактивная ячейка");
@@ -102,11 +104,11 @@ void check_regions() {
 
     // Изменение данных соседнего региона не должно менять поле в первом регионе.
     regions[1] = 15;
-    const auto a = sgs::simulate(grid, model, options, {{1, 5.}}, regions);
-    const auto b = sgs::simulate(grid, model, options, {{1, -8.}}, regions);
+    sgs::simulate(grid, model, field, options, {{1, 5.}}, regions);
+    sgs::simulate(grid, model, reference, options, {{1, -8.}}, regions);
     for (std::size_t i = 0; i < regions.size(); ++i) {
         if (regions[i] == 12) {
-            check(a.at(i) == b.at(i), "SGS: нарушена изоляция регионов");
+            check(field.at(i) == reference.at(i), "SGS: нарушена изоляция регионов");
         }
     }
 }
@@ -119,6 +121,7 @@ void check_neighbor_search() {
     input.options.search = {{4., 3., 1.}, 17.};
     input.options.max_neighbors = 7;
     input.regions.resize(input.grid.size());
+    std::vector<double> actual, reference;
     for (int count : {1, 2, 8, 24}) {
         for (std::size_t i = 0; i < input.regions.size(); ++i) {
             input.regions[i] = i % 11 == 0 ? -1 : static_cast<int>(i % static_cast<std::size_t>(count));
@@ -133,16 +136,8 @@ void check_neighbor_search() {
             }
         }
         input.hard = {{1, -3.}, {3, 5.}};
-        sgs::Diagnostics actual_info;
-        sgs::Diagnostics reference_info;
-        const auto actual = sgs::simulate(input, actual_info);
-        const auto reference = sgs::simulate<TreeSearch>(input, reference_info);
-        const auto expected = count > 8 ? sgs::SearchMethod::kd_tree : sgs::SearchMethod::offsets;
-        check(actual_info.preparation.search == expected, "SGS: неверный путь поиска");
-        check(reference_info.preparation.search == sgs::SearchMethod::external,
-              "SGS: не вызван внешний поиск");
-        check(actual_info.generation.mean_neighbors == reference_info.generation.mean_neighbors,
-              "SGS: изменилось число соседей");
+        sgs::simulate(input, actual);
+        sgs::simulate<TreeSearch>(input, reference);
         for (std::size_t i = 0; i < input.regions.size(); ++i) {
             if (input.regions[i] < 0) {
                 check(std::isnan(actual[i]), "SGS: неактивная ячейка");
@@ -153,80 +148,94 @@ void check_neighbor_search() {
     }
 }
 
-void check_diagnostics() {
+// Совпадение выхода и входа должно обнаруживаться до записи первого значения.
+template <class Function> void check_alias(std::vector<double>& data, Function simulate) {
+    const auto before = data;
+    try {
+        simulate();
+        throw std::runtime_error("SGS: выходной массив совпадает с входной картой");
+    } catch (const std::invalid_argument&) {
+        check(data == before, "SGS: испорчены входные данные");
+    }
+}
+
+void check_output() {
     sgs::SimulationInput input;
     input.grid = {4, 1, 1};
     input.options.max_neighbors = (std::numeric_limits<std::size_t>::max)();
     input.regions = {0, 0, 0, -1};
     input.covariance = {1., {}};
-    sgs::Diagnostics info;
-    const auto simulated = sgs::simulate(input, info);
-    const auto memory = sgs::estimate_memory(input.grid, input.options, input.regions);
-    check(info.preparation.active_cells == 3 && info.preparation.control_cells == 0 &&
-              info.generation.simulated_cells == 3 && info.generation.unconditional_cells == 1,
-          "SGS: неверное число смоделированных ячеек");
-    check(info.generation.minimum_neighbors == 0 && info.generation.maximum_neighbors == 2 &&
-              info.generation.mean_neighbors == 1.,
-          "SGS: неверная статистика соседей");
-    check(info.generation.minimum_conditional_variance == 1. && info.generation.variance_corrections == 0,
-          "SGS: неверная дисперсия белого шума");
-    check(memory.peak_bytes() == info.preparation.memory.peak_bytes() &&
-              memory.cache_bytes == 7 * sizeof(double),
-          "SGS: неверная оценка памяти");
-    const auto plain = sgs::simulate(input.grid, input.covariance, input.options, {}, input.regions);
-    check(std::equal(plain.begin(), plain.begin() + 3, simulated.begin()),
-          "SGS: диагностика повлияла на seed");
+    std::vector<double> out(8, 42.), reference;
+    const auto* storage = out.data();
+    sgs::simulate(input, out);
+    sgs::simulate(input.grid, input.covariance, reference, input.options, {}, input.regions);
+    check(out.data() == storage && out.size() == 4 && std::isnan(out[3]), "SGS: выходной массив или маска");
+    check(std::equal(out.begin(), out.begin() + 3, reference.begin()),
+          "SGS: именованный ввод изменил результат");
 
     input.hard = {{0, 4.}, {0, 4.}, {2, -2.}};
-    const auto constrained = sgs::simulate(input, info);
-    check(info.preparation.control_cells == 2 && info.generation.simulated_cells == 1 &&
-              info.generation.unconditional_cells == 0 && info.generation.maximum_control_error == 0. &&
-              constrained[0] == 4. && constrained[2] == -2.,
-          "SGS: неверная диагностика повторных точек");
+    sgs::simulate(input, out);
+    check(out[0] == 4. && std::isfinite(out[1]) && out[2] == -2. && std::isnan(out[3]),
+          "SGS: повторные точки");
 
+    input.options.colocated_cokriging = true;
+    input.secondary = {1., 2., 3., 4.};
+    check_alias(input.secondary, [&] { sgs::simulate(input, input.secondary); });
+    input.options.colocated_cokriging = false;
+    input.secondary.clear();
     input.hard.clear();
     std::fill(input.regions.begin(), input.regions.end(), -1);
-    const auto empty = sgs::simulate(input, info);
-    check(std::isnan(empty[0]) && info.preparation.search == sgs::SearchMethod::none &&
-              info.generation.simulated_cells == 0 && info.preparation.memory.cache_bytes == 0 &&
-              info.generation.minimum_conditional_variance == 0.,
-          "SGS: не очищена диагностика пустой маски");
+    sgs::simulate(input, out);
+    check(out.size() == 4 &&
+              std::all_of(out.begin(), out.end(), [](double value) { return std::isnan(value); }),
+          "SGS: после смены маски остались старые значения");
 
     sgs::SurfaceInput layer;
     layer.grid = {3, 1};
     layer.base = {12., 13., 14.};
     layer.options.distribution = sgs::Distribution::normal;
     layer.options.standard_deviation = 0.;
-    const auto constant = sgs::simulate_surface(layer, info);
-    check(constant == layer.base && constant == sgs::simulate_surface(layer) &&
-              info.preparation.search == sgs::SearchMethod::none,
-          "SGS: постоянная поверхность");
+    sgs::simulate_surface(layer, out);
+    check(out == layer.base && out.data() == storage, "SGS: постоянная поверхность");
+    check_alias(layer.base, [&] { sgs::simulate_surface(layer, layer.base); });
 
     sgs::SurfaceCellsInput cells;
     cells.grid = {2, 1, 0., 1., 0., 1.};
     cells.base = {10., 15.};
     cells.points = {{0., 0., 5.}, {0., 0., 7.}};
-    const auto result = sgs::simulate_surface_cells(cells, info);
-    check(result == sgs::simulate_surface_cells(cells) && result[0] == 6. &&
-              info.preparation.control_cells == 1,
-          "SGS: именованный ввод по ячейкам");
+    std::vector<sgs::CellData> hard{{1, 0.}};
+    const auto grid = sgs::prepare_surface_cells(cells.grid, cells.points, hard);
+    check(hard.size() == 1 && grid.x0 == .25 && grid.y0 == .5 && grid.dx == .5 && grid.dy == 1.,
+          "SGS: подготовка центров и контрольных точек");
+    for (std::uint64_t seed : {1u, 42u}) {
+        cells.options.seed = seed;
+        sgs::simulate_surface_cells(cells, out);
+        sgs::simulate_surface(grid, cells.base, cells.covariance, reference, cells.options, hard);
+        check(out.data() == storage && out.size() == 2 && out[0] == 6. && out == reference,
+              "SGS: повторная симуляция по подготовленным ячейкам");
+    }
+    check_alias(cells.base, [&] { sgs::simulate_surface_cells(cells, cells.base); });
+    cells.options.colocated_cokriging = true;
+    cells.secondary = {1., 2.};
+    check_alias(cells.secondary, [&] { sgs::simulate_surface_cells(cells, cells.secondary); });
 }
 
 void check_failures() {
+    std::vector<double> field;
     sgs::SimulationInput input;
     input.grid = {3, 1, 1};
     input.hard = {{0, 1.}, {2, 2.}};
     // При таких дальностях R округляется до матрицы из единиц.
     input.covariance = {0., {{sgs::Kernel::gaussian, 1., {{1.e20, 1.e20, 1.e20}}}}};
     try {
-        static_cast<void>(sgs::simulate(input));
+        sgs::simulate(input, field);
         throw std::logic_error("SGS: не обнаружена вырожденная матрица");
     } catch (const std::runtime_error&) {
     }
 
     input.hard = {{3, 1.}};
     try {
-        static_cast<void>(sgs::simulate(input));
+        sgs::simulate(input, field);
         throw std::runtime_error("SGS: принята несуществующая ячейка");
     } catch (const std::out_of_range&) {
     }
@@ -234,13 +243,13 @@ void check_failures() {
     input.hard.clear();
     input.options.estimate_correlation = true;
     try {
-        static_cast<void>(sgs::simulate(input));
+        sgs::simulate(input, field);
         throw std::runtime_error("SGS: оценка корреляции без совместного кригинга");
     } catch (const std::invalid_argument&) {
     }
 
     try {
-        static_cast<void>(sgs::estimate_memory({1u << 25, 1u << 25, 1u << 12}));
+        sgs::simulate({1u << 25, 1u << 25, 1u << 15}, {}, field);
         throw std::runtime_error("SGS: пропущено переполнение размера буферов");
     } catch (const std::length_error&) {
     }
@@ -255,6 +264,7 @@ void check_conditioning() {
     constexpr double c1 = .9 * .6328125;
     constexpr double c2 = .9 * .3125;
     constexpr std::size_t draws = 4096;
+    std::vector<double> field;
     for (const bool ordinary : {false, true}) {
         input.options.kriging = ordinary ? sgs::Kriging::ordinary : sgs::Kriging::simple;
         input.hard = {{0, 2.}};
@@ -267,7 +277,7 @@ void check_conditioning() {
         double square = 0.;
         for (std::size_t k = 0; k < draws; ++k) {
             input.options.seed = k;
-            const auto field = sgs::simulate(input);
+            sgs::simulate(input, field);
             check(field[0] == 2. && (!ordinary || field[2] == 4.), "SGS: нарушены точные условия");
             const double deviation = field[1] - mean;
             sum += deviation;
@@ -296,11 +306,12 @@ void check_threads() {
     input.covariance = {.1, {{sgs::Kernel::gaussian, .9, {{8., 4., 2.}}}}};
     input.options.seed = 1234;
     const auto run = [&] {
-        sgs::Diagnostics info;
-        return sgs::simulate(input, info);
+        std::vector<double> result;
+        sgs::simulate(input, result);
+        return result;
     };
     auto concurrent = std::async(std::launch::async, run);
-    const auto expected = sgs::simulate(input);
+    const auto expected = run();
     check(run() == expected && concurrent.get() == expected, "SGS: параллельный вызов изменил реализацию");
 }
 
@@ -312,7 +323,7 @@ void check_sgs() {
     check_weights();
     check_regions();
     check_neighbor_search();
-    check_diagnostics();
+    check_output();
     check_failures();
     check_conditioning();
     check_axes();

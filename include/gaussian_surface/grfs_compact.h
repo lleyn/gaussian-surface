@@ -12,16 +12,13 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
-#include <sstream>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -31,6 +28,7 @@
 #include "surface_statistics.h"
 
 namespace surface_grfs {
+inline namespace compact {
 
 using DefaultSearch = neighbor_search::KdTree<2>;
 
@@ -100,7 +98,7 @@ using gaussian_surface::marginal::Statistics;
 //   max_embedding_nodes — число узлов FFT, max_control_points — уникальных точек.
 // • Кригинг и поиск. global учитывает все наблюдения. При max_neighbors
 //   меньше числа наблюдений local приближает глобальный кригинг. Кэш сохраняет
-//   те же локальные веса. Признаки фактического режима доступны в diagnostics().
+//   те же локальные веса.
 struct Options {
     std::optional<double> mean;
     std::size_t fft_threads = 1;
@@ -131,50 +129,6 @@ struct Options {
     std::size_t max_cache_bytes = 512 * 1024 * 1024; // Только веса и индексы, без буферов FFT.
 };
 
-enum class Correction { none, direct, fft, local, cached };
-
-// Оценка основных массивов в байтах. Пик подготовки включает сохраняемые
-// данные, generation_bytes добавляется один раз на каждый одновременный вызов.
-// Не учитываются аллокатор, планы библиотек, таблицы поиска и разреженные
-// проекции совместных ограничений. Это ориентир, а не предел RSS.
-struct MemoryEstimate {
-    std::size_t embedding_nx = 0;
-    std::size_t embedding_ny = 0;
-    std::size_t cache_bytes = 0;
-    std::size_t prepared_bytes = 0;
-    std::size_t preparation_peak_bytes = 0;
-    std::size_t generation_bytes = 0;
-};
-
-// Отдельные данные реализации. Измеряем в физических единицах невязку
-// Hx − z и максимальное изменение опорного узла при финальной привязке
-// после кригинга и обратного преобразования. Считаем проходы уточнения
-// по группам и шаги активных ограничений, исключая точное присваивание узлов.
-struct GenerationDiagnostics {
-    double max_binding_error = 0.;
-    double max_binding_correction = 0.;
-    std::size_t refinement_steps = 0;
-};
-
-struct Diagnostics {
-    Correction correction = Correction::none;
-    std::size_t neighbors = 0;
-    std::size_t cache_bytes = 0;
-    std::size_t largest_group = 0;
-    double clipped_fraction = 0.; // Доля модуля спектра, удалённая при обнулении отрицательных частот.
-    bool fft_fallback = false;
-    // Отступ итоговой FFT-сетки меньше требуемого по модели хотя бы по одной оси.
-    // Не зависит от clipped_fraction. Нулевое обрезание спектра не исключает наложение.
-    bool periodic_aliasing_possible = false;
-    bool periodic = false;
-    bool approximate_search = false;
-    bool local_approximation = false;
-    bool ignored_local_options = false;
-    bool ignored_distribution_options = false;
-    bool ignored_mean = false;
-    MemoryEstimate memory{};
-};
-
 namespace detail {
 
 // Данные одного обхода. Храним только буферы, результаты зависят от сетки
@@ -198,47 +152,20 @@ struct Workspace {
     Eigen::VectorXd residuals{};
     detail::LocalBuffers local{};
     std::vector<double> projection_nodes{};
-    std::vector<double> support_before{};
-};
 
-struct PreparationInfo {
-    std::size_t embedding_nx = 0;
-    std::size_t embedding_ny = 0;
-    std::size_t control_points = 0;
-    bool compact_correction = false;
+    bool owns(const std::vector<double>& field) const noexcept {
+        return &field == &rows || &field == &projection_nodes || &field == &local.pair_covariance ||
+               &field == &local.next_pairs;
+    }
 };
 
 namespace detail {
-
-inline bool use_local(const Options& options, std::size_t count) noexcept {
-    return options.search_mode == SearchMode::local && options.max_neighbors < count;
-}
 
 // Индексы идут с нуля, поэтому 16 бит хватает на 65 536 точек.
 constexpr bool can_use_short_ids(std::size_t count) noexcept {
     constexpr auto max_id = (std::numeric_limits<std::uint16_t>::max)();
     return count == 0 || count - 1 <= max_id;
 }
-
-} // namespace detail
-
-// Для оценки до создания симулятора укажите число уникальных контрольных точек.
-inline std::size_t cache_size_bytes(const Grid& g, std::size_t points, const Options& opt) {
-    if (!opt.cache_local_weights || !detail::use_local(opt, points)) {
-        return 0;
-    }
-    const auto id_bytes = detail::can_use_short_ids(points) ? sizeof(std::uint16_t) : sizeof(std::size_t);
-    std::size_t bytes = sizeof(double) + id_bytes;
-    for (auto factor : {g.nx, g.ny, opt.max_neighbors}) {
-        if (factor && bytes > (std::numeric_limits<std::size_t>::max)() / factor) {
-            throw std::length_error("GRFS: Переполнение при расчёте размера кэша кригинга");
-        }
-        bytes *= factor;
-    }
-    return bytes;
-}
-
-namespace detail {
 
 namespace constants = gaussian_surface::constants;
 namespace precision = gaussian_surface::precision;
@@ -401,9 +328,6 @@ public:
         double result = 0.;
         for (const auto& t : terms_) {
             const double r2 = t.metric.normalized(x, y).squaredNorm();
-            if (std::isnan(r2)) {
-                throw std::overflow_error("GRFS: Переполнение при повороте вектора смещения");
-            }
             result += t.fraction * kernel_value(t.kernel, r2);
         }
         return result;
@@ -453,11 +377,8 @@ struct Constraint {
         return scale;
     }
 
-    // Одинаковый запас на округление при проверке блока и всей поверхности.
-    double tolerance(const Values& field, double expected, double resolution = 0.) const {
-        constexpr double interpolation_roundoff = 64. * std::numeric_limits<double>::epsilon();
-        return precision::tolerance(interpolation_scale(field, expected), interpolation_roundoff * resolution,
-                                    interpolation_roundoff);
+    double tolerance(const Values& field, double expected) const {
+        return 64. * std::numeric_limits<double>::epsilon() * interpolation_scale(field, expected);
     }
 
     double residual(const Values& trend, double mean = 0.) const {
@@ -499,11 +420,6 @@ struct ObservationOperator {
 
     template <class Field, class Coefficients> void add_transpose(Field& x, const Coefficients& alpha) const {
         scatter(alpha, [&](const SupportNode& node, double value) { x.data()[node.index] += value; });
-    }
-
-    // Сохраняем старое имя для клиентов, обращавшихся к оператору напрямую.
-    template <class Field, class Coefficients> void addTranspose(Field& x, const Coefficients& alpha) const {
-        add_transpose(x, alpha);
     }
 };
 
@@ -788,8 +704,6 @@ class Spectral : private FftGrid {
     std::size_t grid_y_;
     Values amplitudes_;
     bool clipped_ = false;
-    bool fallback_ = false;
-    double clipped_fraction_ = 0.;
 
     bool self_conjugate_x(std::size_t x) const { return x == 0 || 2 * x == mx_; }
 
@@ -817,27 +731,15 @@ class Spectral : private FftGrid {
     }
 
     // Сильно отрицательные значения требуют большей сетки, если расширение разрешено.
-    static bool spectrum_fits(const Buffer& freq, bool periodic) {
-        double peak = 0;
-        double smallest = 0;
-        double imaginary = 0;
+    static bool spectrum_fits(const Buffer& freq) {
+        double peak = 0.;
+        double smallest = 0.;
         for (const auto& z : freq) {
-            if (!(std::isfinite(z.real()) && std::isfinite(z.imag()))) {
-                throw std::runtime_error(
-                    "GRFS: Спектр ковариации содержит бесконечное или неопределённое значение");
-            }
             peak = (std::max)(peak, std::abs(z.real()));
             smallest = (std::min)(smallest, z.real());
-            imaginary = (std::max)(imaginary, std::abs(z.imag()));
         }
-        // Относительно пика спектра допускаем накопление ошибок операций FFT.
-        // Более отрицательные частоты требуют расширения непериодической сетки.
         constexpr double spectrum_tolerance = 1.e-12;
-        const double tolerance = spectrum_tolerance * (std::max)(1., peak);
-        if (imaginary > tolerance) {
-            throw std::runtime_error("GRFS: Нарушена центральная симметрия ковариации");
-        }
-        return periodic || smallest >= -tolerance;
+        return smallest >= -spectrum_tolerance * (std::max)(1., peak);
     }
 
     void normalize_spectrum(Buffer& freq, Values& kernel_) {
@@ -845,7 +747,6 @@ class Spectral : private FftGrid {
         amplitudes_.resize(freq.size());
         // При суммировании миллионов частот сохраняем малые вклады в дисперсию.
         long double sum = 0.;
-        long double removed = 0.;
         for (std::size_t y = 0; y < my_; ++y) {
             const auto mirror_y = y ? my_ - y : 0;
             for (std::size_t x = 0; x < columns(); ++x) {
@@ -855,15 +756,11 @@ class Spectral : private FftGrid {
                 if (paired) {
                     lambda = 0.5 * (lambda + freq[mirror_y * columns() + x].real());
                 }
-                if (lambda < 0.) {
-                    clipped_ = true;
-                    removed -= paired ? lambda : 2. * lambda;
-                }
+                clipped_ |= lambda < 0.;
                 amplitudes_[i] = (std::max)(0.0, lambda);
                 sum += paired ? amplitudes_[i] : 2. * amplitudes_[i];
             }
         }
-        clipped_fraction_ = static_cast<double>(removed / (sum + removed));
         const double variance = static_cast<double>(sum / count);
         if (!(std::isfinite(variance) && variance > 0)) {
             throw std::runtime_error("GRFS: Неверное значение спектральной дисперсии");
@@ -899,7 +796,7 @@ public:
             fill_kernel(model, table.kernel_);
             Buffer freq;
             forward(table.kernel_, freq);
-            if (spectrum_fits(freq, opt.simulation_extent_factor == 0)) {
+            if (opt.simulation_extent_factor == 0. || spectrum_fits(freq)) {
                 normalize_spectrum(freq, table.kernel_);
                 table.mx_ = mx_;
                 table.my_ = my_;
@@ -914,7 +811,6 @@ public:
                 const auto x = initial_length(grid.nx, model.compact, model.radius_x, regular);
                 const auto y = initial_length(grid.ny, model.compact, model.radius_y, regular);
                 if ((x != mx_ || y != my_) && x <= usable / y) {
-                    fallback_ = true;
                     mx_ = x;
                     my_ = y;
                     continue;
@@ -935,13 +831,6 @@ public:
     std::size_t nx() const noexcept { return mx_; }
     std::size_t ny() const noexcept { return my_; }
     bool clipped() const noexcept { return clipped_; }
-    double clipped_fraction() const noexcept { return clipped_fraction_; }
-    bool fallback() const noexcept { return fallback_; }
-
-    bool periodic_aliasing_possible(const Model& model) const {
-        return mx_ - grid_x_ < required_padding(grid_x_, model.compact, model.radius_x) ||
-               my_ - grid_y_ < required_padding(grid_y_, model.compact, model.radius_y);
-    }
 
 private:
     // Обходим частоты в фиксированном порядке, чтобы повторять результат по seed.
@@ -972,21 +861,19 @@ private:
     }
 
 public:
-    Values sample(std::uint64_t seed, Workspace& work) const {
+    void sample(std::uint64_t seed, Values& field, Workspace& work) const {
         randomize(seed, work.frequencies);
-        Values result;
-        auto& field = grid_x_ == mx_ ? result : work.rows;
-        field.resize(mx_ * grid_y_);
-        inverse(work.frequencies, field, grid_y_, 1. / std::sqrt(static_cast<double>(mx_ * my_)));
-        if (grid_x_ == mx_) {
-            return result;
+        auto& rows = grid_x_ == mx_ ? field : work.rows;
+        rows.resize(mx_ * grid_y_);
+        inverse(work.frequencies, rows, grid_y_, 1. / std::sqrt(static_cast<double>(mx_ * my_)));
+        if (grid_x_ != mx_) {
+            field.clear();
+            field.reserve(grid_x_ * grid_y_);
+            for (std::size_t y = 0; y < grid_y_; ++y) {
+                const auto row = rows.data() + y * mx_;
+                field.insert(field.end(), row, row + grid_x_);
+            }
         }
-        result.reserve(grid_x_ * grid_y_);
-        for (std::size_t y = 0; y < grid_y_; ++y) {
-            const auto row = field.data() + y * mx_;
-            result.insert(result.end(), row, row + grid_x_);
-        }
-        return result;
     }
 
     // C Hᵀ α через свёртку. Шаг строки расширенной сетки равен mx_.
@@ -1239,29 +1126,21 @@ class BoundConstraints {
         return limit;
     }
 
-    void enforce(const ObservationOperator& H, const GramSystem& G, Values& x,
-                 GenerationDiagnostics* report) const {
+    void enforce(const ObservationOperator& H, const GramSystem& G, Values& x) const {
         ActiveSet active;
         std::size_t passes = 0;
         const auto max_passes = max_passes_per_node * (x.size() + 1);
         for (auto goal = largest_violation(x); goal.distance > 0.; goal = largest_violation(x)) {
             double multiplier = 0.;
             while (goal.distance > 0.) {
-                if (report) {
-                    ++report->refinement_steps;
-                }
                 if (++passes > max_passes) {
-                    const auto& p = H.rows.front();
-                    throw std::runtime_error(
-                        "GRFS: Не удалось согласовать границы (X=" + std::to_string(p.x) +
-                        ", Y=" + std::to_string(p.y) + "), шагов " + std::to_string(passes) + ", невязка " +
-                        std::to_string(goal.distance));
+                    throw std::invalid_argument("GRFS: Несовместимые границы и наблюдения");
                 }
                 const Vector d = direction(H, G, x.size(), active, goal);
                 const bool full = active.size() + H.rows.size() == x.size();
                 const double norm2 = full ? 0. : d.squaredNorm();
                 const auto [length, release] = step_limit(active, goal.distance, norm2);
-                // В вырожденной вершине оставшуюся ошибку проверит Projection.
+                // В вырожденной вершине больше нет допустимого шага.
                 if (!std::isfinite(length)) {
                     return;
                 }
@@ -1304,12 +1183,11 @@ public:
 
     bool limited() const noexcept { return std::isfinite(lower_) || std::isfinite(upper_); }
 
-    void apply(const ObservationOperator& H, const GramSystem& G, const Vector& z, Values& x,
-               GenerationDiagnostics* report) const {
+    void apply(const ObservationOperator& H, const GramSystem& G, const Vector& z, Values& x) const {
         if (!limited()) {
             return;
         }
-        enforce(H, G, x, report);
+        enforce(H, G, x);
         for (double& value : x) {
             value = std::clamp(value, lower_, upper_);
         }
@@ -1319,8 +1197,7 @@ public:
     }
 
     // Одна точка. Распределяем ошибку между узлами, которым ещё можно двигаться.
-    void bind_one(const Constraint& p, double target, Values& field, bool refine,
-                  GenerationDiagnostics* report) const {
+    void bind_one(const Constraint& p, double target, Values& field, bool refine) const {
         if (pin_boundary(p, target, field)) {
             return;
         }
@@ -1344,9 +1221,6 @@ public:
             }
             if (!(norm > 0.)) {
                 return;
-            }
-            if (report) {
-                ++report->refinement_steps;
             }
             for (const auto& node : p) {
                 auto& value = field[node.index];
@@ -1399,42 +1273,35 @@ class Projection {
             }
         }
 
-        void verify(const Vector& z, const Values& x) const {
+        void validate_targets(const Values& targets, const Values& x) const {
             for (std::size_t i = 0; i < rows.size(); ++i) {
-                const double target = z[static_cast<Eigen::Index>(i)];
+                const double target = targets[ids[i]];
                 const double error = std::abs(rows[i].evaluate(x) - target);
                 if (!(error <= rows[i].tolerance(x, target))) {
-                    throw std::invalid_argument(
-                        "GRFS: Невозможно согласовать границы в точке X=" + std::to_string(rows[i].x) +
-                        ", Y=" + std::to_string(rows[i].y) + ", невязка " + std::to_string(error));
+                    throw std::invalid_argument("GRFS: Невозможно согласовать границы и наблюдения");
                 }
             }
         }
 
         // G λ = z − H x, затем x ← x + Hᵀ λ. Повторно используем разложение G.
-        void correct(const Vector& z, Values& x, int passes, GenerationDiagnostics* report) const {
+        void correct(const Vector& z, Values& x, int passes) const {
             const ObservationOperator H{rows};
             Vector lambda;
             for (int pass = 0; pass < passes; ++pass) {
-                if (report) {
-                    ++report->refinement_steps;
-                }
                 H.residuals(z, x, lambda);
                 G.solve(lambda);
                 H.add_transpose(x, lambda);
             }
         }
 
-        void project(const Values& targets, Values& x, const BoundConstraints& bounds, bool refine,
-                     GenerationDiagnostics* report = nullptr) const {
+        void project(const Values& targets, Values& x, const BoundConstraints& bounds, bool refine) const {
             Vector z(eigen_size(ids.size()));
             for (std::size_t i = 0; i < ids.size(); ++i) {
                 z[static_cast<Eigen::Index>(i)] = targets[ids[i]];
             }
-            correct(z, x, refine ? 2 : 1, report);
+            correct(z, x, refine ? 2 : 1);
             if (refine) {
-                bounds.apply(ObservationOperator{rows}, G, z, x, report);
-                verify(z, x);
+                bounds.apply(ObservationOperator{rows}, G, z, x);
             }
         }
     };
@@ -1497,49 +1364,25 @@ public:
             if (limits.limited()) {
                 Values trial(block.nodes.size(), targets[block.ids.front()]);
                 block.project(targets, trial, limits, true);
+                block.validate_targets(targets, trial);
             }
         }
     }
 
-    std::size_t largest_group() const noexcept {
-        std::size_t n = singles_.empty() ? 0 : 1;
-        for (const auto& block : blocks_) {
-            n = (std::max)(n, block.ids.size());
-        }
-        return n;
-    }
-
-    // Уточняем только невязки округления в физических единицах. При вычитании
-    // почти равных полей их исходный масштаб может исчезнуть из результата.
-    // Этот порог разрешает поправку, но не заменяет строгую проверку в finalize.
-    void refine_gaussian(const Observations& points, Values& field, const Values& trend, double mean,
-                         double scale, Values& x, GenerationDiagnostics* report) const {
+    // После возврата масштаба уточняем опоры, потерявшие точность при вычитании.
+    void refine_gaussian(const Observations& points, Values& field, Values& x) const {
         const auto needs_correction = [&](std::size_t id) {
             const auto& p = points[id];
-            const double error = std::abs(p.evaluate(field) - p.target);
-            if (error <= p.tolerance(field, p.target)) {
-                return false;
-            }
-            const double base = trend.empty() ? std::abs(mean) : p.interpolation_scale(trend, p.target);
-            const double magnitude = (std::max)({base, scale, p.interpolation_scale(field, p.target)});
-            // При потере более половины значащих цифр уточнение ненадёжно.
-            if (!(error <= std::sqrt(std::numeric_limits<double>::epsilon()) * magnitude)) {
-                throw std::runtime_error("GRFS: Слишком большая невязка кригинга для численного уточнения");
-            }
-            return true;
+            return std::abs(p.evaluate(field) - p.target) > p.tolerance(field, p.target);
         };
         const BoundConstraints unbounded(nullptr);
         for (auto id : singles_) {
             if (needs_correction(id)) {
-                unbounded.bind_one(points[id], points[id].target, field, false, report);
+                unbounded.bind_one(points[id], points[id].target, field, false);
             }
         }
         for (const auto& block : blocks_) {
-            bool refine = false;
-            for (auto id : block.ids) {
-                refine |= needs_correction(id);
-            }
-            if (!refine) {
+            if (std::none_of(block.ids.begin(), block.ids.end(), needs_correction)) {
                 continue;
             }
             block.gather(field, x);
@@ -1552,10 +1395,7 @@ public:
             if (block.nodes.size() == block.ids.size() && z.isZero(0.)) {
                 std::fill(x.begin(), x.end(), 0.);
             } else {
-                block.correct(z, x, 2, report);
-            }
-            if (!as_vector(x).allFinite()) {
-                throw std::overflow_error("GRFS: Переполнение при уточнении контрольных точек");
+                block.correct(z, x, 2);
             }
             for (const auto& row : block.rows) {
                 if (row.count == 1) {
@@ -1567,15 +1407,15 @@ public:
     }
 
     void apply(const Observations& points, const Values& targets, Values& field, Values& x,
-               const ScoreTransform* transform = nullptr, GenerationDiagnostics* report = nullptr) const {
+               const ScoreTransform* transform = nullptr) const {
         const BoundConstraints bounds(transform);
         const bool refine = transform != nullptr;
         for (auto id : singles_) {
-            bounds.bind_one(points[id], targets[id], field, refine, report);
+            bounds.bind_one(points[id], targets[id], field, refine);
         }
         for (const auto& block : blocks_) {
             block.gather(field, x);
-            block.project(targets, x, bounds, refine, report);
+            block.project(targets, x, bounds, refine);
             block.scatter(x, field);
         }
     }
@@ -1794,9 +1634,6 @@ class GlobalKriging {
     Values stencil_;
 
 public:
-    bool direct() const noexcept { return !stencil_.empty(); }
-    std::size_t stencil_nodes() const noexcept { return stencil_.size(); }
-
     void prepare(const Grid& g, const Observations& points, const Model& model, const Spectral& spectral,
                  const KernelTable& C, Kriging type) {
         K_.prepare(
@@ -1836,7 +1673,7 @@ public:
     void correct(const Grid& g, const Spectral& spectral, const ObservationOperator& H, Vector& alpha,
                  Values& x, Workspace& work) const {
         const double offset = K_.solve_residuals(alpha);
-        if (direct()) {
+        if (!stencil_.empty()) {
             H.scatter(alpha, [&](const SupportNode& node, double value) { add_node(g, node, value, x); });
         } else {
             spectral.add_correction(x, H, alpha, work);
@@ -1860,383 +1697,140 @@ private:
     }
 };
 
-inline std::size_t product_bytes(std::size_t n, std::size_t width) {
-    if (width && n > (std::numeric_limits<std::size_t>::max)() / width) {
-        throw std::length_error("GRFS: Переполнение при расчёте памяти массива");
-    }
-    return n * width;
-}
-
-inline std::size_t sum_bytes(std::initializer_list<std::size_t> terms) {
-    std::size_t total = 0;
-    for (auto bytes : terms) {
-        if (bytes > (std::numeric_limits<std::size_t>::max)() - total) {
-            throw std::length_error("GRFS: Переполнение при расчёте суммарной памяти");
-        }
-        total += bytes;
-    }
-    return total;
-}
-
-// M = mx·my узлов расширенного поля, F = (mx/2+1)·my комплексных частот.
-// При подготовке одновременно живут таблица ковариаций, спектр и амплитуды.
-// После нормировки комплексный спектр освобождается до построения кригинга.
-inline MemoryEstimate memory_estimate(const Grid& grid, const PreparationInfo& info, const Diagnostics& diag,
-                                      const Options& opt, bool has_trend, std::size_t stencil_nodes) {
-    const auto mx = info.embedding_nx;
-    const auto my = info.embedding_ny;
-    const auto count = info.control_points;
-    const auto data = product_bytes(grid.nx * grid.ny, sizeof(double));
-    const auto table = product_bytes(product_bytes(mx, my), sizeof(double));
-    const auto frequencies = product_bytes(mx / 2 + 1, my);
-    const auto spectrum = product_bytes(frequencies, sizeof(std::complex<double>));
-    const auto amplitudes = product_bytes(frequencies, sizeof(double));
-    const auto samples = product_bytes(count, sizeof(double));
-    const auto physical = opt.distribution == Distribution::gaussian ? 0 : samples;
-    const auto base = sum_bytes({has_trend ? data : 0, product_bytes(count, sizeof(Constraint)), physical,
-                                 mx ? samples : 0, amplitudes});
-
-    const bool global = diag.correction == Correction::direct || diag.correction == Correction::fft;
-    const bool cached = diag.correction == Correction::cached;
-    const bool local = diag.correction == Correction::local;
-    const auto k = diag.neighbors;
-    const auto matrix = product_bytes(product_bytes(k, k), sizeof(double));
-    const auto vector = product_bytes(k, sizeof(double));
-    const auto system = sum_bytes({matrix, vector, opt.kriging == Kriging::ordinary ? vector : 0});
-    // Два нижних треугольника, индексы и список кандидатов локального поиска.
-    const auto neighborhood =
-        sum_bytes({system, matrix, vector, vector,
-                   product_bytes(k, 3 * sizeof(std::size_t) + sizeof(neighbor_search::Candidate))});
-    const auto stencil = product_bytes(stencil_nodes, sizeof(double));
-    const auto prepared =
-        sum_bytes({base, diag.cache_bytes, global ? system : 0, local ? table : 0, stencil});
-    const auto fft_peak = sum_bytes({base, table, spectrum});
-    const auto kriging_peak = sum_bytes({prepared, local ? 0 : table, cached ? neighborhood : 0});
-    const auto rows = diag.correction == Correction::fft ? table
-                      : mx == grid.nx                    ? 0
-                                      : product_bytes(product_bytes(mx, grid.ny), sizeof(double));
-    const auto generation = sum_bytes({data, rows, spectrum, mx ? samples : 0, local ? neighborhood : 0});
-    return {mx, my, diag.cache_bytes, prepared, (std::max)(fft_peak, kriging_peak), generation};
-}
-
-// Один подготовленный план можно использовать для всех реализаций с теми же данными.
-template <class Search> class FieldPlan {
-    std::optional<Spectral> spectral_;
-    Diagnostics diagnostics_;
+// 10. Неизменяемые данные одной модели для всех реализаций.
+template <class Search> class PreparedData {
+    Values owned_trend_;
+    const Values& trend_;
+    std::size_t trend_size_;
+    Grid grid_;
+    Observations points_;
+    Values detrended_; // Значения в исходных единицах до преобразования.
+    Values scores_;    // Цели кригинга в гауссовой шкале.
+    std::optional<ScoreTransform> transform_;
     std::optional<double> constant_;
+    std::optional<Spectral> spectral_;
     GlobalKriging global_;
     std::optional<LocalKriging<Search>> local_;
     Projection projection_;
     double scale_;
-
-public:
-    FieldPlan(const Grid& grid, const Covariance& covariance, const Observations& points,
-              const Values& detrended, const std::optional<ScoreTransform>& transform, const Options& options,
-              bool has_trend) {
-        const Model model(grid, covariance);
-        scale_ = std::sqrt(model.sill);
-        if (options.search_structure) {
-            require(*options.search_structure < covariance.structures.size(),
-                    "GRFS: Неверный номер структуры анизотропии поиска");
-        }
-        if (transform) {
-            constant_ = transform->constant();
-        }
-        const bool local = !constant_ && use_local(options, points.size());
-        diagnostics_.local_approximation = local;
-        diagnostics_.approximate_search = local && options.approximate_search;
-        diagnostics_.periodic = !constant_ && options.simulation_extent_factor == 0.;
-        diagnostics_.ignored_local_options =
-            !local && (options.search_mode == SearchMode::local || options.search_structure ||
-                       options.cache_local_weights || options.approximate_search);
-        const bool normal = options.distribution == Distribution::normal;
-        diagnostics_.ignored_distribution_options =
-            (!normal && options.estimate_normal) ||
-            ((!normal || options.estimate_normal) && options.standard_deviation != 1.);
-        diagnostics_.ignored_mean =
-            options.mean &&
-            (normal ? options.estimate_normal
-                    : (transform || has_trend || (options.kriging == Kriging::ordinary && !points.empty())));
-        if (constant_) {
-            diagnostics_.memory =
-                memory_estimate(grid, info(points.size()), diagnostics_, options, has_trend, 0);
-            return;
-        }
-
-        diagnostics_.cache_bytes = cache_size_bytes(grid, points.size(), options);
-        if (diagnostics_.cache_bytes > options.max_cache_bytes) {
-            throw std::length_error("GRFS: Кэш кригинга превышает лимит max_cache_bytes, требуется байт: " +
-                                    std::to_string(diagnostics_.cache_bytes));
-        }
-        projection_.prepare(grid, points, detrended, transform);
-        diagnostics_.largest_group = projection_.largest_group();
-
-        KernelTable C;
-        spectral_.emplace(grid, model, options, C);
-        diagnostics_.clipped_fraction = spectral_->clipped_fraction();
-        diagnostics_.fft_fallback = spectral_->fallback();
-        diagnostics_.periodic_aliasing_possible = spectral_->periodic_aliasing_possible(model);
-        if (local) {
-            local_.emplace(grid, std::move(C), points, covariance, options);
-            diagnostics_.correction = options.cache_local_weights ? Correction::cached : Correction::local;
-            diagnostics_.neighbors = options.max_neighbors;
-        } else if (!points.empty()) {
-            global_.prepare(grid, points, model, *spectral_, C, options.kriging);
-            diagnostics_.correction = global_.direct() ? Correction::direct : Correction::fft;
-            diagnostics_.neighbors = points.size();
-        }
-        diagnostics_.memory = memory_estimate(grid, info(points.size()), diagnostics_, options, has_trend,
-                                              global_.stencil_nodes());
-    }
-
-    double scale() const noexcept { return scale_; }
-    const Diagnostics& diagnostics() const noexcept { return diagnostics_; }
-    PreparationInfo info(std::size_t count) const noexcept {
-        return {spectral_ ? spectral_->nx() : 0, spectral_ ? spectral_->ny() : 0, count, global_.direct()};
-    }
-
-    bool constant() const noexcept { return constant_.has_value(); }
-
-    // x — поле узлов, z — наблюдения в той же гауссовой шкале.
-    Values generate(const Grid& grid, const Observations& points, const Values& z, std::uint64_t seed,
-                    Workspace& work) const {
-        if (constant_) {
-            return Values(grid.nx * grid.ny, *constant_);
-        }
-        auto x = spectral_->sample(seed, work);
-        if (points.empty()) {
-            return x;
-        }
-
-        const ObservationOperator H{points};
-        auto& residuals = work.residuals;
-        H.residuals(z, x, residuals);
-        if (!residuals.allFinite()) {
-            throw std::overflow_error("GRFS: Переполнение при расчёте невязки z − Hx");
-        }
-        if (local_) {
-            local_->correct(grid, points, residuals, x, work.local);
-        } else {
-            global_.correct(grid, *spectral_, H, residuals, x, work);
-        }
-        return x;
-    }
-
-    // Локальные окрестности соседних узлов различаются. Межузловые
-    // ограничения восстанавливаем для всей группы в одной гауссовой шкале.
-    void project_local(const Observations& points, const Values& z, Values& x, Workspace& work,
-                       GenerationDiagnostics* report) const {
-        if (local_) {
-            projection_.apply(points, z, x, work.projection_nodes, nullptr, report);
-        }
-    }
-
-    void restore_observations(const Observations& points, const Values& detrended, Values& field,
-                              const ScoreTransform& transform, Workspace& work,
-                              GenerationDiagnostics* report) const {
-        for (std::size_t i = 0; i < points.size(); ++i) {
-            if (points[i].count == 1) {
-                field[points[i].nodes[0].index] = detrended[i];
-            }
-        }
-        projection_.apply(points, detrended, field, work.projection_nodes, &transform, report);
-    }
-
-    // Восстанавливаем абсолютные значения узлов после операций с большим масштабом.
-    // Затем проверяем все уравнения, включая межузловые точки с общими опорами.
-    void finalize(const Observations& points, Values& field, const Values& trend, double mean, bool gaussian,
-                  Workspace& work, GenerationDiagnostics* report) const {
-        const bool uniform = constant() && trend.empty();
-        const bool finite = uniform ? std::isfinite(field.front()) : as_vector(field).allFinite();
-        if (!finite) {
-            throw std::overflow_error("GRFS: Переполнение при расчёте отметки поверхности");
-        }
-        for (const auto& p : points) {
-            if (p.count == 1) {
-                field[p.nodes[0].index] = p.target;
-            }
-        }
-        if (gaussian) {
-            projection_.refine_gaussian(points, field, trend, mean, scale_, work.projection_nodes, report);
-        }
-        for (const auto& p : points) {
-            // При полном взаимном погашении слагаемых остаток уточнения имеет
-            // второй порядок по epsilon относительно исходного масштаба поля.
-            const double resolution = gaussian ? std::numeric_limits<double>::epsilon() * scale_ : 0.;
-            const double tolerance = p.tolerance(field, p.target, resolution);
-            const double error = std::abs(p.evaluate(field) - p.target);
-            if (!(std::isfinite(error) && error <= tolerance)) {
-                std::ostringstream message;
-                message.precision(std::numeric_limits<double>::max_digits10);
-                message << "GRFS: Ошибка привязки при X=" << p.x << ", Y=" << p.y << ", невязка " << error
-                        << ", допуск " << tolerance;
-                throw std::runtime_error(message.str());
-            }
-            if (report) {
-                report->max_binding_error = (std::max)(report->max_binding_error, error);
-            }
-        }
-    }
-};
-
-inline double observation_mean(const Observations& points) {
-    const auto mean =
-        gaussian_surface::marginal::compensated_mean(points, [](const Constraint& p) { return p.target; });
-    return static_cast<double>(mean);
-}
-
-template <class Search> class PreparedData {
-    Grid grid_;
-    Values trend_;
-    Observations points_;
-    Values detrended_values_; // Остатки до перевода в нормальную шкалу, только при преобразовании.
-    Values score_targets_;    // Наблюдения z в гауссовой шкале кригинга.
-    std::optional<ScoreTransform> transform_;
-    FieldPlan<Search> plan_;
     double mean_;
 
     void prepare_targets(const Options& opt) {
         if (!transform_ && trend_.empty() && !points_.empty() &&
             (!opt.mean || opt.kriging == Kriging::ordinary)) {
-            mean_ = observation_mean(points_);
+            mean_ = static_cast<double>(gaussian_surface::marginal::compensated_mean(
+                points_, [](const Constraint& p) { return p.target; }));
         }
-        score_targets_.reserve(points_.size());
+        scores_.reserve(points_.size());
         for (std::size_t i = 0; i < points_.size(); ++i) {
-            const double z = transform_ ? transform_->forward(detrended_values_[i])
-                                        : points_[i].residual(trend_, mean_) / plan_.scale();
+            const double z =
+                transform_ ? transform_->forward(detrended_[i]) : points_[i].residual(trend_, mean_) / scale_;
             if (!std::isfinite(z)) {
-                throw std::overflow_error("GRFS: Переполнение при стандартизации отметки поверхности");
+                throw std::overflow_error("GRFS: Переполнение при стандартизации наблюдения");
             }
-            score_targets_.push_back(z);
+            scores_.push_back(z);
         }
     }
 
-    // Запоминаем до четырёх опор на наблюдение без копии поля.
-    void save_support(const Values& x, Workspace& work) const {
-        work.support_before.clear();
-        const double scale = transform_ ? 1. : plan_.scale();
-        const double offset = transform_ ? 0. : mean_;
+    void condition(Values& field, Workspace& work) const {
+        const ObservationOperator H{points_};
+        H.residuals(scores_, field, work.residuals);
+        if (local_) {
+            local_->correct(grid_, points_, work.residuals, field, work.local);
+            // У соседних узлов разные окрестности. Восстанавливаем общие ограничения.
+            projection_.apply(points_, scores_, field, work.projection_nodes);
+        } else {
+            global_.correct(grid_, *spectral_, H, work.residuals, field, work);
+        }
+    }
+
+    void restore(Values& field, Workspace& work) const {
+        if (transform_) {
+            if (!constant_) {
+                for (double& value : field) {
+                    value = transform_->inverse(value);
+                }
+                for (std::size_t i = 0; i < points_.size(); ++i) {
+                    if (points_[i].count == 1) {
+                        field[points_[i].nodes[0].index] = detrended_[i];
+                    }
+                }
+                projection_.apply(points_, detrended_, field, work.projection_nodes, &*transform_);
+            }
+            if (!trend_.empty()) {
+                as_vector(field) += as_vector(trend_);
+            }
+        } else if (!trend_.empty()) {
+            as_vector(field) = scale_ * as_vector(field) + as_vector(trend_);
+        } else if (mean_ != 0. || scale_ != 1.) {
+            as_vector(field).array() = scale_ * as_vector(field).array() + mean_;
+        }
         for (const auto& p : points_) {
-            for (const auto& node : p) {
-                const auto i = node.index;
-                const double base = trend_.empty() ? offset : trend_[i];
-                work.support_before.push_back(scale * x[i] + base);
+            if (p.count == 1) {
+                field[p.nodes[0].index] = p.target;
             }
         }
-    }
-
-    void restore_values(Values& field) const {
         if (!transform_) {
-            if (trend_.empty() && mean_ == 0. && plan_.scale() == 1.) {
-                return;
-            }
-            auto values = as_vector(field);
-            if (trend_.empty()) {
-                values.array() = plan_.scale() * values.array() + mean_;
-            } else {
-                values = plan_.scale() * values + as_vector(trend_);
-            }
-            return;
-        }
-        for (double& value : field) {
-            if (!std::isfinite(value)) {
-                throw std::overflow_error("GRFS: Переполнение при расчёте нормализованного значения");
-            }
-            value = transform_->inverse(value);
-            if (!std::isfinite(value)) {
-                throw std::overflow_error("GRFS: Переполнение при обратном преобразовании поля");
-            }
+            projection_.refine_gaussian(points_, field, work.projection_nodes);
         }
     }
 
 public:
-    PreparedData(Grid grid, const Covariance& covariance, const std::vector<Point>& points, Values trend,
-                 const Options& options)
-        : grid_(validate_grid(grid, options, trend)), trend_(std::move(trend)),
-          points_(prepare_points(grid_, points, options.max_control_points)),
-          detrended_values_(options.distribution == Distribution::gaussian ? Values{}
-                                                                           : quantities(points_, trend_)),
-          transform_(options.distribution == Distribution::gaussian
-                         ? std::nullopt
-                         : std::make_optional<ScoreTransform>(options, detrended_values_,
-                                                              residual_errors(points_, trend_))),
-          plan_(grid_, covariance, points_, detrended_values_, transform_, options, !trend_.empty()),
-          mean_(options.mean.value_or(0.)) {
-        if (!plan_.constant()) {
-            prepare_targets(options);
+    PreparedData(const PreparedData&) = delete;
+    PreparedData(Grid grid, const Covariance& covariance, const std::vector<Point>& points,
+                 const Options& opt, const Values* borrowed, Values&& owned = {})
+        : owned_trend_(std::move(owned)), trend_(borrowed ? *borrowed : owned_trend_),
+          trend_size_(trend_.size()), grid_(validate_grid(grid, opt, trend_)),
+          points_(prepare_points(grid_, points, opt.max_control_points)), mean_(opt.mean.value_or(0.)) {
+        const Model model(grid_, covariance);
+        scale_ = std::sqrt(model.sill);
+        require(!opt.search_structure || *opt.search_structure < covariance.structures.size(),
+                "GRFS: Неверный номер структуры анизотропии поиска");
+        if (opt.distribution != Distribution::gaussian) {
+            detrended_ = quantities(points_, trend_);
+            transform_.emplace(opt, detrended_, residual_errors(points_, trend_));
+            constant_ = transform_->constant();
+            if (constant_) {
+                return;
+            }
+        }
+        const bool local = opt.search_mode == SearchMode::local && opt.max_neighbors < points_.size();
+        if (local && opt.cache_local_weights) {
+            const auto id_bytes =
+                can_use_short_ids(points_.size()) ? sizeof(std::uint16_t) : sizeof(std::size_t);
+            const auto limit = opt.max_cache_bytes / (sizeof(double) + id_bytes);
+            if (grid_.nx * grid_.ny > limit / opt.max_neighbors) {
+                throw std::length_error("GRFS: Кэш кригинга превышает лимит max_cache_bytes");
+            }
+        }
+        prepare_targets(opt);
+        projection_.prepare(grid_, points_, detrended_, transform_);
+        KernelTable C;
+        spectral_.emplace(grid_, model, opt, C);
+        if (local) {
+            local_.emplace(grid_, std::move(C), points_, covariance, opt);
+        } else if (!points_.empty()) {
+            global_.prepare(grid_, points_, model, *spectral_, C, opt.kriging);
         }
     }
 
-    PreparationInfo info() const noexcept { return plan_.info(points_.size()); }
-    Diagnostics diagnostics() const noexcept { return plan_.diagnostics(); }
-
-    Values generate(std::uint64_t seed, Workspace& work, GenerationDiagnostics* report) const {
-        auto x = plan_.generate(grid_, points_, score_targets_, seed, work);
-        // Измеряем поправку после кригинга. Для нелинейного распределения
-        // физические величины доступны только после обратного преобразования.
-        if (report && !transform_) {
-            save_support(x, work);
-        }
-        plan_.project_local(points_, score_targets_, x, work, transform_ ? nullptr : report);
-        if (!plan_.constant()) {
-            restore_values(x);
-        }
-        if (transform_) {
-            if (report) {
-                save_support(x, work);
-            }
-            if (!plan_.constant()) {
-                plan_.restore_observations(points_, detrended_values_, x, *transform_, work, report);
-            }
-            if (!trend_.empty()) {
-                as_vector(x) += as_vector(trend_);
+    void generate(std::uint64_t seed, Values& field, Workspace& work) const {
+        require(&field != &trend_ && !work.owns(field) && !work.owns(trend_),
+                "GRFS: Для результата, тренда и рабочих буферов нужны разные векторы");
+        require(trend_.size() == trend_size_, "GRFS: Размер тренда изменился после подготовки");
+        if (constant_) {
+            field.assign(grid_.nx * grid_.ny, *constant_);
+        } else {
+            spectral_->sample(seed, field, work);
+            if (!points_.empty()) {
+                condition(field, work);
             }
         }
-        plan_.finalize(points_, x, trend_, mean_, !transform_, work, report);
-        if (report) {
-            std::size_t pos = 0;
-            for (const auto& p : points_) {
-                for (const auto& node : p) {
-                    const double change = std::abs(x[node.index] - work.support_before[pos++]);
-                    report->max_binding_correction = (std::max)(report->max_binding_correction, change);
-                }
-            }
-        }
-        return x;
+        restore(field, work);
     }
 };
 
 } // namespace detail
-
-// 10. Предварительная оценка без выделения сетки и преобразования FFT.
-// Укажите число уникальных точек (после слияния дубликатов) и наличие тренда.
-// Предполагаем неконстантное поле, начальный размер FFT и свёртку для global.
-// При отрицательном спектре сетка может вырасти, а прямое суммирование меняет
-// состав буферов. После подготовки используйте diagnostics().memory.
-inline MemoryEstimate estimate_memory(const Grid& grid, const Covariance& covariance,
-                                      std::size_t unique_points, const Options& options = {},
-                                      bool has_trend = false) {
-    detail::validate_grid(grid, options, {});
-    if (unique_points > options.max_control_points) {
-        throw std::length_error("GRFS: Число точек превышает max_control_points");
-    }
-    const detail::Model model(grid, covariance);
-    const auto nx = detail::FftGrid::initial_length(grid.nx, model.compact, model.radius_x, options);
-    const auto ny = detail::FftGrid::initial_length(grid.ny, model.compact, model.radius_y, options);
-    if (nx > options.max_embedding_nodes / ny) {
-        throw std::length_error("GRFS: Начальная сетка FFT превышает max_embedding_nodes");
-    }
-    Diagnostics diag;
-    diag.cache_bytes = cache_size_bytes(grid, unique_points, options);
-    if (detail::use_local(options, unique_points)) {
-        diag.correction = options.cache_local_weights ? Correction::cached : Correction::local;
-        diag.neighbors = options.max_neighbors;
-    } else if (unique_points) {
-        diag.correction = Correction::fft;
-        diag.neighbors = unique_points;
-    }
-    return detail::memory_estimate(grid, {nx, ny, unique_points, false}, diag, options, has_trend, 0);
-}
 
 // 11. Статистика наблюдений и генерация поверхностей.
 // Оценка распределения по уникальным наблюдениям или остаткам от тренда.
@@ -2248,83 +1842,37 @@ inline Statistics estimate_statistics(const Grid& grid, const std::vector<Point>
     return gaussian_surface::marginal::statistics(detail::quantities(data, trend));
 }
 
-inline namespace compact {
-
-// Публичные имена доступны также как surface_grfs::compact::... для
-// существующих клиентов. Новая логика находится только в detail.
-using surface_grfs::estimate_memory;
-using surface_grfs::GenerationDiagnostics;
-using surface_grfs::MemoryEstimate;
-
-using surface_grfs::cache_size_bytes;
-using surface_grfs::Correction;
-using surface_grfs::Covariance;
-using surface_grfs::DefaultSearch;
-using surface_grfs::Diagnostics;
-using surface_grfs::Distribution;
-using surface_grfs::estimate_statistics;
-using surface_grfs::Grid;
-using surface_grfs::Kernel;
-using surface_grfs::Kriging;
-using surface_grfs::Options;
-using surface_grfs::Point;
-using surface_grfs::PreparationInfo;
-using surface_grfs::SearchMode;
-using surface_grfs::snap_to_edge;
-using surface_grfs::Statistics;
-using surface_grfs::Structure;
-using surface_grfs::Workspace;
-
-// Неизменяемый план делят все копии симулятора, копирование и перемещение O(1).
-// Данные trend передаются по значению. std::move позволяет отдать их без копии.
-// Конструктор проверяет геометрию, ковариацию и ограничения (invalid_argument,
-// length_error), готовит спектр и решатели (runtime_error при численном отказе).
-// Для P глобальных наблюдений затраты на разложение O(P³), память O(P²).
+// Копии симулятора используют один план. Для параллельных вызовов
+// нужны отдельные выходные векторы и рабочие буферы.
 template <class Search = DefaultSearch> class BasicSimulator {
     using Prepared = detail::PreparedData<Search>;
     std::shared_ptr<const Prepared> prepared_;
 
-    const Prepared& data() const {
+public:
+    // Временный или перемещённый тренд принадлежит плану.
+    BasicSimulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points = {},
+                   std::vector<double>&& trend = {}, const Options& options = {})
+        : prepared_(std::make_shared<const Prepared>(grid, covariance, points, options, nullptr,
+                                                     std::move(trend))) {}
+
+    // Переданный по ссылке тренд должен оставаться неизменным и жить дольше всех копий плана.
+    BasicSimulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points,
+                   const std::vector<double>& trend, const Options& options = {})
+        : prepared_(std::make_shared<const Prepared>(grid, covariance, points, options, &trend)) {}
+
+    BasicSimulator(Grid, const Covariance&, const std::vector<Point>&, const std::vector<double>&&,
+                   const Options& = {}) = delete;
+
+    void generate(std::uint64_t seed, std::vector<double>& field, Workspace& work) const {
         if (!prepared_) {
             throw std::logic_error("GRFS: Генерация после перемещения симулятора");
         }
-        return *prepared_;
+        prepared_->generate(seed, field, work);
     }
 
-public:
-    BasicSimulator(Grid grid, const Covariance& covariance, const std::vector<Point>& points = {},
-                   std::vector<double> trend = {}, Options options = {})
-        : prepared_(std::make_shared<const Prepared>(grid, covariance, points, std::move(trend), options)) {}
-
-    // После перемещения методы доступа возвращают пустую статистику.
-    PreparationInfo info() const noexcept { return prepared_ ? prepared_->info() : PreparationInfo{}; }
-
-    Diagnostics diagnostics() const noexcept { return prepared_ ? prepared_->diagnostics() : Diagnostics{}; }
-
-    // Независимое поле в исходных единицах. Одинаковый seed воспроизводится
-    // в одной сборке и окружении. Основная стоимость FFT — O(M log M).
-    // Для одновременных вызовов нужны разные Workspace и GenerationDiagnostics.
-    // Ошибка привязки вызывает runtime_error, переполнение — overflow_error.
-    [[nodiscard]] std::vector<double> generate(std::uint64_t seed) const {
+    void generate(std::uint64_t seed, std::vector<double>& field) const {
         Workspace work;
-        return generate(seed, work);
-    }
-
-    [[nodiscard]] std::vector<double> generate(std::uint64_t seed, Workspace& work) const {
-        return data().generate(seed, work, nullptr);
-    }
-
-    std::vector<double> generate(std::uint64_t seed, GenerationDiagnostics& report) const {
-        Workspace work;
-        return generate(seed, work, report);
-    }
-
-    // Публикуем показатели только после успешной проверки всех наблюдений.
-    std::vector<double> generate(std::uint64_t seed, Workspace& work, GenerationDiagnostics& report) const {
-        GenerationDiagnostics current;
-        auto field = data().generate(seed, work, &current);
-        report = current;
-        return field;
+        generate(seed, field, work);
     }
 };
 

@@ -199,41 +199,6 @@ struct SurfacePoint {
     double weight = 1; // Вес при усреднении в ячейке.
 };
 
-enum class SearchMethod { none, offsets, kd_tree, external };
-
-// Оценка основных одновременно живых массивов по этапам, в байтах.
-// Без входных данных, накладных расходов контейнеров, аллокатора и внешнего поиска.
-struct MemoryEstimate {
-    std::size_t preparation_bytes = 0;
-    std::size_t generation_bytes = 0;
-    std::size_t cache_bytes = 0;
-
-    std::size_t peak_bytes() const noexcept { return (std::max)(preparation_bytes, generation_bytes); }
-};
-
-struct PreparationInfo {
-    std::size_t active_cells = 0;
-    std::size_t control_cells = 0; // После объединения повторов.
-    SearchMethod search = SearchMethod::none;
-    MemoryEstimate memory;
-};
-
-struct GenerationInfo {
-    std::size_t simulated_cells = 0;
-    std::size_t unconditional_cells = 0; // Без соседей и без влияния второй карты.
-    std::size_t minimum_neighbors = 0;
-    std::size_t maximum_neighbors = 0;
-    double mean_neighbors = 0.;
-    double minimum_conditional_variance = 0.; // В шкале моделирования до обратного преобразования.
-    std::size_t variance_corrections = 0;     // Число округлений малой отрицательной дисперсии к нулю.
-    double maximum_control_error = 0.;        // После восстановления исходных единиц.
-};
-
-struct Diagnostics {
-    PreparationInfo preparation;
-    GenerationInfo generation;
-};
-
 namespace detail {
 
 // 3. Поворот координат и расчёт ковариации.
@@ -321,10 +286,6 @@ public:
         double result = 0.;
         for (const auto& term : terms_) {
             const double r2 = squared_length(term.frame.normalize(lag));
-            if (std::isnan(r2)) {
-                throw std::overflow_error(
-                    "SGS: Переполнение при преобразовании координат для расчёта ковариации");
-            }
             result += term.fraction * gaussian_surface::detail::structured_correlation(term.kernel, r2);
         }
         return result;
@@ -354,28 +315,30 @@ public:
         using detail::require;
         require(weights.empty() || values.size() == weights.size(),
                 "SGS: Число весов должно совпадать с числом значений");
-        std::vector<std::pair<double, double>> rows;
-        rows.reserve(values.size());
-        double largest = 0.;
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            const double weight = weights.empty() ? 1. : weights[i];
-            require(std::isfinite(values[i]) && std::isfinite(weight) && weight >= 0.,
-                    "SGS: Значение выборки не является конечным числом или неверно задан его вес");
-            if (weight > 0.) {
-                rows.emplace_back(values[i], weight);
-            }
-            largest = (std::max)(largest, weight);
-        }
-        std::sort(rows.begin(), rows.end());
-
         NormalScores table;
         std::vector<long double> mass;
-        for (const auto& [value, weight] : rows) {
-            if (mass.empty() || !detail::precision::almost_equal(value, table.values_.back())) {
-                table.values_.push_back(value);
-                mass.push_back(0.);
+        {
+            std::vector<std::pair<double, double>> rows;
+            rows.reserve(values.size());
+            double largest = 0.;
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                const double weight = weights.empty() ? 1. : weights[i];
+                require(std::isfinite(values[i]) && std::isfinite(weight) && weight >= 0.,
+                        "SGS: Значение выборки не является конечным числом или неверно задан его вес");
+                if (weight > 0.) {
+                    rows.emplace_back(values[i], weight);
+                }
+                largest = (std::max)(largest, weight);
             }
-            mass.back() += static_cast<long double>(weight) / largest;
+            std::sort(rows.begin(), rows.end());
+
+            for (const auto& [value, weight] : rows) {
+                if (mass.empty() || !detail::precision::almost_equal(value, table.values_.back())) {
+                    table.values_.push_back(value);
+                    mass.push_back(0.);
+                }
+                mass.back() += static_cast<long double>(weight) / largest;
+            }
         }
         require(mass.size() >= 2,
                 "SGS: Для преобразования нужны хотя бы два разных значения с положительными весами");
@@ -593,7 +556,7 @@ struct SearchPlan {
         cache_radius = (2. * radius).cwiseMin(last).cwiseMin(Vector{32., 32., 8.}).cast<std::int64_t>();
 
         // Порог для прямоугольника до отсечения эллипсоидом. Ограничиваем и абсолютную
-        // стоимость сортировки, и её долю на активную ячейку (см. tests/sgs_bench.cpp).
+        // стоимость сортировки, и её долю на активную ячейку.
         constexpr std::size_t max_offset_box_size = 65536;
         constexpr double max_offset_slack = 1.e-4;
         if (domains.count > Domains::limit || slack > max_offset_slack ||
@@ -647,14 +610,6 @@ public:
         }
         for (auto& domain : trees_) {
             domain.second.build();
-        }
-    }
-
-    SearchMethod method() const noexcept {
-        if constexpr (!std::is_same_v<Search, DefaultSearch>) {
-            return SearchMethod::external;
-        } else {
-            return use_offsets_ ? SearchMethod::offsets : SearchMethod::kd_tree;
         }
     }
 
@@ -805,6 +760,7 @@ struct GaussianMoments {
     double variance;
 
     double sample(double epsilon) const {
+        // Образец становится входом для следующей ячейки. NaN означает свободную ячейку.
         const double value = mean + std::sqrt(variance) * epsilon;
         if (!std::isfinite(value)) {
             throw std::overflow_error("SGS: Переполнение при расчёте моделируемого значения");
@@ -822,17 +778,14 @@ class LocalKriging {
     GaussianMoments prior_;
     bool ordinary_;
     CorrelationCache correlation_;
-    GenerationInfo* info_;
     Eigen::MatrixXd matrix_;
     Eigen::MatrixXd rhs_;
 
 public:
-    LocalKriging(const SearchPlan& plan, const Model& model, GaussianMoments prior, Kriging kind,
-                 GenerationInfo* info)
-        : prior_(prior), ordinary_(kind == Kriging::ordinary), correlation_(plan, model), info_(info) {}
+    LocalKriging(const SearchPlan& plan, const Model& model, GaussianMoments prior, Kriging kind)
+        : prior_(prior), ordinary_(kind == Kriging::ordinary), correlation_(plan, model) {}
 
-    GaussianMoments condition(std::size_t cell, const std::vector<Neighbor>& neighbors,
-                              const std::vector<double>& known) {
+    GaussianMoments condition(const std::vector<Neighbor>& neighbors, const std::vector<double>& known) {
         if (neighbors.empty()) {
             return prior_;
         }
@@ -843,7 +796,7 @@ public:
         auto R = matrix_.topLeftCorner(n, n);
         auto rhs = rhs_.topLeftCorner(n, ordinary_ ? 3 : 2);
         assemble(R, rhs, neighbors, known, center);
-        whiten(R, rhs, cell);
+        whiten(R, rhs);
         return moments(rhs, center);
     }
 
@@ -865,25 +818,20 @@ private:
             }
             r[column] = correlation_(neighbors[j].delta);
             d[column] = known[neighbors[j].cell] - center;
-            if (!std::isfinite(d[column])) {
-                throw std::overflow_error("SGS: переполнение остатка в ячейке " +
-                                          std::to_string(neighbors[j].cell));
-            }
         }
         if (ordinary_) {
             rhs.col(constant_column).setOnes();
         }
     }
 
-    static void check_pivot(bool valid, std::size_t cell) {
+    static void check_pivot(bool valid) {
         if (!valid) {
-            throw std::runtime_error("SGS: вырожденная или плохо обусловленная матрица корреляций, ячейка " +
-                                     std::to_string(cell));
+            throw std::runtime_error("SGS: Вырожденная матрица корреляций");
         }
     }
 
     // R = L Lᵀ. Решаем L u = r, L v = d и только для обычного кригинга L w = 1.
-    static void whiten(Block R, Block rhs, std::size_t cell) {
+    static void whiten(Block R, Block rhs) {
         // R имеет единичную диагональ. Поворотный элемент порядка n·epsilon
         // неотличим от ошибки вычитания скалярного произведения при факторизации.
         const double pivot_floor = static_cast<double>(R.rows()) * std::numeric_limits<double>::epsilon();
@@ -891,7 +839,7 @@ private:
             // Собственные векторы (1, ±1) известны точно. При ρ ≈ 1 разность
             // равных правых частей остаётся нулём до деления на малый корень.
             const double rho = R(1, 0);
-            check_pivot((1. - rho) * (1. + rho) > pivot_floor, cell);
+            check_pivot((1. - rho) * (1. + rho) > pivot_floor);
             const double sum_scale = std::sqrt(.5 / (1. + rho));
             const double diff_scale = std::sqrt(.5 / (1. - rho));
             for (Eigen::Index j = 0; j < rhs.cols(); ++j) {
@@ -905,7 +853,7 @@ private:
             return;
         }
         Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> chol(R);
-        check_pivot(chol.info() == Eigen::Success && R.diagonal().minCoeff() > std::sqrt(pivot_floor), cell);
+        check_pivot(chol.info() == Eigen::Success && R.diagonal().minCoeff() > std::sqrt(pivot_floor));
         for (Eigen::Index j = 0; j < rhs.cols(); ++j) {
             auto column = rhs.col(j);
             chol.matrixL().solveInPlace(column);
@@ -921,9 +869,6 @@ private:
             correct_for_unknown_mean(rhs, result);
         }
         result.variance = scale_variance(result.variance, explained, rhs.rows());
-        if (!std::isfinite(result.mean) || !std::isfinite(result.variance)) {
-            throw std::overflow_error("SGS: Переполнение при расчёте условного среднего или дисперсии");
-        }
         return result;
     }
 
@@ -952,9 +897,6 @@ private:
         if (!std::isfinite(relative) || relative < -tolerance) {
             throw std::runtime_error(
                 "SGS: Недопустимая условная дисперсия. Проверьте обусловленность матрицы ковариации");
-        }
-        if (relative < 0. && info_) {
-            ++info_->variance_corrections;
         }
         return (std::max)(0., relative) * prior_.variance;
     }
@@ -989,42 +931,48 @@ class Colocated {
 
 public:
     Colocated(const Options& options, GaussianMoments prior, const std::vector<double>& secondary,
-              const std::vector<double>& known, const std::vector<int>& regions)
+              const std::vector<double>& known, const std::vector<int>& regions, std::size_t active_count,
+              std::size_t controls)
         : rho_(options.correlation_coefficient), mean_(prior.mean), scale_(std::sqrt(prior.variance)) {
-        std::vector<double> active;
-        std::vector<double> primary_pairs;
-        std::vector<double> secondary_pairs;
-        for (std::size_t i = 0; i < secondary.size(); ++i) {
-            if (region_of(regions, i) < 0) {
-                continue;
+        {
+            std::vector<double> active;
+            active.reserve(active_count);
+            for (std::size_t i = 0; i < secondary.size(); ++i) {
+                if (region_of(regions, i) < 0) {
+                    continue;
+                }
+                require(std::isfinite(secondary[i]),
+                        "SGS: Значение дополнительной переменной должно быть конечным числом");
+                active.push_back(secondary[i]);
             }
-            require(std::isfinite(secondary[i]),
-                    "SGS: Значение дополнительной переменной должно быть конечным числом");
-            active.push_back(secondary[i]);
-            if (options.estimate_correlation && std::isfinite(known[i])) {
-                primary_pairs.push_back(known[i]);
-                secondary_pairs.push_back(secondary[i]);
+            // Среднее двух соседних double может лежать строго между ними.
+            // Храним среднее отклонение от опоры, не прибавляя её обратно.
+            require(!active.empty(), "SGS: В дополнительной сетке нет активных значений");
+            const auto bounds = std::minmax_element(active.begin(), active.end());
+            std::frexp((std::max)(std::abs(*bounds.first), std::abs(*bounds.second)), &exponent_);
+            reference_ = std::ldexp(std::clamp(0., *bounds.first, *bounds.second), -exponent_);
+            for (double& value : active) {
+                value = offset(value);
             }
+            secondary_ = gaussian_surface::marginal::statistics(active);
+            require(secondary_.standard_deviation > 0, "SGS: Все значения дополнительной сетки одинаковы");
         }
-        // Среднее двух соседних double может лежать строго между ними.
-        // Храним среднее отклонение от опоры, не прибавляя её обратно.
-        require(!active.empty(), "SGS: В дополнительной сетке нет активных значений");
-        const auto bounds = std::minmax_element(active.begin(), active.end());
-        std::frexp((std::max)(std::abs(*bounds.first), std::abs(*bounds.second)), &exponent_);
-        reference_ = std::ldexp(std::clamp(0., *bounds.first, *bounds.second), -exponent_);
-        for (double& value : active) {
-            value = offset(value);
-        }
-        secondary_ = gaussian_surface::marginal::statistics(active);
-        require(secondary_.standard_deviation > 0, "SGS: Все значения дополнительной сетки одинаковы");
         if (options.estimate_correlation) {
+            // После подготовки поля конечны только значения в контрольных ячейках.
+            std::vector<double> primary_pairs, secondary_pairs;
+            primary_pairs.reserve(controls);
+            secondary_pairs.reserve(controls);
+            for (std::size_t i = 0; i < known.size(); ++i) {
+                if (std::isfinite(known[i])) {
+                    primary_pairs.push_back(known[i]);
+                    secondary_pairs.push_back(secondary[i]);
+                }
+            }
             rho_ = gaussian_surface::marginal::correlation(primary_pairs, secondary_pairs);
         } else {
             require(std::abs(rho_) <= 1., "SGS: Коэффициент корреляции должен быть в диапазоне от −1 до 1");
         }
     }
-
-    bool informative() const noexcept { return rho_ != 0.; }
 
     // Стандартизованная дополнительная переменная y = ρx + η, Var(η) = 1 − ρ².
     // Явная ветвь при |ρ| = 1 исключает деление 0/0 в детерминированном пределе.
@@ -1046,45 +994,6 @@ public:
     }
 };
 
-// Оценка при максимальном заполнении окрестности. Временные массивы подготовки
-// распределения и дополнительной карты освобождаются до создания дерева и матриц.
-inline MemoryEstimate memory_estimate(std::size_t size, std::size_t active, const SearchPlan& plan,
-                                      const Options& options, SearchMethod method) {
-    auto add = [](std::size_t a, std::size_t b) {
-        if (b > (std::numeric_limits<std::size_t>::max)() - a) {
-            throw std::length_error("SGS: переполнение при оценке памяти");
-        }
-        return a + b;
-    };
-    MemoryEstimate result;
-    const auto shared = add(product(size, sizeof(double)), product(active, sizeof(std::size_t)));
-    const std::size_t sample_bytes =
-        options.distribution == Distribution::gaussian
-            ? 0
-            : 4 * sizeof(double) + sizeof(std::size_t); // Остатки, допуски, порядок и таблица рангов.
-    const std::size_t rank_bytes = options.distribution == Distribution::empirical ? 2 * sizeof(double) : 0;
-    const std::size_t paired_bytes =
-        !options.colocated_cokriging ? 0 : (options.estimate_correlation ? 3 : 1) * sizeof(double);
-    result.preparation_bytes =
-        add(shared, product(active, (std::max)(sample_bytes, paired_bytes + rank_bytes)));
-    result.generation_bytes = add(shared, product(active, rank_bytes));
-    if (method == SearchMethod::none) {
-        return result;
-    }
-    const auto k = plan.neighbor_limit;
-    const auto matrix =
-        product(product(k, add(k, options.kriging == Kriging::ordinary ? 3 : 2)), sizeof(double));
-    const auto search = method == SearchMethod::offsets   ? product(plan.offset_box, sizeof(Offset))
-                        : method == SearchMethod::kd_tree ? product(active, DefaultSearch::node_bytes())
-                                                          : 0;
-    const auto neighbors = product(
-        k, sizeof(Neighbor) + (method == SearchMethod::offsets ? 0 : sizeof(neighbor_search::Candidate)));
-    result.cache_bytes = product(static_cast<std::size_t>(plan.cache_width().prod()), sizeof(double));
-    result.generation_bytes =
-        add(result.generation_bytes, add(search, add(neighbors, add(matrix, result.cache_bytes))));
-    return result;
-}
-
 // 8. Последовательное моделирование. После каждого шага у поиска появляется новый сосед.
 class Simulation {
     const Grid& grid_;
@@ -1094,17 +1003,15 @@ class Simulation {
     const std::vector<double>* base_;
     Domains domains_;
     SearchPlan plan_;
-    Diagnostics* diagnostics_;
-    std::vector<double> values_;
+    std::vector<double>& values_;
     std::vector<std::size_t> path_;
     std::optional<gaussian_surface::marginal::ScoreTransform> scores_;
 
 public:
     Simulation(const Grid& grid, const Options& options, const std::vector<int>& regions,
-               const NormalScores* transform, const std::vector<double>* base,
-               Diagnostics* diagnostics = nullptr)
+               const NormalScores* transform, const std::vector<double>* base, std::vector<double>& out)
         : grid_(grid), options_(options), regions_(regions), transform_(transform), base_(base),
-          domains_(grid.size(), regions), plan_(grid, options, domains_), diagnostics_(diagnostics) {
+          domains_(grid.size(), regions), plan_(grid, options, domains_), values_(out) {
         const auto count = grid_.size();
         require(!base_ || base_->size() == count,
                 "SGS: Размер базовой поверхности не совпадает с размером сетки");
@@ -1121,31 +1028,17 @@ public:
     }
 
     template <class Search>
-    std::vector<double> run(const Covariance& covariance, const std::vector<CellData>& hard,
-                            const std::vector<double>& secondary) && {
+    void run(const Covariance& covariance, const std::vector<CellData>& hard,
+             const std::vector<double>& secondary) {
+        require(&values_ != base_ && &values_ != &secondary,
+                "SGS: Выходной массив не должен совпадать с базовой или дополнительной картой");
         require(
             options_.colocated_cokriging ? secondary.size() == grid_.size() : secondary.empty(),
             "SGS: для совместного кригинга нужна карта secondary размера сетки, иначе её следует опустить");
         const Model model(covariance);
         const auto prior = prepare_field(hard, model.sill);
-        if (diagnostics_) {
-            *diagnostics_ = {};
-            diagnostics_->preparation.active_cells = domains_.active;
-            diagnostics_->preparation.control_cells = domains_.active - path_.size();
-            diagnostics_->generation.simulated_cells = path_.size();
-        }
         simulate_path<Search>(model, prior, secondary);
         restore_values(hard);
-        if (diagnostics_) {
-            auto& preparation = diagnostics_->preparation;
-            preparation.memory =
-                memory_estimate(grid_.size(), domains_.active, plan_, options_, preparation.search);
-            auto& error = diagnostics_->generation.maximum_control_error;
-            for (const auto& datum : hard) {
-                error = (std::max)(error, std::abs(datum.value - values_[datum.cell]));
-            }
-        }
-        return std::move(values_);
     }
 
 private:
@@ -1153,7 +1046,8 @@ private:
     void simulate_path(const Model& model, GaussianMoments prior, const std::vector<double>& secondary) {
         std::optional<Colocated> colocated;
         if (options_.colocated_cokriging) {
-            colocated.emplace(options_, prior, secondary, values_, regions_);
+            colocated.emplace(options_, prior, secondary, values_, regions_, domains_.active,
+                              domains_.active - path_.size());
         }
 
         if (path_.empty()) {
@@ -1168,40 +1062,21 @@ private:
         }
 
         Neighborhood<Search> search(grid_, plan_, regions_, values_);
-        auto* info = diagnostics_ ? &diagnostics_->generation : nullptr;
-        if (info) {
-            diagnostics_->preparation.search = search.method();
-            info->minimum_neighbors = plan_.neighbor_limit;
-            info->minimum_conditional_variance = std::numeric_limits<double>::infinity();
-        }
         std::mt19937_64 rng(options_.seed);
         std::normal_distribution<double> normal;
         std::shuffle(path_.begin(), path_.end(), rng);
-        LocalKriging kriging(plan_, model, prior, options_.kriging, info);
+        LocalKriging kriging(plan_, model, prior, options_.kriging);
         std::vector<Neighbor> neighbors;
         neighbors.reserve((std::min)(initial_neighbor_limit, plan_.neighbor_limit));
         // Путь зависит от предыдущих значений. Параллельно можно запускать независимые реализации.
         for (const auto cell : path_) {
             search.nearest(cell, values_, neighbors);
-            auto moments = kriging.condition(cell, neighbors, values_);
+            auto moments = kriging.condition(neighbors, values_);
             if (colocated) {
                 moments = colocated->condition(moments, secondary[cell]);
             }
             values_[cell] = moments.sample(normal(rng));
             search.mark(cell);
-            if (info) {
-                if (neighbors.empty() && (!colocated || !colocated->informative())) {
-                    ++info->unconditional_cells;
-                }
-                info->minimum_neighbors = (std::min)(info->minimum_neighbors, neighbors.size());
-                info->maximum_neighbors = (std::max)(info->maximum_neighbors, neighbors.size());
-                info->mean_neighbors += static_cast<double>(neighbors.size());
-                info->minimum_conditional_variance =
-                    (std::min)(info->minimum_conditional_variance, moments.variance);
-            }
-        }
-        if (info) {
-            info->mean_neighbors /= static_cast<double>(path_.size());
         }
     }
 
@@ -1311,9 +1186,6 @@ private:
             if (base_) {
                 value += (*base_)[cell];
             }
-            if (!std::isfinite(value)) {
-                throw std::overflow_error("SGS: Переполнение при обратном преобразовании значений");
-            }
         }
         // После преобразований возвращаем исходный минимум каждой контрольной ячейки.
         for (const auto& datum : hard) {
@@ -1326,11 +1198,6 @@ private:
 };
 
 // 9. Взвешенные точки. Внешний максимум принадлежит последней ячейке.
-struct SurfaceCells {
-    Grid layer;
-    std::vector<CellData> hard;
-};
-
 inline Grid cell_centers(const SurfaceCellGrid& grid) {
     require(grid.nx && grid.ny, "SGS: Число ячеек поверхности по каждой оси должно быть положительным");
     const double dx = (grid.maxx - grid.minx) / static_cast<double>(grid.nx);
@@ -1388,22 +1255,27 @@ inline double weighted_mean(const std::vector<SurfaceSample>& samples, std::size
     return static_cast<double>(std::clamp<long double>(mean, low, high));
 }
 
-inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid& grid,
-                                          const std::vector<SurfacePoint>& points) {
-    SurfaceCells result{cell_centers(grid), {}};
-    const auto step = result.layer.spacing;
-    std::vector<SurfaceSample> samples;
+} // namespace detail
+
+// Для ансамбля можно один раз распределить точки по ячейкам и затем передавать
+// полученную сетку центров и контрольные значения hard в simulate_surface.
+inline SurfaceGrid prepare_surface_cells(const SurfaceCellGrid& grid, const std::vector<SurfacePoint>& points,
+                                         std::vector<CellData>& hard) {
+    const auto layer = detail::cell_centers(grid);
+    const auto step = layer.spacing;
+    std::vector<detail::SurfaceSample> samples;
     samples.reserve(points.size());
     for (const auto& p : points) {
-        require(std::isfinite(p.value) && std::isfinite(p.weight) && p.weight >= 0,
-                "SGS: Отметка точки должна быть конечным числом, а вес — конечным и неотрицательным");
-        const auto x = cell_index(p.x, grid.minx, grid.maxx, step.x, grid.nx);
-        const auto y = cell_index(p.y, grid.miny, grid.maxy, step.y, grid.ny);
+        detail::require(std::isfinite(p.value) && std::isfinite(p.weight) && p.weight >= 0,
+                        "SGS: Отметка точки должна быть конечным числом, а вес — конечным и неотрицательным");
+        const auto x = detail::cell_index(p.x, grid.minx, grid.maxx, step.x, grid.nx);
+        const auto y = detail::cell_index(p.y, grid.miny, grid.maxy, step.y, grid.ny);
         if (p.weight > 0) {
             samples.emplace_back(y * grid.nx + x, p.value, p.weight);
         }
     }
     std::sort(samples.begin(), samples.end());
+    hard.clear();
     for (std::size_t first = 0; first < samples.size();) {
         const auto index = std::get<0>(samples[first]);
         std::size_t end = first;
@@ -1412,74 +1284,54 @@ inline SurfaceCells prepare_surface_cells(const SurfaceCellGrid& grid,
             max_weight = (std::max)(max_weight, std::get<2>(samples[end]));
             ++end;
         }
-        result.hard.push_back({index, weighted_mean(samples, first, end, max_weight)});
+        hard.push_back({index, detail::weighted_mean(samples, first, end, max_weight)});
         first = end;
     }
-    return result;
+    return {grid.nx, grid.ny, layer.origin.x, layer.origin.y, step.x, step.y};
 }
 
-inline Grid surface_layer(const SurfaceGrid& grid) {
-    const Grid layer{grid.nx, grid.ny, 1, {grid.x0, grid.y0, 0}, {grid.dx, grid.dy, 1}};
-    layer.validate();
-    return layer;
-}
-
-} // namespace detail
-
-// 10. Публичный API. Для заданных сетки, маски и лимита соседей оцениваем стоимость
-// одной реализации стандартным поиском без запуска. Расчёт с запасом на полностью
-// заполненный путь и таблицу рангов. Не входит сортировка исходных точек поверхности.
-inline MemoryEstimate estimate_memory(const Grid& grid, const Options& options = {},
-                                      const std::vector<int>& regions = {}) {
-    grid.validate();
-    const detail::Domains domains(grid.size(), regions);
-    const detail::SearchPlan plan(grid, options, domains);
-    const auto method = !domains.active   ? SearchMethod::none
-                        : plan.offset_box ? SearchMethod::offsets
-                                          : SearchMethod::kd_tree;
-    return detail::memory_estimate(grid.size(), domains.active, plan, options, method);
-}
-
+// 10. Публичный API.
 // Последовательное условное моделирование. Каждый вызов имеет свой путь, генератор и буферы.
 // При одинаковых данных и seed результат повторяется в той же сборке и окружении.
 // Отрицательный ID оставляет NaN. Соседи принадлежат только своему региону.
 // При ограничении окрестности SGS приближает полное обусловливание. Сам поиск точный.
-// Аргументы проверяются (invalid_argument, out_of_range, length_error), численный отказ
-// приводит к runtime_error, переполнение результата — к overflow_error. Модель не меняем.
-// Для параллельных вызовов не изменяйте входы и передавайте раздельные Diagnostics.
+// Выходной массив out используется как рабочее поле и не должен совпадать с base или secondary.
+// При исключении он может быть частично заполнен. Параллельным вызовам нужны отдельные out.
 template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double>
-simulate(const Grid& grid, const Covariance& covariance, const Options& options = {},
-         const std::vector<CellData>& hard = {}, const std::vector<int>& regions = {},
-         const NormalScores* transform = nullptr, const std::vector<double>& secondary = {}) {
+inline void simulate(const Grid& grid, const Covariance& covariance, std::vector<double>& out,
+                     const Options& options = {}, const std::vector<CellData>& hard = {},
+                     const std::vector<int>& regions = {}, const NormalScores* transform = nullptr,
+                     const std::vector<double>& secondary = {}) {
     grid.validate();
-    return detail::Simulation(grid, options, regions, transform, nullptr)
+    detail::Simulation(grid, options, regions, transform, nullptr, out)
         .run<Search>(covariance, hard, secondary);
 }
 
 // Поверхность по узлам. Моделируются отклонения от базы, результат содержит полные отметки.
 template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double>
-simulate_surface(const SurfaceGrid& grid, const std::vector<double>& base, const Covariance& covariance,
-                 const Options& options = {}, const std::vector<CellData>& hard = {},
-                 const std::vector<int>& regions = {}, const std::vector<double>& secondary = {}) {
-    const auto layer = detail::surface_layer(grid);
-    return detail::Simulation(layer, options, regions, nullptr, &base)
-        .run<Search>(covariance, hard, secondary);
+inline void simulate_surface(const SurfaceGrid& grid, const std::vector<double>& base,
+                             const Covariance& covariance, std::vector<double>& out,
+                             const Options& options = {}, const std::vector<CellData>& hard = {},
+                             const std::vector<int>& regions = {},
+                             const std::vector<double>& secondary = {}) {
+    const Grid layer{grid.nx, grid.ny, 1, {grid.x0, grid.y0, 0}, {grid.dx, grid.dy, 1}};
+    layer.validate();
+    detail::Simulation(layer, options, regions, nullptr, &base, out).run<Search>(covariance, hard, secondary);
 }
 
 // Статистика отклонений контрольных значений от базы без запуска моделирования.
 inline Statistics estimate_statistics(const SurfaceCellGrid& grid, const std::vector<double>& base,
                                       const std::vector<SurfacePoint>& points,
                                       const std::vector<int>& regions = {}) {
-    const auto cells = detail::prepare_surface_cells(grid, points);
+    std::vector<CellData> hard;
+    prepare_surface_cells(grid, points, hard);
     detail::require(base.size() == grid.nx * grid.ny,
                     "SGS: Размер базовой поверхности не совпадает с размером сетки");
     detail::require(regions.empty() || regions.size() == base.size(),
                     "SGS: Размер массива областей не совпадает с размером сетки");
     std::vector<double> samples;
-    samples.reserve(cells.hard.size());
-    for (const auto& datum : cells.hard) {
+    samples.reserve(hard.size());
+    for (const auto& datum : hard) {
         detail::require(regions.empty() || regions[datum.cell] >= 0,
                         "SGS: Контрольная точка попала в неактивную ячейку");
         const double value = datum.value - base[datum.cell];
@@ -1494,56 +1346,33 @@ inline Statistics estimate_statistics(const SurfaceCellGrid& grid, const std::ve
 // Поверхность по ячейкам. Точки задаются как (x, y, value, weight).
 // Результат идёт по строкам слева направо, снизу вверх. Номер ячейки равен iy * nx + ix.
 template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double>
-simulate_surface_cells(const SurfaceCellGrid& grid, const std::vector<double>& base,
-                       const std::vector<SurfacePoint>& points, const Covariance& covariance,
-                       const Options& options = {}, const std::vector<int>& regions = {},
-                       const std::vector<double>& secondary = {}) {
-    const auto cells = detail::prepare_surface_cells(grid, points);
-    return detail::Simulation(cells.layer, options, regions, nullptr, &base)
-        .run<Search>(covariance, cells.hard, secondary);
+inline void simulate_surface_cells(const SurfaceCellGrid& grid, const std::vector<double>& base,
+                                   const std::vector<SurfacePoint>& points, const Covariance& covariance,
+                                   std::vector<double>& out, const Options& options = {},
+                                   const std::vector<int>& regions = {},
+                                   const std::vector<double>& secondary = {}) {
+    std::vector<CellData> hard;
+    const auto layer = prepare_surface_cells(grid, points, hard);
+    simulate_surface<Search>(layer, base, covariance, out, options, hard, regions, secondary);
 }
 
-// Именованные варианты не требуют пустых позиционных аргументов. Диагностика по запросу.
-// Отдельная перегрузка с Diagnostics& сохраняет однозначность прежнего simulate({}, {}).
+// Именованные варианты не требуют пустых позиционных аргументов.
 template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double> simulate(const SimulationInput& input) {
-    return simulate<Search>(input.grid, input.covariance, input.options, input.hard, input.regions,
-                            input.transform ? &*input.transform : nullptr, input.secondary);
-}
-
-template <class Search = DefaultSearch>
-inline std::vector<double> simulate(const SimulationInput& input, Diagnostics& info) {
-    input.grid.validate();
-    return detail::Simulation(input.grid, input.options, input.regions,
-                              input.transform ? &*input.transform : nullptr, nullptr, &info)
-        .run<Search>(input.covariance, input.hard, input.secondary);
+inline void simulate(const SimulationInput& input, std::vector<double>& out) {
+    simulate<Search>(input.grid, input.covariance, out, input.options, input.hard, input.regions,
+                     input.transform ? &*input.transform : nullptr, input.secondary);
 }
 
 template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double> simulate_surface(const SurfaceInput& input) {
-    return simulate_surface<Search>(input.grid, input.base, input.covariance, input.options, input.hard,
-                                    input.regions, input.secondary);
+inline void simulate_surface(const SurfaceInput& input, std::vector<double>& out) {
+    simulate_surface<Search>(input.grid, input.base, input.covariance, out, input.options, input.hard,
+                             input.regions, input.secondary);
 }
 
 template <class Search = DefaultSearch>
-inline std::vector<double> simulate_surface(const SurfaceInput& input, Diagnostics& info) {
-    const auto layer = detail::surface_layer(input.grid);
-    return detail::Simulation(layer, input.options, input.regions, nullptr, &input.base, &info)
-        .run<Search>(input.covariance, input.hard, input.secondary);
-}
-
-template <class Search = DefaultSearch>
-[[nodiscard]] inline std::vector<double> simulate_surface_cells(const SurfaceCellsInput& input) {
-    return simulate_surface_cells<Search>(input.grid, input.base, input.points, input.covariance,
-                                          input.options, input.regions, input.secondary);
-}
-
-template <class Search = DefaultSearch>
-inline std::vector<double> simulate_surface_cells(const SurfaceCellsInput& input, Diagnostics& info) {
-    const auto cells = detail::prepare_surface_cells(input.grid, input.points);
-    return detail::Simulation(cells.layer, input.options, input.regions, nullptr, &input.base, &info)
-        .run<Search>(input.covariance, cells.hard, input.secondary);
+inline void simulate_surface_cells(const SurfaceCellsInput& input, std::vector<double>& out) {
+    simulate_surface_cells<Search>(input.grid, input.base, input.points, input.covariance, out, input.options,
+                                   input.regions, input.secondary);
 }
 
 } // namespace compact

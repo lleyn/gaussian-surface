@@ -71,12 +71,19 @@ void run(std::size_t n, const std::string& mode, std::size_t threads) {
     const auto copy_ms = elapsed(prepared);
 
     grfs::Workspace work;
+    std::vector<double> out;
     std::vector<double> times;
     // Контроль структуры и значений выполняется вне измеряемого участка.
     std::uint64_t checksum = 0;
     for (std::uint64_t seed = 41; seed <= 48; ++seed) {
+        std::vector<double> fresh;
+        auto& values = mode == "fresh" ? fresh : out;
         const auto begin = Clock::now();
-        const auto values = mode == "fresh" ? copy.generate(seed) : copy.generate(seed, work);
+        if (mode == "fresh") {
+            copy.generate(seed, values);
+        } else {
+            copy.generate(seed, values, work);
+        }
         if (seed != 41) {
             times.push_back(elapsed(begin));
         }
@@ -99,14 +106,9 @@ void run(std::size_t n, const std::string& mode, std::size_t threads) {
         }
     }
     std::sort(times.begin(), times.end());
-    const auto info = simulator.info();
-    const auto report = simulator.diagnostics();
-    std::cout
-        << "n,mode,threads,nx,ny,correction,fallback,cache_B,prep_ms,copy_ms,gen_ms,checksum,peak_kib\n";
-    std::cout << n << ',' << mode << ',' << threads << ',' << info.embedding_nx << ',' << info.embedding_ny
-              << ',' << static_cast<int>(report.correction) << ',' << report.fft_fallback << ','
-              << report.cache_bytes << ',' << prepare_ms << ',' << copy_ms << ',' << times[times.size() / 2]
-              << ',' << checksum << ',' << peak_kib() << '\n';
+    std::cout << "n,mode,threads,prep_ms,copy_ms,gen_ms,checksum,peak_kib\n";
+    std::cout << n << ',' << mode << ',' << threads << ',' << prepare_ms << ',' << copy_ms << ','
+              << times[times.size() / 2] << ',' << checksum << ',' << peak_kib() << '\n';
 }
 } // namespace
 

@@ -1,10 +1,10 @@
 name: Compact C++17
 on:
   push:
-    branches: [compact-reworked]
+    branches: [compact-reworked, compact-minimal-final]
     paths-ignore: ["**/*.md"]
   pull_request:
-    branches: [compact-reworked]
+    branches: [compact-reworked, compact-minimal-final]
     paths-ignore: ["**/*.md"]
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cmake -S . -B build -A x64 -DCOMPACT_TEST_BUNDLES=ON -DCOMPACT_BUILD_BENCHMARKS=ON -DCOMPACT_EXTENDED_TESTS=ON
+      - run: cmake -S . -B build -A x64 -DBUILD_TESTING=ON -DCOMPACT_TEST_BUNDLES=ON -DCOMPACT_BUILD_BENCHMARKS=ON -DCOMPACT_EXTENDED_TESTS=ON
       - name: Build and check project warnings
         shell: pwsh
         run: |

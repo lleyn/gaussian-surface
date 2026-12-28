@@ -82,19 +82,18 @@ void check_path(bool volume, bool rotated, int domains, std::size_t cap, std::ui
             path.push_back(i);
         }
     }
-    sgs::Diagnostics info;
-    const auto field = sgs::simulate(input, info);
-    check(field.size() == n && info.generation.simulated_cells == path.size(), "Размер поля или пути");
-    check(info.generation.maximum_control_error == 0., "Невязка на известных ячейках");
-    const auto method = domains > 8 ? sgs::SearchMethod::kd_tree : sgs::SearchMethod::offsets;
-    check(info.preparation.search == method, "Не пройдена ожидаемая ветвь поиска");
+    std::vector<double> field;
+    sgs::simulate(input, field);
+    check(field.size() == n, "Размер поля");
+    for (const auto& datum : input.hard) {
+        check(field[datum.cell] == datum.value, "Невязка на известных ячейках");
+    }
 
     std::mt19937_64 random(seed);
     std::normal_distribution<double> normal;
     std::shuffle(path.begin(), path.end(), random);
     const Metric metric(input.options.search);
     std::vector<std::pair<long double, std::size_t>> candidates;
-    std::size_t total_neighbors = 0, empty = 0;
     for (auto cell : path) {
         candidates.clear();
         for (std::size_t other = 0; other < n; ++other) {
@@ -108,7 +107,6 @@ void check_path(bool volume, bool rotated, int domains, std::size_t cap, std::ui
         }
         std::sort(candidates.begin(), candidates.end());
         const auto k = (std::min)(cap, candidates.size());
-        total_neighbors += k;
         long double mean = input.options.mean;
         double variance = 1.;
         if (k > 0) {
@@ -118,8 +116,6 @@ void check_path(bool volume, bool rotated, int domains, std::size_t cap, std::ui
             }
             mean /= static_cast<long double>(k);
             variance += 1. / static_cast<double>(k);
-        } else {
-            ++empty;
         }
         reference[cell] = static_cast<double>(mean) + std::sqrt(variance) * normal(random);
     }
@@ -130,10 +126,6 @@ void check_path(bool volume, bool rotated, int domains, std::size_t cap, std::ui
             close(field[i], reference[i], 2.e-12, 2.e-13, "Полный перебор, ячейка " + to_string(i));
         }
     }
-    close(info.generation.mean_neighbors,
-          static_cast<double>(total_neighbors) / static_cast<double>(path.size()), 0., 0.,
-          "Среднее число соседей");
-    check(info.generation.unconditional_cells == empty, "Число пустых окрестностей");
 }
 
 // Узлы 0 и 2 заданы, единственный неизвестный посередине. Для гауссовского
@@ -152,10 +144,37 @@ sgs::SimulationInput bridge(double range, double scale, bool ordinary, std::uint
 
 void check_bridge(double range, int exponent, bool ordinary, std::uint64_t seed) {
     const double scale = std::ldexp(1., exponent);
-    const double sill = scale * scale;
-    const auto input = bridge(range, scale, ordinary, seed);
-    sgs::Diagnostics info;
-    const auto result = sgs::simulate(input, info);
+    auto input = bridge(range, scale, ordinary, seed);
+    std::vector<double> field;
+    const auto draw = [&] {
+        sgs::simulate(input, field);
+        check(field.at(0) == scale && field.at(2) == 3. * scale, "Нарушены жёсткие данные");
+        return field.at(1) / scale;
+    };
+    const auto noise = [&] {
+        std::mt19937_64 random(input.options.seed);
+        std::array<int, 1> path{1};
+        std::shuffle(path.begin(), path.end(), random);
+        return std::normal_distribution<double>{}(random);
+    };
+    // Есть только одна свободная ячейка. Из двух реализаций y = m + σz восстанавливаем
+    // m и σ. Разноимённые z на расстоянии ≥ 1 исключают деление на малую разность
+    // и позволяют получить m интерполяцией между двумя наблюдениями.
+    const double y1 = draw();
+    const double z1 = noise();
+    double z2 = z1;
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        ++input.options.seed;
+        z2 = noise();
+        if (z1 * z2 <= 0. && std::abs(z2 - z1) >= 1.) {
+            break;
+        }
+    }
+    check(z1 * z2 <= 0. && std::abs(z2 - z1) >= 1., "Не удалось подобрать два отклонения");
+    const double y2 = draw();
+    const double sigma = (y2 - y1) / (z2 - z1);
+    check(sigma >= 0., "Отрицательный коэффициент при шуме");
+    const double measured = std::fma(-sigma, z1, y1);
     const double alpha = -std::log(20.) / range / range;
     const double c = std::exp(alpha);
     const double c4 = std::exp(4. * alpha);
@@ -163,17 +182,9 @@ void check_bridge(double range, int exponent, bool ordinary, std::uint64_t seed)
     const double d = std::expm1(alpha);
     const double variance =
         ordinary ? d * d * (3. + 2. * d + .5 * d * d) : std::pow(std::expm1(2. * alpha), 2) / (1. + c4);
-    const double observed = info.generation.minimum_conditional_variance / sill;
+    const double observed = sigma * sigma;
     close(observed, variance, 64. * std::numeric_limits<double>::epsilon(), 2.e-13,
           "Относительная дисперсия");
-    check(observed >= 0. && result[0] == scale && result[2] == 3. * scale, "Дисперсия или жёсткие данные");
-    // Убираем шум с фактически проверенной дисперсией. При почти нулевой дисперсии
-    // относительная погрешность её корня гораздо больше абсолютной ошибки дисперсии.
-    std::mt19937_64 random(seed);
-    std::array<int, 1> path{1};
-    std::shuffle(path.begin(), path.end(), random);
-    std::normal_distribution<double> normal;
-    const double measured = result[1] / scale - std::sqrt(observed) * normal(random);
     // Критерий точности результата един для всех дальностей. При плохой
     // обусловленности это проверка потери точности, а не предел ошибки факторизации.
     close(measured, mean, 2.e-13, 2.e-13, "Условное среднее");
@@ -201,18 +212,20 @@ void check_secondary(int exponent, double rho, bool estimate) {
     if (estimate) {
         input.hard = {{0, -rho}, {5, rho}};
     }
-    sgs::Diagnostics info;
-    const auto field = sgs::simulate(input, info);
+    std::vector<double> field, repeat;
+    sgs::simulate(input, field);
+    ++input.options.seed;
+    sgs::simulate(input, repeat);
     check(std::isnan(field[2]), "Маска дополнительной карты");
     const std::array<std::size_t, 5> cells{0, 1, 3, 4, 5};
     for (std::size_t i = 0; i < cells.size(); ++i) {
+        check(repeat.at(cells[i]) == field.at(cells[i]), "Детерминированная карта зависит от seed");
         if (estimate && (i == 0 || i == 4)) {
             continue;
         }
         const double expected = -3. + 2. * rho * (static_cast<double>(i) - 2.) / std::sqrt(2.);
         close(field[cells[i]], expected, 2.e-13, 2.e-13, "Совместный кригинг");
     }
-    close(info.generation.minimum_conditional_variance, 0., 1.e-14, 0., "Детерминированная карта");
 }
 
 // Контрольные точки переставляем и умножаем веса на общую степень двойки.
@@ -225,13 +238,15 @@ void check_surface(int exponent, std::uint64_t seed) {
     const auto w = std::ldexp(1., exponent);
     input.points = {{-2., -3., -1.e27, w},   {-1.6, -2.5, 3., w}, {-1.25, -2., 1.e27, w}, {-1., -1., -7., w},
                     {-.25, .25, 5., 3. * w}, {2., 3., 4., w},     {2., 3., -999., 0.}};
-    const auto field = sgs::simulate_surface_cells(input);
+    std::vector<double> field, permuted;
+    sgs::simulate_surface_cells(input, field);
     close(field.at(0), 1., 1.e-14, 1.e-14, "Взвешенное среднее после компенсации");
     close(field.at(5), 2., 1.e-14, 1.e-14, "Граница двух ячеек");
     check(field.at(11) == 4., "Потерян внешний максимум");
     std::mt19937_64 random(seed);
     std::shuffle(input.points.begin(), input.points.end(), random);
-    check(field == sgs::simulate_surface_cells(input), "Перестановка наблюдений изменила поле");
+    sgs::simulate_surface_cells(input, permuted);
+    check(field == permuted, "Перестановка наблюдений изменила поле");
 }
 
 // Изотропная модель сохраняет ковариацию при повороте. Нормируем лаг до
@@ -267,7 +282,8 @@ void check_units(int exponent, std::uint64_t seed) {
             {{sgs::Kernel::spherical, .3 * variance, {{6. * axis, 2. * axis, axis}, 67.}},
              {sgs::Kernel::exponential, .5 * variance, {{3. * axis, axis, axis}, -17., 14., 31.}}}};
         input.hard = {{0, -property}, {17, property}, {88, 2. * property}};
-        auto values = sgs::simulate(input);
+        std::vector<double> values;
+        sgs::simulate(input, values);
         for (auto& value : values) {
             value /= property;
         }
@@ -335,7 +351,8 @@ void test_sgs(stress::Suite& suite) {
         const std::string kind = ordinary ? "OK" : "SK";
         suite.run("sgs/singular/" + kind, [&] {
             const auto singular = bridge(1.e20, 1., ordinary, 0);
-            stress::rejects<std::runtime_error>([&] { static_cast<void>(sgs::simulate(singular)); });
+            std::vector<double> field;
+            stress::rejects<std::runtime_error>([&] { sgs::simulate(singular, field); });
         });
         if (suite.extended()) {
             // Для одного неизвестного узла матрица от seed не зависит.

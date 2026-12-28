@@ -2,6 +2,7 @@
 #include <gaussian_surface/grfs_compact.h>
 #include <gaussian_surface/sgs_compact.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -40,8 +41,9 @@ template <class Draw> void check_ensemble(const std::string& name, Draw draw) {
     double square = 0.;
     std::array<double, 2> products{};
     std::array<double, 2> variograms{};
+    std::vector<double> field;
     for (std::uint64_t seed = 0; seed < draws; ++seed) {
-        const auto field = draw(seed);
+        draw(seed, field);
         const double center = field.at(0) - expected_mean;
         sum += center;
         square += center * center;
@@ -80,7 +82,10 @@ void check_threads() {
     grfs::Options parallel;
     parallel.fft_threads = 4;
     const grfs::Simulator threaded(grid, model, points, {}, parallel);
-    if (threaded.generate(71) != plan.generate(71)) {
+    std::vector<double> serial, parallel_field;
+    threaded.generate(71, parallel_field);
+    plan.generate(71, serial);
+    if (parallel_field != serial) {
         throw std::runtime_error("GRFS: число потоков FFT повлияло на результат");
     }
 
@@ -88,13 +93,15 @@ void check_threads() {
     std::array<std::future<std::vector<double>>, seeds.size()> results;
     for (std::size_t i = 0; i < seeds.size(); ++i) {
         results[i] = std::async(std::launch::async, [plan, seed = seeds[i]] {
-            grfs::Workspace work;
-            return plan.generate(seed, work);
+            std::vector<double> field;
+            plan.generate(seed, field);
+            return field;
         });
     }
     grfs::Workspace work;
     for (std::size_t i = seeds.size(); i > 0; --i) {
-        if (results[i - 1].get() != plan.generate(seeds[i - 1], work)) {
+        plan.generate(seeds[i - 1], serial, work);
+        if (results[i - 1].get() != serial) {
             throw std::runtime_error("GRFS: порядок генерации повлиял на результат");
         }
     }
@@ -106,9 +113,11 @@ void check_fft() {
     const grfs::Covariance model{0., {{grfs::Kernel::gaussian, 1., 12., 8., 35.}}};
     // На 12×12 короткое вложение 24×24 не проходит проверку спектра.
     const grfs::Simulator expanded({12, 12}, model, {}, {}, options);
-    if (!expanded.diagnostics().fft_fallback || expanded.info().embedding_nx <= 24 ||
-        expanded.diagnostics().periodic_aliasing_possible) {
-        throw std::runtime_error("GRFS: не сработало расширение FFT");
+    std::vector<double> field;
+    expanded.generate(71, field);
+    if (field.size() != 12 * 12 ||
+        !std::all_of(field.begin(), field.end(), [](double x) { return std::isfinite(x); })) {
+        throw std::runtime_error("GRFS: некорректное поле после расширения FFT");
     }
     options.max_embedding_nodes = 24 * 24;
     try {
@@ -128,9 +137,9 @@ int main() {
         sgs::Options options;
         options.mean = expected_mean;
         options.max_neighbors = nx * ny;
-        check_ensemble("SGS", [&](std::uint64_t seed) {
+        check_ensemble("SGS", [&](std::uint64_t seed, std::vector<double>& field) {
             options.seed = seed;
-            return sgs::simulate({nx, ny, 1}, model, options);
+            sgs::simulate({nx, ny, 1}, model, field, options);
         });
         const grfs::Covariance covariance{.1, {{grfs::Kernel::spherical, partial_sill, major, minor, 0.}}};
         for (bool optimize : {false, true}) {
@@ -140,7 +149,9 @@ int main() {
             const grfs::Simulator simulator({nx, ny}, covariance, {}, {}, settings);
             grfs::Workspace work;
             check_ensemble(optimize ? "GRFS optimized" : "GRFS",
-                           [&](std::uint64_t seed) { return simulator.generate(seed, work); });
+                           [&](std::uint64_t seed, std::vector<double>& field) {
+                               simulator.generate(seed, field, work);
+                           });
         }
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

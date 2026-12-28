@@ -54,12 +54,13 @@ void run(std::size_t index) {
     const sgs::Covariance model{.05, {{sgs::Kernel::spherical, .95, {{8., 8., 8.}}}}};
     sgs::Options options;
     options.search.ranges = {c.radius, c.radius, c.radius};
+    std::vector<double> field;
     std::array<double, 3> times{};
     std::uint64_t checksum = 0;
     for (std::size_t draw = 0; draw < times.size(); ++draw) {
         options.seed = draw;
         const auto start = std::chrono::steady_clock::now();
-        const auto field = sgs::simulate(grid, model, options, {}, regions);
+        sgs::simulate(grid, model, field, options, {}, regions);
         const auto end = std::chrono::steady_clock::now();
         times[draw] = std::chrono::duration<double, std::milli>(end - start).count();
         if (field.size() != grid.size() || !std::isnan(field.front())) {

@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 void check_grid(int exponent, int direction, double ratio) {
@@ -64,6 +65,7 @@ void test_geometry(stress::Suite& suite) {
             stress::rejects<std::out_of_range>([&] { (void)grid.cell_at({3.5 * step, 0., 0.}); });
         });
     }
+    std::vector<double> out;
     const double inf = std::numeric_limits<double>::infinity();
     for (double value : {inf, -inf, std::numeric_limits<double>::quiet_NaN()}) {
         const auto label = "grid/invalid/" + std::to_string(value);
@@ -75,16 +77,16 @@ void test_geometry(stress::Suite& suite) {
         });
         suite.run(label + "/data", [&] {
             stress::rejects<std::invalid_argument>(
-                [&] { (void)sgs::simulate({2, 1, 1}, {}, {}, {{0, value}}); });
+                [&] { sgs::simulate({2, 1, 1}, {}, out, {}, {{0, value}}); });
         });
     }
-    suite.run("grid/conflicting-values", [] {
+    suite.run("grid/conflicting-values", [&] {
         stress::rejects<std::invalid_argument>(
-            [] { (void)sgs::simulate({2, 1, 1}, {}, {}, {{1, 1.}, {1, -1.}}); });
+            [&] { sgs::simulate({2, 1, 1}, {}, out, {}, {{1, 1.}, {1, -1.}}); });
     });
-    suite.run("grid/control-in-mask", [] {
+    suite.run("grid/control-in-mask", [&] {
         stress::rejects<std::invalid_argument>(
-            [] { (void)sgs::simulate({2, 1, 1}, {}, {}, {{1, 1.}}, {0, -1}); });
+            [&] { sgs::simulate({2, 1, 1}, {}, out, {}, {{1, 1.}}, {0, -1}); });
     });
     suite.run("grid/overflow", [] {
         stress::rejects<std::length_error>(

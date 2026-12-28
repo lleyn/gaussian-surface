@@ -76,10 +76,6 @@ template <std::size_t D> class KdTree {
     bool built_ = true;
 
 public:
-    // В дереве одна запись на точку, включая неактивные. Дополнительного
-    // массива ссылок нет, поддеревья занимают соседние диапазоны nodes_.
-    static constexpr std::size_t node_bytes() noexcept { return sizeof(Node); }
-
     void reserve(std::size_t count) { nodes_.reserve(count); }
 
     void add(const Point& position, std::size_t id, bool active = true) {
@@ -108,34 +104,7 @@ public:
     // Возвращаем до query.count активных точек. При равной длине выигрывает
     // меньший индекс. Порядок выдачи произвольный. Память результата O(count).
     void nearest(const Point& target, Query query, Candidates& out) const {
-        out.clear();
-        if (!query.count) {
-            return;
-        }
-        if (!(query.radius >= 0.)) {
-            throw std::invalid_argument("Неверно задан радиус поиска");
-        }
-        const double factor = query.approximate ? approximate_factor : 1.;
-        validate_target(target);
-        if constexpr (D != 2) {
-            const double radius2 = query.radius * query.radius;
-            if ((std::isnormal(radius2) || std::isinf(query.radius)) &&
-                search_subtree<true>(target, query.count, radius2, factor * factor, out)) {
-                return;
-            }
-            out.clear();
-        }
-        // Если квадрат теряет точность, сравниваем сами длины. Формат ключа сохраняем.
-        search_subtree<false>(target, query.count, query.radius, factor, out);
-        if (!out.empty() && std::isinf(out.front().first) &&
-            out.size() < nodes_[nodes_.size() / 2].active_count) {
-            select_distant(target, out);
-        }
-        if constexpr (D != 2) {
-            for (auto& candidate : out) {
-                candidate.first = length_key<D>(candidate.first);
-            }
-        }
+        search(target, query, out, false);
     }
 
     // Один обход с уточнением расстояний. Отличие длины по координатам дерева
@@ -175,27 +144,9 @@ public:
         traverse(0, nodes_.size(), target, offer, visit_far);
     }
 
-    // Для запроса без радиуса можно сравнивать квадраты. Если выбор на границе
-    // зависит от округления, повторяем весь запрос с исходной метрикой hypot.
     void nearest_indices(const Point& target, Query query, Candidates& scratch,
                          std::vector<std::size_t>& ids) const {
-        scratch.clear();
-        bool complete = false;
-        if constexpr (D == 2) {
-            if (query.count && std::isinf(query.radius) && query.radius > 0.) {
-                validate_target(target);
-                double rejected = query.radius;
-                const double factor = query.approximate ? approximate_factor : 1.;
-                complete = search_subtree<true>(target, query.count, query.radius, factor * factor, scratch,
-                                                &rejected);
-                if (complete && !scratch.empty() && ambiguous(rejected, scratch.front().first)) {
-                    complete = false;
-                }
-            }
-        }
-        if (!complete) {
-            nearest(target, query, scratch);
-        }
+        search(target, query, scratch, true);
         ids.resize(scratch.size());
         for (std::size_t i = 0; i < ids.size(); ++i) {
             ids[i] = scratch[i].second;
@@ -203,6 +154,49 @@ public:
     }
 
 private:
+    void search(const Point& target, Query query, Candidates& out, bool indices_only) const {
+        out.clear();
+        if (!query.count) {
+            return;
+        }
+        if (!(query.radius >= 0.)) {
+            throw std::invalid_argument("Неверно задан радиус поиска");
+        }
+        const double factor = query.approximate ? approximate_factor : 1.;
+        validate_target(target);
+        if constexpr (D == 2) {
+            // Для одних индексов достаточно квадратов. Если выбор на границе
+            // неоднозначен из-за округления, повторяем запрос с hypot.
+            if (indices_only && std::isinf(query.radius)) {
+                double rejected = query.radius;
+                if (search_subtree<true>(target, query.count, query.radius, factor * factor, out,
+                                         &rejected) &&
+                    (out.empty() || !ambiguous(rejected, out.front().first))) {
+                    return;
+                }
+                out.clear();
+            }
+        } else {
+            const double radius2 = query.radius * query.radius;
+            if ((std::isnormal(radius2) || std::isinf(query.radius)) &&
+                search_subtree<true>(target, query.count, radius2, factor * factor, out)) {
+                return;
+            }
+            out.clear();
+        }
+        // Если квадрат теряет точность, сравниваем сами длины. Формат ключа сохраняем.
+        search_subtree<false>(target, query.count, query.radius, factor, out);
+        if (!out.empty() && std::isinf(out.front().first) &&
+            out.size() < nodes_[nodes_.size() / 2].active_count) {
+            select_distant(target, out);
+        }
+        if constexpr (D != 2) {
+            for (auto& candidate : out) {
+                candidate.first = length_key<D>(candidate.first);
+            }
+        }
+    }
+
     void validate_target(const Point& target) const {
         if (!built_) {
             throw std::logic_error("Поиск: после добавления точек необходимо вызвать build()");
@@ -285,17 +279,19 @@ private:
         return true;
     }
 
-    static void keep_nearest(Candidate candidate, std::size_t count, Candidates& heap) {
+    static void keep_nearest(Candidate candidate, std::size_t count, Candidates& heap,
+                             std::size_t first = 0) {
+        const auto start = static_cast<std::ptrdiff_t>(first);
         if (heap.size() < count) {
             heap.push_back(candidate);
         } else {
-            if (candidate >= heap.front()) {
+            if (candidate >= heap[first]) {
                 return;
             }
-            std::pop_heap(heap.begin(), heap.end());
+            std::pop_heap(heap.begin() + start, heap.end());
             heap.back() = candidate;
         }
-        std::push_heap(heap.begin(), heap.end());
+        std::push_heap(heap.begin() + start, heap.end());
     }
 
     static double distance(const Point& a, const Point& b) noexcept {
@@ -317,7 +313,8 @@ private:
             std::pop_heap(out.begin(), out.end());
             out.pop_back();
         }
-        Candidates distant;
+        // Освободившуюся часть буфера используем как кучу для дальних точек.
+        const auto first = out.size();
         // Масштабируем до вычитания. Даже противоположные координаты
         // у границы double оставляют запас для многомерной нормы.
         const double scale = std::ldexp(.25, -std::ilogb(std::sqrt(static_cast<double>(D))));
@@ -329,10 +326,10 @@ private:
             for (std::size_t d = 0; d < D; ++d) {
                 length = std::hypot(length, target[d] * scale - node.position[d] * scale);
             }
-            keep_nearest({length, node.id}, count - out.size(), distant);
+            keep_nearest({length, node.id}, count, out, first);
         }
-        for (const auto& candidate : distant) {
-            out.emplace_back(std::numeric_limits<double>::infinity(), candidate.second);
+        for (auto i = first; i < out.size(); ++i) {
+            out[i].first = std::numeric_limits<double>::infinity();
         }
         std::make_heap(out.begin(), out.end());
     }

@@ -230,24 +230,6 @@ inline long double compensated_mean(const Range& data, ValueOf value_of) {
     return (sum.value() / count) / scale;
 }
 
-// Среднее отклонение от первого наблюдения.
-// При разных знаках сначала усредняем исходные значения, избегая переполнения x - x₀.
-inline long double mean_offset(const std::vector<double>& data) {
-    require(!data.empty(), "Статистика: пустая выборка для оценки смещения");
-    const double origin = data.front();
-    bool crosses_zero = false;
-    for (double value : data) {
-        require(std::isfinite(value), "Статистика: значение наблюдения должно быть конечным");
-        crosses_zero |= std::signbit(value) != std::signbit(origin);
-    }
-    const auto offset = crosses_zero ? compensated_mean(data, [](double x) { return x; }) - origin
-                                     : compensated_mean(data, [origin](long double x) { return x - origin; });
-    if (!std::isfinite(offset)) {
-        throw std::overflow_error("Статистика: переполнение среднего смещения");
-    }
-    return offset;
-}
-
 namespace detail {
 
 // Масштабируем двоичной степенью. Даже для denorm_min получаем модуль ≥ 2⁻⁵¹,
@@ -296,8 +278,7 @@ struct SampleCenter {
     }
 };
 
-// При совпадающих форматах достаточно обычной sqrt. В том числе это
-// позволяет проверять сборку с 64-битным long double без вызова 80-битной sqrtl.
+// Используем sqrt той же точности, что и аккумулятор.
 inline long double root(long double value) noexcept {
     if constexpr (sizeof(long double) == sizeof(double)) {
         return std::sqrt(static_cast<double>(value));
@@ -305,44 +286,24 @@ inline long double root(long double value) noexcept {
     return std::sqrt(value);
 }
 
-// Выборка описывает всю совокупность. Делитель N, а не N−1.
-// Масштаб до возведения в квадрат исключает переполнение и при long double == double.
-template <class Deviation>
-inline double rms(const std::vector<double>& data, double scale, Deviation deviation) {
+// Дисперсия генеральной совокупности с делителем N.
+// Масштабирование до возведения в квадрат защищает от переполнения.
+inline Statistics summarize(const std::vector<double>& data, const SampleCenter& center) {
     CompensatedSum squares;
     for (double value : data) {
-        const long double delta = deviation(value);
+        const long double delta = center.centered(value);
         squares.add(delta * delta);
     }
     const auto variance = squares.value() / static_cast<long double>(data.size());
-    const auto sd = root(variance) / scale;
+    const auto sd = root(variance) / center.scale;
     if (!(sd <= (std::numeric_limits<double>::max)())) {
         throw std::overflow_error("Статистика: переполнение стандартного отклонения");
     }
-    return static_cast<double>(sd);
-}
-
-inline Statistics summarize(const std::vector<double>& data, const SampleCenter& center) {
-    const double sd = rms(data, center.scale, [&](double x) { return center.centered(x); });
     const auto mean = center.origin + center.offset;
-    return {static_cast<double>(mean), sd, center.minimum, center.maximum};
+    return {static_cast<double>(mean), static_cast<double>(sd), center.minimum, center.maximum};
 }
 
 } // namespace detail
-
-// Среднеквадратичное отклонение от заданного центра в единицах исходных данных.
-inline double standard_deviation(const std::vector<double>& data, long double mean) {
-    require(!data.empty(), "Статистика: пустая выборка для расчёта разброса");
-    require(std::isfinite(mean), "Статистика: среднее должно быть конечным");
-    const auto limit = (std::numeric_limits<double>::max)();
-    double magnitude = static_cast<double>((std::min)(std::abs(mean), static_cast<long double>(limit)));
-    for (double x : data) {
-        require(std::isfinite(x), "Статистика: значение наблюдения должно быть конечным");
-        magnitude = (std::max)(magnitude, std::abs(x));
-    }
-    const double scale = detail::sample_scale(magnitude);
-    return detail::rms(data, scale, [&](double x) { return x * scale - mean * scale; });
-}
 
 // Два прохода для выбора опоры и среднего, третий для разброса. O(N) времени, O(1) памяти.
 inline Statistics statistics(const std::vector<double>& data) {
@@ -513,11 +474,6 @@ public:
         return high + std::log(-std::expm1(low - high));
     }
 
-    // Старые имена оставлены для совместимости с клиентским кодом.
-    static double logCdf(double z) { return log_cdf(z); }
-    static double logQuantile(double log_p) { return log_quantile(log_p); }
-    static double logProbability(double lo, double hi) { return log_probability(lo, hi); }
-
 private:
     friend class ScoreTransform;
     static constexpr double tail_cutoff = 35.;
@@ -603,7 +559,7 @@ private:
 // После подготовки forward и inverse не меняют состояние. Ими можно пользоваться
 // одновременно в нескольких потоках, если границы lower и upper не изменяются.
 class ScoreTransform {
-    // ln(10⁻²⁹⁰) ≈ −668. Переходим к логарифмам до порога −680 в logQuantile,
+    // ln(10⁻²⁹⁰) ≈ −668. Переходим к логарифмам до порога −680 в log_quantile,
     // чтобы сохранить точность при умножении малых вероятностей.
     static constexpr double direct_probability_cutoff = 1.e-290;
 
@@ -633,14 +589,23 @@ public:
     double lower = -std::numeric_limits<double>::infinity();
     double upper = std::numeric_limits<double>::infinity();
 
-    template <class Options>
-    ScoreTransform(const Options& opt, std::vector<double> data) : ScoreTransform(opt, data, {}) {}
+    template <class Options> ScoreTransform(const Options& opt, const std::vector<double>& data) {
+        std::vector<double> adjusted;
+        prepare(opt, data, {}, adjusted);
+    }
 
     // Возвращаем уточнённые остатки в исходном порядке для кригинга и привязки точек.
     template <class Options>
     ScoreTransform(const Options& opt, std::vector<double>& data, const std::vector<double>& errors) {
+        prepare(opt, data, errors, data);
+    }
+
+private:
+    template <class Options>
+    void prepare(const Options& opt, const std::vector<double>& input, const std::vector<double>& errors,
+                 std::vector<double>& adjusted) {
         validate(opt);
-        require(errors.empty() || errors.size() == data.size(),
+        require(errors.empty() || errors.size() == input.size(),
                 "Распределение: число допусков не совпадает с числом наблюдений");
         const bool empirical = opt.distribution == Distribution::empirical;
         const bool relative = (opt.minimum && opt.minimum_relative) || (opt.maximum && opt.maximum_relative);
@@ -659,11 +624,10 @@ public:
             require(std::isfinite(sd_) && sd_ >= 0.,
                     "Нормальное распределение: standard_deviation должно быть конечным и неотрицательным");
         }
-        normalize_samples(data, errors);
-
+        Statistics stats = normalize_samples(input, errors, adjusted);
+        const auto& data = adjusted.empty() ? input : adjusted;
         if (empirical || relative || opt.estimate_normal) {
             require(!data.empty(), "Распределение: для оценки по выборке нужны контрольные точки");
-            Statistics stats;
             if (!empirical && opt.estimate_normal) {
                 const detail::SampleCenter center(data);
                 stats = detail::summarize(data, center);
@@ -675,11 +639,6 @@ public:
                     throw std::runtime_error(
                         "Нормальное распределение: разброс выборки меньше точности double");
                 }
-            } else {
-                // Для рангов и относительных границ достаточно размаха.
-                const auto bounds = std::minmax_element(data.begin(), data.end());
-                stats.minimum = *bounds.first;
-                stats.maximum = *bounds.second;
             }
             if (opt.minimum && opt.minimum_relative) {
                 lower = relative_bound(*opt.minimum, true, stats);
@@ -693,12 +652,13 @@ public:
             }
         }
         if (empirical) {
-            prepare_ranks(data, errors);
+            prepare_ranks(data, errors, adjusted);
         } else if (sd_ > 0. && (opt.minimum || opt.maximum)) {
             prepare_truncation();
         }
     }
 
+public:
     std::optional<double> constant() const noexcept {
         if (values_.size() == 1) {
             return values_.front();
@@ -933,40 +893,43 @@ private:
         return bound;
     }
 
-    void normalize_samples(std::vector<double>& data, const std::vector<double>& errors) {
+    Statistics normalize_samples(const std::vector<double>& data, const std::vector<double>& errors,
+                                 std::vector<double>& adjusted) {
         if (sd_ == 0.) {
             const double bounded = std::clamp(mean_, lower, upper);
             require(precision::almost_equal(mean_, bounded),
                     "Нормальное распределение: при нулевом разбросе среднее выходит за заданные границы");
             mean_ = bounded;
         }
+        Statistics stats;
+        stats.minimum = std::numeric_limits<double>::infinity();
+        stats.maximum = -stats.minimum;
         for (std::size_t i = 0; i < data.size(); ++i) {
-            double& value = data[i];
             const double tolerance = errors.empty() ? 0. : errors[i];
             require(std::isfinite(tolerance) && tolerance >= 0., "Распределение: неверный допуск наблюдения");
-            if (sd_ == 0.) {
-                if (!precision::almost_equal(value, mean_, tolerance)) {
-                    throw std::invalid_argument("Нормальное распределение: при нулевом разбросе наблюдение " +
-                                                std::to_string(i) + " не совпадает со средним");
+            require(std::isfinite(data[i]), "Распределение: наблюдение должно быть конечным");
+            const double value = sd_ == 0. ? mean_ : std::clamp(data[i], lower, upper);
+            if (value != data[i]) {
+                if (!precision::almost_equal(data[i], value, tolerance)) {
+                    throw std::invalid_argument("Распределение: недопустимое наблюдение " +
+                                                std::to_string(i));
                 }
-                value = mean_;
-                continue;
+                // При привязке запись идёт в исходную выборку. Для const-входа
+                // рабочая копия нужна лишь при фактической коррекции границ.
+                if (adjusted.empty()) {
+                    adjusted = data;
+                }
+                adjusted[i] = value;
             }
-            // Внутри интервала сохраняем исходное значение, даже если оно близко к границе.
-            if (value < lower && precision::almost_equal(value, lower, tolerance)) {
-                value = lower;
-            } else if (value > upper && precision::almost_equal(value, upper, tolerance)) {
-                value = upper;
-            }
-            if (!std::isfinite(value) || value < lower || value > upper) {
-                throw std::invalid_argument("Распределение: наблюдение " + std::to_string(i) +
-                                            " не является конечным числом в заданных границах");
-            }
+            stats.minimum = (std::min)(stats.minimum, value);
+            stats.maximum = (std::max)(stats.maximum, value);
         }
+        return stats;
     }
 
     // Для одинаковых значений берём середину занятого ими интервала вероятностей.
-    void prepare_ranks(std::vector<double>& data, const std::vector<double>& errors) {
+    void prepare_ranks(const std::vector<double>& data, const std::vector<double>& errors,
+                       std::vector<double>& adjusted) {
         std::vector<std::size_t> order(data.size());
         std::iota(order.begin(), order.end(), std::size_t{0});
         // При полном совпадении первым идёт наблюдение с меньшим допуском.
@@ -986,7 +949,9 @@ private:
                 if (!precision::almost_equal(data[i], data[anchor], tolerance)) {
                     break;
                 }
-                data[i] = data[anchor];
+                if (!adjusted.empty()) {
+                    adjusted[i] = data[anchor];
+                }
                 ++end;
             }
             values_.push_back(data[anchor]);
